@@ -961,8 +961,13 @@ impl:types Binder {
         }
 
         if self.runtime_scope.* is scope? do {
-            if ty matches .resolved_local or .resolved_param or .path {
-                if node.name is key? do {
+            if ty matches .resolved_local or .resolved_param or .path or .self_value {
+                let key_opt: ?SymId = if ty == .self_value {
+                    self.fc.*.strings.lookup("self")
+                } else {
+                    node.name
+                }
+                if key_opt is key? do {
                     if scope.origin(self.fc.*.pool, key)! is hole? do {
                         return hole;
                     }
@@ -973,8 +978,13 @@ impl:types Binder {
                     let base_node = input.hir.node(base_id).unwrap();
                     if base_node.element is .expr(be) do {
                         let base_tag = input.hir.expr_tag(be).unwrap();
-                        if base_tag matches .resolved_local or .resolved_param or .path {
-                            if base_node.name is key? do {
+                        if base_tag matches .resolved_local or .resolved_param or .path or .self_value {
+                            let key_opt: ?SymId = if base_tag == .self_value {
+                                self.fc.*.strings.lookup("self")
+                            } else {
+                                base_node.name
+                            }
+                            if key_opt is key? do {
                                 if scope.field_origin(self.fc.*, input, key, field_name)! is hole? do {
                                     return hole;
                                 }
@@ -1004,9 +1014,13 @@ impl:types Binder {
                     return self.resolve(self.child(base, 0usize)!);
                 }
 
-                if kind matches .resolved_local or .resolved_param or .path {
+                if kind matches .resolved_local or .resolved_param or .path or .self_value {
                     if self.runtime_scope.* is live? do {
-                        let name = row.name.ok_or(ElabErr.InvalidType)!;
+                        let name = if kind == .self_value {
+                            self.fc.*.strings.lookup("self").ok_or(ElabErr.InvalidType)!
+                        } else {
+                            row.name.ok_or(ElabErr.InvalidType)!
+                        }
 
                         if live.origin(self.fc.*.pool, name, .address = true)! is hole? do {
                             return hole;

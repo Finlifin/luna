@@ -200,6 +200,63 @@ impl Interval {
         }
         Self.TOP
     }
+
+    pub fn div_trunc(self, rhs: Self) -> Self {
+        if
+            self
+                .lo is .finite(a0) and self
+                .hi is .finite(a1) and rhs.lo is .finite(b0) and rhs.hi is .finite(b1) do
+        {
+            if b0 >= 1i128 or b1 <= -1i128 {
+                if
+                    a0
+                        .checked_div(b0) is q0? and a0
+                        .checked_div(b1) is q1? and a1
+                        .checked_div(b0) is q2? and a1
+                        .checked_div(b1) is q3? do
+                {
+                    let lo = q0.min(q1).min(q2).min(q3);
+                    let hi = q0.max(q1).max(q2).max(q3);
+                    return Self.finite(lo, hi);
+                }
+            }
+        }
+        Self.TOP
+    }
+
+    pub fn rem_trunc(self, rhs: Self) -> Self {
+        if rhs.lo is .finite(b0) and rhs.hi is .finite(b1) do {
+            if b0 >= 1i128 or b1 <= -1i128 {
+                let abs0 = if b0 < 0i128 {
+                    let neg? = b0.checked_neg() else { return Self.TOP; }
+                    neg
+                } else {
+                    b0
+                }
+                let abs1 = if b1 < 0i128 {
+                    let neg? = b1.checked_neg() else { return Self.TOP; }
+                    neg
+                } else {
+                    b1
+                }
+                let max_abs = abs0.max(abs1);
+                let bound = max_abs - 1i128;
+                let neg_bound? = bound.checked_neg() else { return Self.TOP; }
+                let lo = if self.lo.ge(.finite(0i128)) {
+                    Bound.finite(0i128)
+                } else {
+                    self.lo.max_bound(.finite(neg_bound))
+                }
+                let hi = if self.hi.le(.finite(0i128)) {
+                    Bound.finite(0i128)
+                } else {
+                    self.hi.min_bound(.finite(bound))
+                }
+                return Interval { lo: lo, hi: hi };
+            }
+        }
+        Self.TOP
+    }
 }
 
 pub fn int_domain(pool: *SemanticPool, core: TermId, .pointer_bits: u32 = 64u32) -> ?Interval {
@@ -856,6 +913,24 @@ impl ArithEnv {
                 self.add_eq_offset(dst, src, offset);
             }
             self.set_lin_eq(dst, equation);
+        }
+    }
+
+    fn add_upper_bound(*self, dst: u32, upper: *LinExpr) {
+        return while self.unreachable.*;
+        if upper.as_var_plus_const() is (src, c)? do {
+            if src != dst {
+                self.add_diff_bound(dst, src, c);
+            }
+        }
+        if not self.lin_eqs.is_empty() {
+            if upper.substitute(self.lin_eqs) is rewritten? do {
+                if rewritten.ref.as_var_plus_const() is (src2, c2)? do {
+                    if src2 != dst {
+                        self.add_diff_bound(dst, src2, c2);
+                    }
+                }
+            }
         }
     }
 

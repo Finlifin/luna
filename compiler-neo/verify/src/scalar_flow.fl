@@ -75,6 +75,7 @@ fn mask(id: ExprId) -> u32 = 1u32.wrapping_shl(id.raw_u32() % 32u32);
 struct ValInfo {
     iv: Interval = Interval.TOP,
     lin: ?LinExpr = null,
+    upper_lin: ?LinExpr = null,
     nonzero: bool = false,
     tag: ?u32 = null,
     length: ?u32 = null,
@@ -85,10 +86,21 @@ impl ValInfo {
         Self {
             iv: self.iv.*,
             lin: if self.lin is l? do { l.copy() } else { null },
+            upper_lin: if self.upper_lin is u? do { u.copy() } else { null },
             nonzero: self.nonzero.*,
             tag: self.tag.*,
             length: self.length.*,
         }
+    }
+
+    fn upper_bound_lin(*self) -> ?LinExpr {
+        if self.lin is l? do {
+            return l.copy();
+        }
+        if self.upper_lin is u? do {
+            return u.copy();
+        }
+        null
     }
 
     fn exact(n: i128) -> Self =
@@ -97,6 +109,20 @@ impl ValInfo {
     fn single(*self) -> bool = self.iv.as_exact().is_some();
 
     fn is_nonzero(*self) -> bool = self.nonzero.* or self.iv.is_proven_nonzero();
+}
+
+fn assign_val_info(env: *ArithEnv, dst: u32, val: *ValInfo)
+where
+    requires separated(env, val),
+{
+    let lin_ptr: ?*LinExpr = if val.lin is l? do { l } else { null }
+    let has_lin = lin_ptr.is_some();
+    env.assign_val(dst, val.iv.*, lin_ptr, val.nonzero.*, val.tag.*, val.length.*);
+    if not has_lin {
+        if val.upper_lin is u? do {
+            env.add_upper_bound(dst, u);
+        }
+    }
 }
 
 struct LoopFrame {
@@ -986,9 +1012,7 @@ impl Prover {
                 eval_env.ref.seed_type(synth, dom);
             }
             if param_ord < args.len() {
-                let av = args[param_ord];
-                let lin_ptr: ?*LinExpr = if av.lin is l? do { l } else { null }
-                eval_env.ref.assign_val(synth, av.iv.*, lin_ptr, av.nonzero.*, av.tag.*, av.length.*);
+                assign_val_info(eval_env.ref, synth, args[param_ord]);
             }
             param_ord += 1usize;
         }
@@ -1494,7 +1518,31 @@ impl Prover {
                     }
                 }
             }
-            return ValInfo { iv: range }
+            let raw_iv = if op == RawOp.int_div_trunc {
+                a.iv.div_trunc(b.iv.*)
+            } else {
+                a.iv.rem_trunc(b.iv.*)
+            }
+            let post_iv = raw_iv.intersect(range);
+            let out_iv = if post_iv.is_empty() { range } else { post_iv }
+            var upper: ?LinExpr = null;
+            if a.iv.lo.ge(.finite(0i128)) and b.iv.lo.ge(.finite(1i128)) {
+                if op == RawOp.int_div_trunc {
+                    upper = a.upper_bound_lin();
+                } else {
+                    if b.upper_bound_lin() is bu? do {
+                        let one = LinExpr.constant(1i128);
+                        upper = bu.ref.sub(one.ref);
+                    } else {
+                        upper = a.upper_bound_lin();
+                    }
+                }
+            }
+            return ValInfo {
+                iv: out_iv,
+                upper_lin: upper,
+                nonzero: out_iv.is_proven_nonzero(),
+            };
         }
 
         -- `int_add`, `int_sub`, `int_mul`:
@@ -1525,11 +1573,12 @@ impl Prover {
                 let is_invalid =
                     not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
                 self.record_check(id, is_safe, is_invalid);
-                if is_safe {
+                let post_iv = math_iv.intersect(range);
+                if not post_iv.is_empty() {
                     return ValInfo {
-                        iv: math_iv,
+                        iv: post_iv,
                         lin: l,
-                        nonzero: math_iv.is_proven_nonzero(),
+                        nonzero: post_iv.is_proven_nonzero(),
                     }
                 }
                 return ValInfo { iv: range }
@@ -1538,11 +1587,38 @@ impl Prover {
         let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
         let is_invalid = not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
         self.record_check(id, is_safe, is_invalid);
-        if is_safe {
+        let post_iv = math_iv.intersect(range);
+        if not post_iv.is_empty() {
+            var upper: ?LinExpr = null;
+            op match {
+                .int_add => {
+                    if a.upper_bound_lin() is ua? and b.upper_bound_lin() is ub? do {
+                        upper = ua.ref.add(ub.ref);
+                    }
+                },
+                .int_sub => {
+                    if a.upper_bound_lin() is ua? and b.lin is lb? do {
+                        upper = ua.ref.sub(lb);
+                    }
+                },
+                .int_mul => {
+                    if a.upper_bound_lin() is ua? and b.iv.as_exact() is k? do {
+                        if k > 0i128 {
+                            upper = ua.ref.scale(k);
+                        }
+                    } else if b.upper_bound_lin() is ub? and a.iv.as_exact() is k? do {
+                        if k > 0i128 {
+                            upper = ub.ref.scale(k);
+                        }
+                    }
+                },
+                _ => {},
+            }
             return ValInfo {
-                iv: math_iv,
+                iv: post_iv,
                 lin: null,
-                nonzero: math_iv.is_proven_nonzero(),
+                upper_lin: upper,
+                nonzero: post_iv.is_proven_nonzero(),
             }
         }
         ValInfo { iv: range }
@@ -1609,17 +1685,7 @@ impl Prover {
         let body = self.body.*;
         var output = env.copy();
         if body.contracts.result_local.* is slot? do {
-            let lin: ?*LinExpr = if result.lin is l? do { l } else { null }
-            output
-                .ref
-                .assign_val(
-                    slot.raw_u32(),
-                    result.iv.*,
-                    lin,
-                    result.nonzero.*,
-                    result.tag.*,
-                    result.length.*,
-                );
+            assign_val_info(output.ref, slot.raw_u32(), result);
         }
         let claims = body.contracts.ensures_exprs.*;
         for i in 0usize..claims.len_usize() {
@@ -1773,8 +1839,7 @@ impl Prover {
                 w match {
                     .bind { local, value } or .assign { local, value } => {
                         let val = self.walk_expr(env, value);
-                        let lin_ptr: ?*LinExpr = if val.ref.lin is l? do { l } else { null }
-                        env.assign_val(local.raw_u32(), val.iv, lin_ptr, val.nonzero, val.tag, val.length);
+                        assign_val_info(env, local.raw_u32(), val.ref);
                         ValInfo { iv: range }
                     },
                     .place { local, fields: _, value } => {
@@ -1994,7 +2059,7 @@ impl Prover {
                     .convert { conversion: _, value } => {
                         let a = self.walk_expr(env, value);
                         if a.iv.is_subset_of(range) {
-                            ValInfo { iv: a.iv, lin: a.lin, nonzero: a.nonzero }
+                            ValInfo { iv: a.iv, lin: a.lin, upper_lin: a.upper_lin, nonzero: a.nonzero }
                         } else {
                             ValInfo { iv: range }
                         }
@@ -2989,4 +3054,220 @@ test comptime_reference_invalidates_only_after_the_call_and_only_for_its_root {
             std.panic.assert(result matches error (VerifyErr.InvalidArithmetic(at) if at == div));
         }
     }
+}
+
+test interval_div_rem_and_postcheck_exit_postconditions {
+    -- 1. Interval.div_trunc and Interval.rem_trunc soundness.
+    let q_pos = Interval.finite(0i128, 63i128).div_trunc(Interval.finite(1i128, 63i128));
+    std.panic.assert(q_pos == Interval.finite(0i128, 63i128));
+    let q_neg = Interval.finite(-10i128, 10i128).div_trunc(Interval.finite(2i128, 5i128));
+    std.panic.assert(q_neg == Interval.finite(-5i128, 5i128));
+    let q_zero = Interval.finite(0i128, 10i128).div_trunc(Interval.finite(-1i128, 2i128));
+    std.panic.assert(q_zero == Interval.TOP);
+    let r_pos = Interval.finite(0i128, 100i128).rem_trunc(Interval.finite(1i128, 7i128));
+    std.panic.assert(r_pos == Interval.finite(0i128, 6i128));
+    let r_small = Interval.finite(0i128, 3i128).rem_trunc(Interval.finite(5i128, 10i128));
+    std.panic.assert(r_small == Interval.finite(0i128, 3i128));
+
+    let fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let usize_ty = TypeRef.pure_core(TermId.ty_usize);
+    let bool_ty = TypeRef.pure_core(TermId.ty_bool);
+
+    -- 2. `parents(n)`: `requires n > 0`, body `(n - 1) / 4 + 1`, `ensures result > 0 and result <= n`.
+    do {
+        var b = BodyIrBuilder.new(DeclId.new(10u32).unwrap());
+        let n =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let res =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: false,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let rn_req = b.local_read(n).unwrap();
+        let z_req = b.push_expr(RawOp.lit_u64, 0u64, usize_ty);
+        let req = b.binary(RawOp.int_gt, rn_req, z_req, bool_ty).unwrap();
+
+        let rr1 = b.local_read(res).unwrap();
+        let z_ens = b.push_expr(RawOp.lit_u64, 0u64, usize_ty);
+        let ens1 = b.binary(RawOp.int_gt, rr1, z_ens, bool_ty).unwrap();
+        let rr2 = b.local_read(res).unwrap();
+        let rn_ens = b.local_read(n).unwrap();
+        let ens2 = b.binary(RawOp.int_le, rr2, rn_ens, bool_ty).unwrap();
+        let ens = b.binary(RawOp.and_op, ens1, ens2, bool_ty).unwrap();
+
+        let req_slice = b.push_exprs([req].as_slice()).unwrap();
+        let ens_slice = b.push_exprs([ens].as_slice()).unwrap();
+        var contracts = luna_body_ir.BodyContracts.EMPTY;
+        contracts.requires_exprs = req_slice;
+        contracts.ensures_exprs = ens_slice;
+        contracts.result_local = res;
+        b.set_contracts(contracts).unwrap();
+
+        let rn = b.local_read(n).unwrap();
+        let one1 = b.push_expr(RawOp.lit_u64, 1u64, usize_ty);
+        let sub = b.binary(RawOp.int_sub, rn, one1, usize_ty).unwrap();
+        let four = b.push_expr(RawOp.lit_u64, 4u64, usize_ty);
+        let quot = b.binary(RawOp.int_div_trunc, sub, four, usize_ty).unwrap();
+        let one2 = b.push_expr(RawOp.lit_u64, 1u64, usize_ty);
+        let root = b.binary(RawOp.int_add, quot, one2, usize_ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let exits = prove_normal_exits(fc.ref, body.ref).unwrap();
+        std.panic.assert(exits.len() == 1usize and exits[0usize].* == true);
+    };
+
+    -- 3. Checked unsigned subtraction `63 - x`: proves `ensures result < 64` on normal exit,
+    --    while still rejecting unproven underflow in `verified fn`.
+    do {
+        var b = BodyIrBuilder.new(DeclId.new(11u32).unwrap());
+        let x =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let res =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: false,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let rr = b.local_read(res).unwrap();
+        let c64 = b.push_expr(RawOp.lit_u64, 64u64, usize_ty);
+        let ens = b.binary(RawOp.int_lt, rr, c64, bool_ty).unwrap();
+        let ens_slice = b.push_exprs([ens].as_slice()).unwrap();
+        var contracts = luna_body_ir.BodyContracts.EMPTY;
+        contracts.ensures_exprs = ens_slice;
+        contracts.result_local = res;
+        b.set_contracts(contracts).unwrap();
+
+        let c63 = b.push_expr(RawOp.lit_u64, 63u64, usize_ty);
+        let rx = b.local_read(x).unwrap();
+        let root = b.binary(RawOp.int_sub, c63, rx, usize_ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let exits = prove_normal_exits(fc.ref, body.ref).unwrap();
+        std.panic.assert(exits.len() == 1usize and exits[0usize].* == true);
+
+        let g = build_cfg(body.ref).unwrap();
+        let ver_res =
+            verify_scalar_flow(
+                pool,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+                .fc = fc.ref,
+            );
+        std.panic.assert(ver_res matches error (VerifyErr.UnprovedAssertion(at) if at == root));
+    };
+
+    -- 4. `cells`-style `2 + (64 - x - 1) / width` with `requires width > 0 and width < 64`:
+    --    proves `ensures result <= 65`.
+    do {
+        var b = BodyIrBuilder.new(DeclId.new(12u32).unwrap());
+        let x =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let w =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let res =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: usize_ty,
+                        is_param: false,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let rw1 = b.local_read(w).unwrap();
+        let z0 = b.push_expr(RawOp.lit_u64, 0u64, usize_ty);
+        let req1 = b.binary(RawOp.int_gt, rw1, z0, bool_ty).unwrap();
+        let rw2 = b.local_read(w).unwrap();
+        let c64_req = b.push_expr(RawOp.lit_u64, 64u64, usize_ty);
+        let req2 = b.binary(RawOp.int_lt, rw2, c64_req, bool_ty).unwrap();
+        let req = b.binary(RawOp.and_op, req1, req2, bool_ty).unwrap();
+
+        let rr = b.local_read(res).unwrap();
+        let c65 = b.push_expr(RawOp.lit_u64, 65u64, usize_ty);
+        let ens = b.binary(RawOp.int_le, rr, c65, bool_ty).unwrap();
+
+        let req_slice = b.push_exprs([req].as_slice()).unwrap();
+        let ens_slice = b.push_exprs([ens].as_slice()).unwrap();
+        var contracts = luna_body_ir.BodyContracts.EMPTY;
+        contracts.requires_exprs = req_slice;
+        contracts.ensures_exprs = ens_slice;
+        contracts.result_local = res;
+        b.set_contracts(contracts).unwrap();
+
+        let c64 = b.push_expr(RawOp.lit_u64, 64u64, usize_ty);
+        let rx = b.local_read(x).unwrap();
+        let bits = b.binary(RawOp.int_sub, c64, rx, usize_ty).unwrap();
+        let c1 = b.push_expr(RawOp.lit_u64, 1u64, usize_ty);
+        let bm1 = b.binary(RawOp.int_sub, bits, c1, usize_ty).unwrap();
+        let rw = b.local_read(w).unwrap();
+        let q = b.binary(RawOp.int_div_trunc, bm1, rw, usize_ty).unwrap();
+        let c2 = b.push_expr(RawOp.lit_u64, 2u64, usize_ty);
+        let root = b.binary(RawOp.int_add, c2, q, usize_ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let exits = prove_normal_exits(fc.ref, body.ref).unwrap();
+        std.panic.assert(exits.len() == 1usize and exits[0usize].* == true);
+    };
 }

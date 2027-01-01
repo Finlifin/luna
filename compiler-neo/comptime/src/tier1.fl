@@ -268,7 +268,7 @@ fn run_state(
 
                 let saved = state.current.*.unwrap();
                 let owner = state.active_bc(bc).owner.*;
-                let same_code = target == owner and (captured.is_some() or bound == saved.frame.instance);
+                let same_code = target == owner and bound == saved.frame.instance;
                 let (next_slot, build_pkg): Tuple<?usize, ?u16> = if same_code {
                     (saved.code_slot, null)
                 } else {
@@ -412,7 +412,11 @@ fn advance(
             let argv = vm.arguments(f, tail.as_slice())!;
             let target = if closure is value? do { vm.closure_owner(value)! } else { vm.callable(f, inst)! }
 
-            let bound: ?TermId = if closure.is_some() { null } else { vm.instance_of(f, inst)! }
+            let bound: ?TermId = if closure is value? do {
+                vm.closure_instance(value)!
+            } else {
+                vm.instance_of(f, inst)!
+            }
             active.pc.* = pc;
             active.result.* = result;
             active.fuel.* = fuel;

@@ -150,7 +150,7 @@ fn operation_ref(fc: *Fcu, input: UnitInput, raw_head: HirNodeId) -> ?DeclId {
         }
     }
     if sigs.reference(fc, input, head, name) is direct? do {
-        return direct while is_effect_decl(fc, input, direct);
+        return if is_effect_decl(fc, input, direct) { direct } else { null }
     }
     lookup_effect_decl(fc, input, name)
 }
@@ -337,6 +337,28 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             current = self.component(current, next);
         }
         entries
+    }
+
+    fn ambient_covers(*self, row: TypeRef) -> bool {
+        let ambient? = self.ambient.* else { return false; }
+        let available = self.operations(ambient)! {
+            _ => return false,
+        }
+        let needed = self.operations(row)! {
+            _ => return false,
+        }
+        for i in 0usize..needed.len() {
+            let op = needed.get(i).unwrap();
+            var matched = false;
+            for j in 0usize..available.len() {
+                if self.same_operation(available.get(j).unwrap(), op) {
+                    matched = true;
+                    break;
+                }
+            }
+            return false while not matched;
+        }
+        true
     }
 
     fn slot_for(*self, op: Operation) -> !ElabErr u32 {

@@ -72,6 +72,7 @@ derive Clone, Copy for VersionUndo;
 -- O(1) snapshot mark for all rollbackable semantic state carried on `Expressions`.
 struct ExprTxMark {
     occurrence_facts: usize,
+    excluded_symbols: usize,
     null_checks: usize,
     aliased_locals: usize,
     aliased_trail: usize,
@@ -126,6 +127,7 @@ struct ExprTxState {
     aliased_locals: Vec<bool> = Vec<bool>.new(),
     null_checks: Vec<NullCheck> = Vec<NullCheck>.new(),
     occurrence_facts: Vec<OccurrenceFact> = Vec<OccurrenceFact>.new(),
+    excluded_symbols: Vec<Tuple<TermId, SymId>> = Vec<Tuple<TermId, SymId>>.new(),
     tx_depth: u32 = 0u32,
     version_trail: Vec<VersionUndo> = Vec<VersionUndo>.new(),
     aliased_trail: Vec<usize> = Vec<usize>.new(),
@@ -155,6 +157,7 @@ impl ExprTxState {
             self.aliased_locals.storage_view(),
             self.null_checks.storage_view(),
             self.occurrence_facts.storage_view(),
+            self.excluded_symbols.storage_view(),
             self.version_trail.storage_view(),
             self.aliased_trail.storage_view(),
             self.fact_active_trail.storage_view(),
@@ -165,6 +168,7 @@ impl ExprTxState {
         self.tx_depth.* += 1u32;
         ExprTxMark {
             occurrence_facts: self.occurrence_facts.len(),
+            excluded_symbols: self.excluded_symbols.len(),
             null_checks: self.null_checks.len(),
             aliased_locals: self.aliased_locals.len(),
             aliased_trail: self.aliased_trail.len(),
@@ -199,6 +203,7 @@ impl ExprTxState {
         std.panic.assert_eq(self.tx_depth.*, mark.tx_depth);
         self.tx_depth.* -= 1u32;
         self.occurrence_facts.truncate(mark.occurrence_facts);
+        self.excluded_symbols.truncate(mark.excluded_symbols);
         self.null_checks.truncate(mark.null_checks);
         while self.aliased_trail.len() > mark.aliased_trail {
             let idx = self.aliased_trail.pop().unwrap();
@@ -1462,7 +1467,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             false
         }
-        let value = if deliver_value and is_effect_value {
+        let want_plain = if want is t? do {
+            let t_base = self.value_operand(t).unwrap_or(t);
+            t_base.core != TermId.ty_any
+                and fc.pool.tag_of(t_base.core) != RawTermTag.effect_qualified
+        } else {
+            false
+        }
+        let value = if is_effect_value
+            and (deliver_value or (want_plain and self.ambient_covers(value_effect_base.unwrap())))
+        {
             if want is t? do {
                 return value while t == self.value_type(value)
                     or self.value_operand(t) == value_effect_base;

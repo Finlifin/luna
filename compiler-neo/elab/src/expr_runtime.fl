@@ -501,7 +501,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             -- declaration. Neither that name nor an unresolved projection's
             -- member name denotes a local, even under an address operation.
             let selected = self.kind(owner_id) matches .resolved_def or .projection;
-            let local_name: ?SymId = if selected { null } else { owner.name }
+            let local_name: ?SymId = if selected {
+                null
+            } else if self.kind(owner_id) == .self_value {
+                fc.strings.lookup("self")
+            } else {
+                owner.name
+            }
             if local_name is key? do {
                 if self.local(key) is local? do {
                     let info = self.unit.*.body.body.locals_slice()[local.index()].*;

@@ -298,6 +298,11 @@ impl:tests Vm {
         if row.kind == ArenaObjKind.OPTIONAL {
             return ComptimeVal.from_bool(i.y == 1u32);
         }
+        if row.kind == ArenaObjKind.ERROR_RESULT and i.y != u32.MAX and f.instance.is_some() {
+            let term? = TermId.from_raw(i.y) else { return error ComptimeErr.InvalidBody; }
+            let expected = self.specialize(f, term)!.raw_u32();
+            return ComptimeVal.from_bool(expected == row.aux);
+        }
         ComptimeVal.from_bool(i.y == row.aux)
     }
 }

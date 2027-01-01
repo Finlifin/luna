@@ -12,16 +12,23 @@ use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalMeta, RawOp, 
 use luna_pool.{SemanticPool, TermId, TypeRef}
 use std.prelude.*;
 
-fn eval(pool: *SemanticPool, body: *BodyIr, bc: bool, budget: VmBudget, .bindings: ?*luna_host_ops.HostBindings = null) -> !ComptimeErr TermId {
+fn eval(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    bc: bool,
+    budget: VmBudget,
+    .bindings: ?*luna_host_ops.HostBindings = null,
+    .instance: ?TermId = null,
+) -> !ComptimeErr TermId {
     let args = Vec<TermId>.new();
     if bc {
         let code = compile_body_to_bc(body)!;
-        return eval_bytecode(pool, code.ref, args.as_slice(), budget.ref)# {
+        return eval_bytecode(pool, code.ref, args.as_slice(), budget.ref, .instance = instance)# {
             comptime_host_observe(req, k) => resume test_observe(req, bindings),
             comptime_side_effect(_op) => error ComptimeErr.HostFailed,
         }
     }
-    eval_tier0(pool, body, args.as_slice(), budget.ref)# {
+    eval_tier0(pool, body, args.as_slice(), budget.ref, .instance = instance)# {
         comptime_host_observe(req, k) => resume test_observe(req, bindings),
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
@@ -497,6 +504,53 @@ test error_rows_dispatch_and_preserve_label_identity {
                     if mode == 0usize or mode == 4usize { 13u32 } else { 37u32 },
                 );
         }
+    }
+}
+
+test generic_error_result_specializes_label_on_create_and_dispatch {
+    var pool = SemanticPool.new();
+    let label = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, 19u32);
+    let param_e = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let tags = [param_e];
+    let t = ty(TermId.ty_u32);
+    let err = ty(pool.error_result(t.core, tags.as_slice()));
+    let owner = DeclId.new(41u32).unwrap();
+    let inst_words = [owner.raw_u32(), 1u32, label.raw_u32()];
+    let instance = pool.intern(.val_fn, 0u32, inst_words.as_slice());
+    let budget = VmBudget.default_budget();
+
+    -- 1. Creating an error result with generic label `E` must specialize `row.aux` to `label`.
+    var b_create = luna_body_ir.BodyIrBuilder.new(owner);
+    let raised = b_create.push_expr(RawOp.variant_unit, pack2(19u32, 3u32), ty(label));
+    let created = b_create.push_expr(RawOp.error_convert, pack2(1u32, raised.raw_u32()), err);
+    let body_create = b_create.finish(created).unwrap();
+    for compiled in [false, true] {
+        let value = eval(pool.ref, body_create.ref, compiled, budget, .instance = instance).unwrap();
+        std.panic.assert_eq(pool.tag_of(value), luna_pool.RawTermTag.val_err_label);
+        std.panic.assert_eq(pool.extra_word(value, 1usize).unwrap(), label.raw_u32());
+    }
+
+    -- 2. Matching a generic error result against `E` in a `select_arm` must specialize the expected label.
+    var b_match = luna_body_ir.BodyIrBuilder.new(owner);
+    let raised2 = b_match.push_expr(RawOp.variant_unit, pack2(19u32, 3u32), ty(label));
+    let res2 = b_match.push_expr(RawOp.error_convert, pack2(1u32, raised2.raw_u32()), err);
+    let ok_val = b_match.push_expr(RawOp.lit_u64, 11u64, t);
+    let err_val = b_match.push_expr(RawOp.lit_u64, 42u64, t);
+    let wild = b_match.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
+    let pat_ok = b_match.push_pattern(luna_body_ir.RawPatOp.error_result, pack2(wild.raw_u32(), u32.MAX));
+    let pat_err =
+        b_match.push_pattern(luna_body_ir.RawPatOp.error_result, pack2(wild.raw_u32(), param_e.raw_u32()));
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: pat_ok, body: ok_val, guard: null },
+            luna_body_ir.MatchArm { pattern: pat_err, body: err_val, guard: null },
+        ];
+    let plan = b_match.compile_match(err, arms.as_slice(), .errors = tags.as_slice()).unwrap();
+    let matched = b_match.match_expr(res2, plan, t).unwrap();
+    let body_match = b_match.finish(matched).unwrap();
+    for compiled in [false, true] {
+        let value = eval(pool.ref, body_match.ref, compiled, budget, .instance = instance).unwrap();
+        std.panic.assert_eq(pool.data_of(value), 42u32);
     }
 }
 

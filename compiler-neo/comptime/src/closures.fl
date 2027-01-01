@@ -77,7 +77,8 @@ impl:closures Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
         args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let owner = vm.closure_owner(closure)!;
-        if owner != self.body.*.owner.* {
+        let inst = vm.closure_instance(closure)!;
+        if owner != self.body.*.owner.* or inst != self.frame.*.instance {
             return vm.foreign_closure(owner, closure, args)#;
         }
 
@@ -85,9 +86,11 @@ impl:closures Walk<A, a> where use std.mem.alloc_binding as { alloc = a } {
         let locals = self.body.*.locals_slice();
         var f = vm.enter(self.frame.count.*)!;
         f.closure = closure;
+        f.instance = vm.closure_instance(closure)!;
+        f.impl_prefix = vm.closure_impl_prefix(closure)!;
 
         for i in 0usize..locals.len() {
-            vm.local(locals[i].ty.core.*, null)!;
+            vm.local(vm.specialize(f, locals[i].ty.core.*)! , null)!;
         }
 
         let _ = vm.bind(f, args)!;
@@ -131,15 +134,26 @@ impl:environment Vm {
         return error ComptimeErr.InvalidBody while tail.len() < fixed
             or (tail.len() - fixed) % 2usize != 0usize;
         let n = (tail.len() - fixed) / 2usize;
-        let v = self.arena.allocate(ArenaObjKind.CLOSURE, inst.ty, inst.x, n, fixed + 1usize + n)!;
+        -- Layout of `data` words for `ArenaObjKind.CLOSURE`:
+        --   [0]           closure expr dst
+        --   [1]           owner DeclId
+        --   [2]           enclosing generic instance TermId (or u32.MAX if none)
+        --   [3]           enclosing impl_prefix (u32)
+        --   [4..4+params] parameter local indices
+        --   [4+params..]  capture source local indices
+        let v = self.arena.allocate(ArenaObjKind.CLOSURE, inst.ty, inst.x, n, fixed + 3usize + n)!;
         let r = self.arena.row(v)!;
         self.arena.data[r.words].* = inst.dst;
-        for i in 0usize..fixed {
-            self.arena.data[r.words + 1usize + i].* = tail[i].*;
+        self.arena.data[r.words + 1usize].* = tail[0usize].*;
+        self.arena.data[r.words + 2usize].* =
+            if f.instance is inst_t? do { inst_t.raw_u32() } else { u32.MAX }
+        self.arena.data[r.words + 3usize].* = f.impl_prefix.as(u32);
+        for i in 1usize..fixed {
+            self.arena.data[r.words + 3usize + i].* = tail[i].*;
         }
         for i in 0usize..n {
             let source = tail[fixed + 2usize * i].*;
-            self.arena.data[r.words + 1usize + fixed + i].* = source;
+            self.arena.data[r.words + 3usize + fixed + i].* = source;
             let reg = tail[fixed + 2usize * i + 1usize].*;
             let value = if reg == u32.MAX { self.capture_source(f, source)! } else { self.get(f, reg)! }
             self.arena.replace(v, i, value)!;
@@ -157,19 +171,36 @@ impl:environment Vm {
     fn closure_owner(*self, v: ComptimeVal) -> !ComptimeErr DeclId {
         let r = self.arena.row(v)!;
         return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.CLOSURE
-            or r.width < 2usize + r.count;
+            or r.width < 4usize + r.count;
         let id? = DeclId.new(self.arena.data.get(r.words + 1usize).unwrap()) else {
             return error ComptimeErr.InvalidBody;
         }
         id
     }
 
+    fn closure_instance(*self, v: ComptimeVal) -> !ComptimeErr ?TermId {
+        let r = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.CLOSURE
+            or r.width < 4usize + r.count;
+        let raw_inst = self.arena.data.get(r.words + 2usize).unwrap();
+        return null while raw_inst == u32.MAX;
+        let t? = TermId.from_raw(raw_inst) else { return error ComptimeErr.InvalidBody; }
+        t
+    }
+
+    fn closure_impl_prefix(*self, v: ComptimeVal) -> !ComptimeErr usize {
+        let r = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.CLOSURE
+            or r.width < 4usize + r.count;
+        self.arena.data.get(r.words + 3usize).unwrap().as(usize)
+    }
+
     fn bind(*self, f: Frame, args: *Vec<ComptimeVal>) -> !ComptimeErr u32 {
         let closure? = f.closure else { return error ComptimeErr.InvalidBody; }
         let r = self.arena.row(closure)!;
-        return error ComptimeErr.InvalidBody while r.width != 2usize + args.len() + r.count;
+        return error ComptimeErr.InvalidBody while r.width != 4usize + args.len() + r.count;
         for j in 0usize..args.len() {
-            let local = self.arena.data.get(r.words + 2usize + j).unwrap();
+            let local = self.arena.data.get(r.words + 4usize + j).unwrap();
             let slot = f.base + local.as(usize);
             let cell? = self.slots.cells.get(slot) else { return error ComptimeErr.InvalidBody; }
             let val = self.unpack(args[j].*, cell.ty)!;
@@ -184,7 +215,8 @@ impl:environment Vm {
         v: ComptimeVal,
         args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let slot = self.load_code_slot(id)#!;
+        let inst = self.closure_instance(v)!;
+        let slot = self.load_code_slot(id, .instance = inst)#!;
         let bc = self.loaded_bc_ptr(slot);
         tier1.run_closure(self, bc, args, v, .code_slot = slot)#
     }
@@ -200,6 +232,8 @@ impl:environment Vm {
             > engine.MAX_COMPTIME_FRAME_SLOTS;
         var f = self.enter(bc.frame_slots.*.as(usize))!;
         f.closure = v;
+        f.instance = self.closure_instance(v)!;
+        f.impl_prefix = self.closure_impl_prefix(v)!;
         let entry = init_closure_frame(self, bc, f, args)! {
             err => {
                 self.leave(f);
@@ -217,7 +251,7 @@ fn init_closure_frame(
     args: *Vec<ComptimeVal>,
 ) -> !ComptimeErr usize {
     for i in 1usize..bc.consts.len() {
-        vm.local(bc.consts.get(i).unwrap(), null)!;
+        vm.local(vm.specialize(f, bc.consts.get(i).unwrap())!, null)!;
     }
     let expr = vm.bind(f, args)!;
     var pc = 1usize;

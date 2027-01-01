@@ -1704,13 +1704,20 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let .pattern(p) = n.element else { return false; }
         let kind = self.input.hir.*.pat_tag(p).unwrap();
         return true while kind == .binding and n.children.is_empty();
-        if kind == .guard_pat {
+        if kind == .as_bind and not n.children.is_empty() {
             let inner_id = self.child(n, 0usize)! {
                 _ => return false,
             }
             let inner = self.node(inner_id);
             let .pattern(ip) = inner.element else { return false; }
-            return self.input.hir.*.pat_tag(ip) == .binding and inner.children.is_empty();
+            let inner_kind = self.input.hir.*.pat_tag(ip).unwrap();
+            return inner_kind == .wild or (inner_kind == .binding and inner.children.is_empty());
+        }
+        if kind == .guard_pat {
+            let inner_id = self.child(n, 0usize)! {
+                _ => return false,
+            }
+            return self.is_per_member_binding_pattern(inner_id);
         }
         false
     }

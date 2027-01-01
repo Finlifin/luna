@@ -786,13 +786,21 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let equality = sign matches "==" or "!=";
             let shorthand_left = equality and self.contextual_shorthand(a);
             let shorthand_right = equality and self.contextual_shorthand(b);
+            let list_left = equality and self.kind(a) == .list_expr;
+            let list_right = equality and self.kind(b) == .list_expr;
             let infer_left = self.contextual_literal(a) or shorthand_left;
             let infer_right = self.contextual_literal(b) or shorthand_right;
-            if infer_left and not infer_right {
+            if (infer_left or list_left) and not (infer_right or list_right) {
                 let right = self.check(b, null)!;
                 let t = self.value_operand(self.value_type(right)).ok_or(ElabErr.InvalidType)!;
-                let numeric = self.numeric_literal_target(t)!;
-                let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
+                let numeric = if infer_left { self.numeric_literal_target(t)! } else { false }
+                let left_target: ?TypeRef = when {
+                    shorthand_left => t,
+                    list_left and self.list_element(t).is_some() => t,
+                    numeric => t,
+                    else => null,
+                }
+                let left = self.check(a, left_target)!;
 
                 return self.apply_binary(n, left, right, .operands = operands);
             }
@@ -819,7 +827,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
             let numeric_right = if infer_right { self.numeric_literal_target(t)! } else { false }
             let hint: ?TypeRef = when {
-                concat and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
+                (concat or equality) and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 numeric_right => t,
                 else => null,
@@ -837,12 +845,21 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         if tag == .cast_expr {
             let mark = self.unit.*.body.checkpoint();
-            let value = self.check_place(a)!;
+            var value = self.check_place(a)!;
             -- A cast targets the caller's type expression, including its
             -- runtime origins. A shared core does not make two pointer
             -- types interchangeable across quote identities.
             let target = self.local_type(self.child(n, 1usize)!)!;
             let t = target.core;
+            if fc.pool.tag_of(t) != RawTermTag.optional and self.unit.*.body.body.op_of(value) == RawOp.local {
+                if self.unit.*.body.body.raw_data_of(value) is raw? do {
+                    if LocalIdx.new(raw.as(u32)) is slot? do {
+                        if self.active_narrowing(slot) is narrowed_inner? do {
+                            value = self.unwrap_narrowed(self.node(a), value, narrowed_inner)!;
+                        }
+                    }
+                }
+            }
             let operand = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
             let src = operand.core;
 

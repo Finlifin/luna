@@ -680,6 +680,60 @@ where
         self.static_name(frame, name, null)
     }
 
+    fn in_code_quote(*self) -> bool {
+        var i = self.stack.len();
+        while i > 0usize {
+            i -= 1usize;
+            let tag = self.stack.get(i).unwrap().tag;
+            return true while tag matches .expr_quote_expr or .expr_quote_pat;
+            return false while tag matches .expr_splice_expr or .expr_splice_pat;
+        }
+        false
+    }
+
+    fn is_projection_base(*self, node: AstId) -> bool {
+        let parent? = self.stack.last() else { return false; }
+        parent.tag == AstTag.expr_projection and self.ast.*.child(parent.node, 0usize) == node
+    }
+
+    fn quote_module_member(
+        *self,
+        frame: Frame,
+        node: graph.HirNode,
+        source: HirExprId,
+        name: SymId,
+        module: ModuleId,
+    ) -> !AllocErr ?Tuple<HirExprTag, u64> {
+        let child_id? = self.hir.*.edge(node.children, 0usize) else {
+            return self.static_name(frame, name, module)!;
+        }
+        let child_node? = self.hir.*.node(child_id) else {
+            return self.static_name(frame, name, module)!;
+        }
+        let bare_module =
+            self.hir.*.expr_tag(source) == HirExprTag.resolved_module
+                and child_node.children.is_empty()
+                and child_node.name.is_some();
+        if not bare_module {
+            return self.static_name(frame, name, module)!;
+        }
+        let result = self.resolved.*.tree.try_member(frame.module, module, name);
+        let defer_to_cmtt = result match {
+            found! => found.is_none(),
+            error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            error .PrivateImport => true,
+            error _ => false,
+        }
+        if defer_to_cmtt {
+            let base_sym = child_node.name.unwrap();
+            self.hir.*.set_expr_binding(child_id, HirExprTag.path, base_sym.raw_u32().as(u64), base_sym);
+            self.hir.*.unresolved.try_push((child_id, frame.module))!;
+            return null;
+        }
+        self.static_name(frame, name, module)!
+    }
+
     fn qualifier(*self, id: HirExprId, name: SymId) -> ?ModuleId {
         let tag = self.hir.*.expr_tag(id)?;
         let raw = self.hir.*.expr_raw_data(id)?.as(u32);
@@ -771,6 +825,10 @@ where
                         )!;
                     return (HirExprTag.invalid, 0u64);
                 }
+                if module.is_none() and self.in_code_quote() and not self.is_projection_base(frame.node) {
+                    self.remember_scope(frame.module)!;
+                    return (HirExprTag.path, name.raw_u32().as(u64));
+                }
                 let root? = self.resolved.*.tree.package_root(pkg) else {
                     self.complain(frame.node, "missing dependency root", .code = diag_codes.E4010)!;
 
@@ -788,6 +846,10 @@ where
                             .code = diag_codes.E4003,
                         )!;
                     return (HirExprTag.invalid, 0u64);
+                }
+                if module.is_none() and self.in_code_quote() and not self.is_projection_base(frame.node) {
+                    self.remember_scope(frame.module)!;
+                    return (HirExprTag.path, name.raw_u32().as(u64));
                 }
                 (HirExprTag.resolved_module, child.raw_u32().as(u64))
             },
@@ -1081,4 +1143,48 @@ test prefixed_blocks_bind_imports_and_aliases_until_the_block_ends {
         std.panic.assert_eq(resolved, 2usize);
         std.panic.assert_eq(outside, 1usize);
     }
+}
+
+test code_quote_defers_shadowed_module_projections_and_bare_refs {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "mod matcher { pub fn real() -> u32 = 1u32; } "
+                "comptime fn q() { "
+                "    let _ = '(matcher.input); "
+                "    let _ = '(matcher.real()); "
+                "    let _ = '(use_val(matcher)); "
+                "}",
+                strings.ref,
+            );
+    let matcher_sym = strings.lookup("matcher").unwrap();
+    let input_sym = strings.lookup("input").unwrap();
+    let real_sym = strings.lookup("real").unwrap();
+    var matcher_path = 0usize;
+    var matcher_mod = 0usize;
+    var input_proj = 0usize;
+    var real_def = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == matcher_sym and tag == HirExprTag.path {
+            matcher_path += 1usize;
+        }
+        if node.name == matcher_sym and tag == HirExprTag.resolved_module {
+            matcher_mod += 1usize;
+        }
+        if node.name == input_sym and tag == HirExprTag.projection {
+            input_proj += 1usize;
+        }
+        if node.name == real_sym and tag == HirExprTag.resolved_def {
+            real_def += 1usize;
+        }
+    }
+    -- `matcher.input` and `use_val(matcher)` defer `matcher` to `.path`; `matcher.real()` resolves via module.
+    std.panic.assert_eq(matcher_path, 2usize);
+    std.panic.assert_eq(matcher_mod, 1usize);
+    std.panic.assert_eq(input_proj, 1usize);
+    std.panic.assert_eq(real_def, 1usize);
 }

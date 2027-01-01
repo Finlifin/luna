@@ -548,7 +548,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.constructor(n, enum_ty, leaf, null, .target = target);
         }
 
-        let base = if packed_path.is_some() and self.kind(id) == .projection {
+        var base = if packed_path.is_some() and self.kind(id) == .projection {
             let place = self.place_site.*;
             self.site.* = id;
             self.place_site.* = id;
@@ -562,7 +562,22 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- Inspect the receiver's shape without rebuilding its expression.
         -- The original base carries the verified dependency into the field.
-        let t = self.value_operand(self.value_type(base)).ok_or(ElabErr.InvalidType)!;
+        var t = self.value_operand(self.value_type(base)).ok_or(ElabErr.InvalidType)!;
+        if
+            packed_path.is_none()
+                and self.place_site.* != site
+                and fc.pool.tag_of(t.core) == RawTermTag.optional
+                and self.unit.*.body.body.op_of(base) == RawOp.local
+        {
+            if self.unit.*.body.body.raw_data_of(base) is raw? do {
+                if LocalIdx.new(raw.as(u32)) is slot? do {
+                    if self.active_narrowing(slot) is narrowed_inner? do {
+                        base = self.unwrap_narrowed(self.node(id), base, narrowed_inner)!;
+                        t = self.value_operand(self.value_type(base)).ok_or(ElabErr.InvalidType)!;
+                    }
+                }
+            }
+        }
         self.site.* = site;
 
         if packed_path is path? do {

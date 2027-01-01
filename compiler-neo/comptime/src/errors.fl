@@ -3,6 +3,7 @@ use bytecode.{FALSE_JUMP, Inst, JUMP, MATCH_BIND}
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_body_ir.{PatId, RawPatOp}
+use luna_pool.TermId;
 use std.prelude.*;
 use tier0.Walk;
 use val.ComptimeVal;
@@ -112,7 +113,14 @@ impl:error_values Vm {
         let obj = self.object(self.get(f, i.x)!)!;
         let r = self.arena.row(obj)!;
         return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.ERROR_RESULT;
-        return ComptimeVal.from_bool(r.aux == i.y) while i.op == LABEL;
+        if i.op == LABEL {
+            var expected = i.y;
+            if expected != u32.MAX and f.instance.is_some() {
+                let term? = TermId.from_raw(expected) else { return error ComptimeErr.InvalidBody; }
+                expected = self.specialize(f, term)!.raw_u32();
+            }
+            return ComptimeVal.from_bool(r.aux == expected);
+        }
         let payload = self.arena.field(obj, 0usize)!;
         self.unpack(payload, i.ty)
     }
@@ -123,7 +131,9 @@ impl:error_values Vm {
         var label = u32.MAX;
         if i.x == 1u32 {
             return error ComptimeErr.InvalidBody while tail.len() != 1usize;
-            label = tail[0usize].*;
+            let raw_label = tail[0usize].*;
+            let term? = TermId.from_raw(raw_label) else { return error ComptimeErr.InvalidBody; }
+            label = self.specialize(f, term)!.raw_u32();
         }
         if i.x == 2u32 or i.x == 3u32 {
             let object = self.object(value)!;

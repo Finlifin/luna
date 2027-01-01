@@ -1194,6 +1194,31 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         self.site.* = condition_id;
         if not two or want.is_some() {
+            if two and want.is_some() and self.checking_inline.* {
+                if int_branches.if_equations(self, n, want)! is eqs? do {
+                    let expected_ty = want.unwrap();
+                    let yes = self.check_refined_if_arm(
+                        condition,
+                        true,
+                        success,
+                        expected_ty,
+                        eqs.then_ty,
+                        eqs.param_term,
+                        eqs.then_excluded,
+                    )!;
+                    self.site.* = condition_id;
+                    let no = self.check_refined_if_arm(
+                        condition,
+                        false,
+                        self.child(n, 2usize)!,
+                        expected_ty,
+                        eqs.else_ty,
+                        eqs.param_term,
+                        eqs.else_excluded,
+                    )!;
+                    return self.branch(n, condition, yes, no);
+                }
+            }
             let yes = self.check_branch(condition, true, success, expected)!;
             var no: ?ExprId = null;
             if two {
@@ -1285,6 +1310,36 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
         self.branch(n, condition, yes, no)
+    }
+
+    fn check_refined_if_arm(
+        *self,
+        condition: ExprId,
+        truth: bool,
+        item: HirNodeId,
+        expected: TypeRef,
+        inferred: TermId,
+        param_term: TermId,
+        excluded: Vec<SymId>,
+    ) -> !ElabErr ExprId {
+        let arm_want = self.component(expected, inferred);
+        let sym_mark = self.tx.excluded_symbols.len();
+        for i in 0usize..excluded.len() {
+            self.tx.excluded_symbols.push((param_term, excluded.get(i).unwrap()));
+        }
+        let ptc = self.unit.*.ptc;
+        let mark = ptc.checkpoint();
+        ptc.assume(.ty_eq(expected.core, inferred));
+        let checked = self.check_branch(condition, truth, item, arm_want);
+        self.unit.*.ptc.rollback(mark);
+        self.tx.excluded_symbols.truncate(sym_mark);
+        let value = checked!;
+        return value while self.value_type(value) == expected;
+        let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+        return value while actual.core == TermId.ty_noreturn;
+        self.unit.*.body.block(Slice<ExprId>.empty(), value, expected, .span = self.node(item).span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
     }
 
     fn when_node(*self, n: HirNode, want: ?TypeRef, stage_selector: bool) -> !ElabErr ExprId {

@@ -2130,9 +2130,18 @@ impl:lower_contract_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerP
                         if no is n? do { work.push(n); }
                         false
                     },
-                    .select_arm { scrutinee, plan: _, arms } => {
+                    .select_arm { scrutinee, plan, arms: _ } => {
                         work.push(scrutinee);
-                        push_extra_range(body, arms, 1usize, 0usize, work.ref);
+                        if body.plan_of(plan) is match_plan? do {
+                            let all_arms = body.arms_slice();
+                            for ai in match_plan.arms.start_usize()..match_plan.arms.end_usize() {
+                                let arm = all_arms[ai].*;
+                                if arm.guard is g? do {
+                                    work.push(g);
+                                }
+                                work.push(arm.body);
+                            }
+                        }
                         false
                     },
                     .cycle { label: _, body: inner } or .scope { op: _, child: inner } => {

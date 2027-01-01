@@ -73,7 +73,13 @@ where
         if frame.tag == AstTag.expr_projection and node.name.is_some() {
             if self.child_expr(node.children, 0usize) is source? do {
                 if self.qualifier(source, node.name.unwrap()) is module? do {
-                    return self.static_name(frame, node.name.unwrap(), module);
+                    if self.in_code_quote() {
+                        if self.quote_module_member(frame, node, source, node.name.unwrap(), module)! is resolved? do {
+                            return resolved;
+                        }
+                    } else {
+                        return self.static_name(frame, node.name.unwrap(), module);
+                    }
                 }
             }
         }

@@ -119,8 +119,12 @@ derive Clone, Copy, Eq for FieldAccess;
 impl FieldAccess {
     pub fn permits(self, source: input.UnitInput, decl: DeclId) -> bool {
         let here? = source.owner(decl) else { return false; }
-        return true while source.hir.pkg.* == self.package_id
-            and (self.module_id.is_none() or self.module_id == here.module);
+        let same_pkg_visible = if self.module_id is defining? do {
+            defining == here.module or source.hir.allows_mount(here, defining)
+        } else {
+            true
+        }
+        return true while source.hir.pkg.* == self.package_id and same_pkg_visible;
         here.template_module.is_some()
             and source.hir.strategy_pkg.* == self.package_id
             and (self.module_id.is_none() or self.module_id == here.template_module)

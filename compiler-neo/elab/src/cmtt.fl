@@ -461,8 +461,7 @@ fn has_comptime_only_type(fc: *Fcu, root: TermId) -> bool {
                 matches TermId.ty_type
                 or TermId.ty_integer
                 or TermId.ty_float
-                or TermId.ty_object
-                or TermId.ty_symbol);
+                or TermId.ty_object);
         if tag
             matches .optional
             or .pointer

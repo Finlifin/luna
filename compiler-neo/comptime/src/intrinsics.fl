@@ -9,9 +9,194 @@ use bytecode.Inst;
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_body_ir.BuiltinOperation;
+use luna_host_ops.HostOperation;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
+
+fn is_float_scalar_op(op: HostOperation) -> bool {
+    op match {
+        .float_abs
+        or .float_sqrt
+        or .float_sin
+        or .float_cos
+        or .float_exp
+        or .float_exp2
+        or .float_log
+        or .float_log2
+        or .float_log10
+        or .float_floor
+        or .float_ceil
+        or .float_round
+        or .float_trunc
+        or .float_fma
+        or .float_pow
+        or .float_min
+        or .float_max
+        or .float_roundeven
+        or .float_copysign
+        or .scalar_powi
+        or .scalar_ldexp
+        or .scalar_minimum
+        or .scalar_maximum
+        or .scalar_isnan
+        or .scalar_isinf
+        or .scalar_isfinite
+        or .scalar_isnormal
+        or .scalar_issubnormal
+        or .scalar_signbit
+        or .scalar_tan
+        or .scalar_asin
+        or .scalar_acos
+        or .scalar_atan
+        or .scalar_atan2
+        or .scalar_sinh
+        or .scalar_cosh
+        or .scalar_tanh
+        or .scalar_asinh
+        or .scalar_acosh
+        or .scalar_atanh
+        or .scalar_cbrt
+        or .scalar_hypot
+        or .scalar_expm1
+        or .scalar_log1p
+        or .scalar_fdim
+        or .scalar_nextafter
+        or .scalar_erf
+        or .scalar_erfc
+        or .scalar_tgamma
+        or .scalar_lgamma
+        or .scalar_lgamma_sign
+        or .scalar_remquo_rem
+        or .scalar_remquo_quo => true,
+        _ => false,
+    }
+}
+
+fn eval_f64_unary(op: HostOperation, x: f64) -> !ComptimeErr f64 {
+    op match {
+        .float_abs => math.abs(x),
+        .float_sqrt => math.sqrt(x),
+        .float_sin => math.sin(x),
+        .float_cos => math.cos(x),
+        .float_exp => math.exp(x),
+        .float_exp2 => math.exp2(x),
+        .float_log => math.log(x),
+        .float_log2 => math.log2(x),
+        .float_log10 => math.log10(x),
+        .float_floor => math.floor(x),
+        .float_ceil => math.ceil(x),
+        .float_round => math.round(x),
+        .float_trunc => math.trunc(x),
+        .float_roundeven => math.roundeven(x),
+        .scalar_tan => math.tan(x),
+        .scalar_asin => math.asin(x),
+        .scalar_acos => math.acos(x),
+        .scalar_atan => math.atan(x),
+        .scalar_sinh => math.sinh(x),
+        .scalar_cosh => math.cosh(x),
+        .scalar_tanh => math.tanh(x),
+        .scalar_asinh => math.asinh(x),
+        .scalar_acosh => math.acosh(x),
+        .scalar_atanh => math.atanh(x),
+        .scalar_cbrt => math.cbrt(x),
+        .scalar_expm1 => math.expm1(x),
+        .scalar_log1p => math.log1p(x),
+        .scalar_erf => math.erf(x),
+        .scalar_erfc => math.erfc(x),
+        .scalar_tgamma => math.tgamma(x),
+        .scalar_lgamma => math.lgamma_val(x),
+        _ => error ComptimeErr.UnsupportedOp,
+    }
+}
+
+fn eval_f32_unary(op: HostOperation, x: f32) -> !ComptimeErr f32 {
+    op match {
+        .float_abs => math.abs(x),
+        .float_sqrt => math.sqrt(x),
+        .float_sin => math.sin(x),
+        .float_cos => math.cos(x),
+        .float_exp => math.exp(x),
+        .float_exp2 => math.exp2(x),
+        .float_log => math.log(x),
+        .float_log2 => math.log2(x),
+        .float_log10 => math.log10(x),
+        .float_floor => math.floor(x),
+        .float_ceil => math.ceil(x),
+        .float_round => math.round(x),
+        .float_trunc => math.trunc(x),
+        .float_roundeven => math.roundeven(x),
+        .scalar_tan => math.tan(x),
+        .scalar_asin => math.asin(x),
+        .scalar_acos => math.acos(x),
+        .scalar_atan => math.atan(x),
+        .scalar_sinh => math.sinh(x),
+        .scalar_cosh => math.cosh(x),
+        .scalar_tanh => math.tanh(x),
+        .scalar_asinh => math.asinh(x),
+        .scalar_acosh => math.acosh(x),
+        .scalar_atanh => math.atanh(x),
+        .scalar_cbrt => math.cbrt(x),
+        .scalar_expm1 => math.expm1(x),
+        .scalar_log1p => math.log1p(x),
+        .scalar_erf => math.erf(x),
+        .scalar_erfc => math.erfc(x),
+        .scalar_tgamma => math.tgamma(x),
+        .scalar_lgamma => math.lgamma_val(x),
+        _ => error ComptimeErr.UnsupportedOp,
+    }
+}
+
+fn eval_f64_binary(op: HostOperation, x: f64, y: f64) -> !ComptimeErr f64 {
+    op match {
+        .float_copysign => math.copysign(x, y),
+        .float_pow => math.pow(x, y),
+        .float_min => math.minimumnum(x, y),
+        .float_max => math.maximumnum(x, y),
+        .scalar_minimum => math.minimum(x, y),
+        .scalar_maximum => math.maximum(x, y),
+        .scalar_atan2 => math.atan2(x, y),
+        .scalar_hypot => math.hypot(x, y),
+        .scalar_fdim => math.fdim(x, y),
+        .scalar_nextafter => math.nextafter(x, y),
+        .scalar_remquo_rem => math.remquo_rem(x, y),
+        _ => error ComptimeErr.UnsupportedOp,
+    }
+}
+
+fn eval_f32_binary(op: HostOperation, x: f32, y: f32) -> !ComptimeErr f32 {
+    op match {
+        .float_copysign => math.copysign(x, y),
+        .float_pow => math.pow(x, y),
+        .float_min => math.minimumnum(x, y),
+        .float_max => math.maximumnum(x, y),
+        .scalar_minimum => math.minimum(x, y),
+        .scalar_maximum => math.maximum(x, y),
+        .scalar_atan2 => math.atan2(x, y),
+        .scalar_hypot => math.hypot(x, y),
+        .scalar_fdim => math.fdim(x, y),
+        .scalar_nextafter => math.nextafter(x, y),
+        .scalar_remquo_rem => math.remquo_rem(x, y),
+        _ => error ComptimeErr.UnsupportedOp,
+    }
+}
+
+fn classify_bits16(op: HostOperation, raw: u32, is_bf16: bool) -> bool {
+    let sign = raw'bitvec[15..16].as(u32) != 0u32;
+    let (exp, max_exp, mant) = if is_bf16 {
+        (raw'bitvec[7..15].as(u32), 0xFFu32, raw'bitvec[0..7].as(u32))
+    } else {
+        (raw'bitvec[10..15].as(u32), 0x1Fu32, raw'bitvec[0..10].as(u32))
+    }
+    op match {
+        .scalar_isnan => exp == max_exp and mant != 0u32,
+        .scalar_isinf => exp == max_exp and mant == 0u32,
+        .scalar_isfinite => exp != max_exp,
+        .scalar_isnormal => exp != 0u32 and exp != max_exp,
+        .scalar_issubnormal => exp == 0u32 and mant != 0u32,
+        _ => sign,
+    }
+}
 
 impl:target_ops Vm {
     fn fixed_integer(*self, value: ComptimeVal, width: usize) -> !ComptimeErr APInt {
@@ -217,6 +402,183 @@ impl:target_ops Vm {
         error ComptimeErr.UnsupportedOp
     }
 
+    fn float_as_f32(*self, k: u8, v: ComptimeVal) -> !ComptimeErr f32 {
+        return v.raw32()'bitvec.as(f32) while k == 6u8;
+        let ap = self.decoded(k, v)!;
+        let wide_f = ap.convert(apfloat.BINARY32)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        wide_f.to_bits().magnitude_word(0usize)'bitvec.as(f32)
+    }
+
+    fn store_f32_result(*self, k: u8, val: f32) -> !ComptimeErr ComptimeVal {
+        let bits = val'bitvec.as(u32);
+        return ComptimeVal.from_narrow(6u8, bits).unwrap() while k == 6u8;
+        let n = num_big.BigInt.from_u64(bits.as(u64))! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let ap = apfloat.APFloat.from_bits(apfloat.BINARY32, n.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let narrowed = ap.convert(floating.encoding(k))! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        self.store_float(k, narrowed.ref)
+    }
+
+    fn ap_as_bigint(v: *APInt, signed: bool) -> !ComptimeErr num_big.BigInt {
+        return v.signed() while signed;
+        let zero = num_big.BigInt.from_u64(0u64)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        zero.ref.add(v.unsigned())! {
+            _ => error ComptimeErr.AllocationFailed,
+        }
+    }
+
+    fn float_intrinsic(
+        *self,
+        f: Frame,
+        i: Inst,
+        op: HostOperation,
+        tail: *Vec<u32>,
+    ) -> !ComptimeErr ComptimeVal {
+        let source = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
+        let k? = floating.target(source) else { return error ComptimeErr.InvalidValue; }
+        return error ComptimeErr.InvalidValue while k == 10u8;
+
+        let is_classify = op
+            matches .scalar_isnan
+            or .scalar_isinf
+            or .scalar_isfinite
+            or .scalar_isnormal
+            or .scalar_issubnormal
+            or .scalar_signbit;
+        if is_classify {
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize or i.ty != TermId.ty_bool;
+            let v0 = self.get(f, tail[0usize].*)!;
+            let flag = if k == 9u8 {
+                let x = self.float_bits(v0)!'bitvec.as(f64);
+                op match {
+                    .scalar_isnan => math.isnan(x),
+                    .scalar_isinf => math.isinf(x),
+                    .scalar_isfinite => math.isfinite(x),
+                    .scalar_isnormal => math.isnormal(x),
+                    .scalar_issubnormal => math.issubnormal(x),
+                    _ => math.signbit(x),
+                }
+            } else if k == 6u8 {
+                let x = v0.raw32()'bitvec.as(f32);
+                op match {
+                    .scalar_isnan => math.isnan(x),
+                    .scalar_isinf => math.isinf(x),
+                    .scalar_isfinite => math.isfinite(x),
+                    .scalar_isnormal => math.isnormal(x),
+                    .scalar_issubnormal => math.issubnormal(x),
+                    _ => math.signbit(x),
+                }
+            } else {
+                classify_bits16(op, v0.raw32(), k == 8u8)
+            }
+            return ComptimeVal.from_bool(flag);
+        }
+
+        if op == .scalar_lgamma_sign {
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize or i.ty != TermId.ty_i32;
+            let v0 = self.get(f, tail[0usize].*)!;
+            let sign = if k == 9u8 {
+                math.lgamma_sign(self.float_bits(v0)!'bitvec.as(f64))
+            } else {
+                math.lgamma_sign(self.float_as_f32(k, v0)!)
+            }
+            return self.arena.signed(sign.as(i64), TermId.ty_i32);
+        }
+
+        if op == .scalar_remquo_quo {
+            return error ComptimeErr.InvalidBody while tail.len() != 2usize or i.ty != TermId.ty_i32;
+            let v0 = self.get(f, tail[0usize].*)!;
+            let v1 = self.get(f, tail[1usize].*)!;
+            let quo = if k == 9u8 {
+                math.remquo_quo(self.float_bits(v0)!'bitvec.as(f64), self.float_bits(v1)!'bitvec.as(f64))
+            } else {
+                math.remquo_quo(self.float_as_f32(k, v0)!, self.float_as_f32(k, v1)!)
+            }
+            return self.arena.signed(quo.as(i64), TermId.ty_i32);
+        }
+
+        return error ComptimeErr.InvalidBody while source != i.ty;
+
+        if op == .float_fma {
+            return error ComptimeErr.InvalidBody while tail.len() != 3usize;
+            let v0 = self.get(f, tail[0usize].*)!;
+            let v1 = self.get(f, tail[1usize].*)!;
+            let v2 = self.get(f, tail[2usize].*)!;
+            if k == 9u8 {
+                let r = math.fma(
+                    self.float_bits(v0)!'bitvec.as(f64),
+                    self.float_bits(v1)!'bitvec.as(f64),
+                    self.float_bits(v2)!'bitvec.as(f64),
+                );
+                return self.arena.float64(r'bitvec.as(u64));
+            }
+            let r = math.fma(self.float_as_f32(k, v0)!, self.float_as_f32(k, v1)!, self.float_as_f32(k, v2)!);
+            return self.store_f32_result(k, r);
+        }
+
+        if op == .scalar_powi or op == .scalar_ldexp {
+            return error ComptimeErr.InvalidBody while tail.len() != 2usize;
+            let v0 = self.get(f, tail[0usize].*)!;
+            let exp_val = self.arena.int_value(self.get(f, tail[1usize].*)!).ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.IntegerOverflow while exp_val < i32.MIN.as(i128) or exp_val > i32.MAX.as(i128);
+            let exp = exp_val.as(i32);
+            if k == 9u8 {
+                let x = self.float_bits(v0)!'bitvec.as(f64);
+                let r = if op == .scalar_powi { math.powi(x, exp) } else { math.ldexp(x, exp) }
+                return self.arena.float64(r'bitvec.as(u64));
+            }
+            let x = self.float_as_f32(k, v0)!;
+            let r = if op == .scalar_powi { math.powi(x, exp) } else { math.ldexp(x, exp) }
+            return self.store_f32_result(k, r);
+        }
+
+        let is_binary = op
+            matches .float_copysign
+            or .float_pow
+            or .float_min
+            or .float_max
+            or .scalar_minimum
+            or .scalar_maximum
+            or .scalar_atan2
+            or .scalar_hypot
+            or .scalar_fdim
+            or .scalar_nextafter
+            or .scalar_remquo_rem;
+        if is_binary {
+            return error ComptimeErr.InvalidBody while tail.len() != 2usize;
+            let v0 = self.get(f, tail[0usize].*)!;
+            let v1 = self.get(f, tail[1usize].*)!;
+            if k == 9u8 {
+                let r = eval_f64_binary(
+                    op,
+                    self.float_bits(v0)!'bitvec.as(f64),
+                    self.float_bits(v1)!'bitvec.as(f64),
+                )!;
+                return self.arena.float64(r'bitvec.as(u64));
+            }
+            let r = eval_f32_binary(op, self.float_as_f32(k, v0)!, self.float_as_f32(k, v1)!)!;
+            return self.store_f32_result(k, r);
+        }
+
+        return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+        let v0 = self.get(f, tail[0usize].*)!;
+        if k == 9u8 {
+            let r = eval_f64_unary(op, self.float_bits(v0)!'bitvec.as(f64))!;
+            return self.arena.float64(r'bitvec.as(u64));
+        }
+        let r = eval_f32_unary(op, self.float_as_f32(k, v0)!)!;
+        self.store_f32_result(k, r)
+    }
+
     fn intrinsic(
         *self,
         f: Frame,
@@ -230,8 +592,16 @@ impl:target_ops Vm {
             return error ComptimeErr.UnsupportedOp;
         }
         return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
+        if is_float_scalar_op(op) {
+            return self.float_intrinsic(f, i, op, tail);
+        }
         let arity = op match {
-            .count_ones or .leading_zeros or .trailing_zeros or .reverse_bits or .swap_bytes => 1usize,
+            .count_ones
+            or .leading_zeros
+            or .trailing_zeros
+            or .reverse_bits
+            or .swap_bytes
+            or .scalar_abs => 1usize,
             .bit_and
             or .bit_or
             or .bit_xor
@@ -242,7 +612,16 @@ impl:target_ops Vm {
             or .wrapping_mul
             or .wrapping_sub
             or .wrapping_shl
-            or .wrapping_shr => 2usize,
+            or .wrapping_shr
+            or .scalar_add_sat
+            or .scalar_sub_sat
+            or .scalar_min
+            or .scalar_max
+            or .scalar_add_overflow
+            or .scalar_sub_overflow
+            or .scalar_mul_overflow
+            or .scalar_mul_high => 2usize,
+            .scalar_fshl or .scalar_fshr => 3usize,
             .copy_memory
             or .move_memory
             or .fill_memory
@@ -272,7 +651,85 @@ impl:target_ops Vm {
 
             return self.arena.unsigned(count.as(u64), i.ty);
         }
+
+        if op == .scalar_add_overflow or op == .scalar_sub_overflow or op == .scalar_mul_overflow {
+            return error ComptimeErr.InvalidBody while i.ty != TermId.ty_bool;
+            let b = self.fixed_integer(self.get(f, tail[1usize].*)!, width)!;
+            let a_big = Self.ap_as_bigint(a.ref, shape.signed)!;
+            let b_big = Self.ap_as_bigint(b.ref, shape.signed)!;
+            let exact = (op match {
+                .scalar_add_overflow => a_big.ref.add(b_big.ref),
+                .scalar_sub_overflow => a_big.ref.sub(b_big.ref),
+                _ => a_big.ref.mul(b_big.ref),
+            })! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let one = num_big.BigInt.from_u64(1u64)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let overflow = if shape.signed {
+                let lim = one.ref.try_shl(width - 1usize)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let max_val = lim.ref.sub(one.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let min_val = lim.ref.neg_cloned()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                exact.ref.cmp_ref(min_val.ref) == .less or exact.ref.cmp_ref(max_val.ref) == .greater
+            } else {
+                let lim = one.ref.try_shl(width)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                exact.is_negative() or exact.ref.cmp_ref(lim.ref) != .less
+            }
+            return ComptimeVal.from_bool(overflow);
+        }
+
         return error ComptimeErr.InvalidBody while source != i.ty;
+
+        if op == .scalar_abs {
+            let s = a.signed();
+            let mag = if s.is_negative() {
+                s.ref.neg_cloned()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            } else {
+                s
+            }
+            let result = APInt.from_int(width, mag.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return self.fixed_result(result.ref, i.ty, shape.signed);
+        }
+
+        if op == .scalar_fshl or op == .scalar_fshr {
+            let b = self.fixed_integer(self.get(f, tail[1usize].*)!, width)!;
+            let amt = self.bit_operand(f, tail[2usize].*)!;
+            let shift = amt % width;
+            if shift == 0usize {
+                return self.fixed_result(if op == .scalar_fshl { a.ref } else { b.ref }, i.ty, shape.signed);
+            }
+            let hi_shift = if op == .scalar_fshl { shift } else { width - shift }
+            let lo_shift = if op == .scalar_fshl { width - shift } else { shift }
+            let hi_part = a.unsigned().try_shl(hi_shift)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let lo_part = b.unsigned().try_shr(lo_shift)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let hi_ap = APInt.from_int(width, hi_part.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            let lo_ap = APInt.from_int(width, lo_part.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            let result = hi_ap.logic(.bit_or, lo_ap.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return self.fixed_result(result.ref, i.ty, shape.signed);
+        }
 
         if op == .reverse_bits or op == .swap_bytes {
             return error ComptimeErr.InvalidValue while op == .swap_bytes and width % 8usize != 0usize;
@@ -341,6 +798,96 @@ impl:target_ops Vm {
             return self.fixed_result(result.ref, i.ty, shape.signed);
         }
         let b = self.fixed_integer(self.get(f, tail[1usize].*)!, width)!;
+
+        if op == .scalar_min or op == .scalar_max {
+            let ord = if shape.signed {
+                let sa = a.signed();
+                let sb = b.signed();
+                sa.ref.cmp_ref(sb.ref)
+            } else {
+                a.unsigned().cmp_ref(b.unsigned())
+            }
+            let pick_a = if op == .scalar_min { ord != .greater } else { ord != .less }
+            return self.fixed_result(if pick_a { a.ref } else { b.ref }, i.ty, shape.signed);
+        }
+
+        if op == .scalar_add_sat or op == .scalar_sub_sat {
+            let a_big = Self.ap_as_bigint(a.ref, shape.signed)!;
+            let b_big = Self.ap_as_bigint(b.ref, shape.signed)!;
+            let exact = (if op == .scalar_add_sat { a_big.ref.add(b_big.ref) } else { a_big.ref.sub(b_big.ref) })! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let one = num_big.BigInt.from_u64(1u64)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let clamped = if shape.signed {
+                let lim = one.ref.try_shl(width - 1usize)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let max_val = lim.ref.sub(one.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let min_val = lim.ref.neg_cloned()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                if exact.ref.cmp_ref(min_val.ref) == .less {
+                    min_val
+                } else if exact.ref.cmp_ref(max_val.ref) == .greater {
+                    max_val
+                } else {
+                    exact
+                }
+            } else {
+                let lim = one.ref.try_shl(width)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let max_val = lim.ref.sub(one.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                if exact.is_negative() {
+                    num_big.BigInt.from_u64(0u64)! {
+                        _ => return error ComptimeErr.AllocationFailed,
+                    }
+                } else if exact.ref.cmp_ref(max_val.ref) == .greater {
+                    max_val
+                } else {
+                    exact
+                }
+            }
+            let result = APInt.from_int(width, clamped.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return self.fixed_result(result.ref, i.ty, shape.signed);
+        }
+
+        if op == .scalar_mul_high {
+            let a_big = Self.ap_as_bigint(a.ref, shape.signed)!;
+            let b_big = Self.ap_as_bigint(b.ref, shape.signed)!;
+            let prod = a_big.ref.mul(b_big.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let wide_ap = APInt.from_int(width * 2usize, prod.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            let shifted = if shape.signed and wide_ap.sign_bit() {
+                let neg = wide_ap.bit_not();
+                let mag = neg.unsigned().try_shr(width)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let r = APInt.from_int(width, mag.ref)! {
+                    _ => return error ComptimeErr.InvalidValue,
+                }
+                r.bit_not()
+            } else {
+                let mag = wide_ap.unsigned().try_shr(width)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                APInt.from_int(width, mag.ref)! {
+                    _ => return error ComptimeErr.InvalidValue,
+                }
+            }
+            return self.fixed_result(shifted.ref, i.ty, shape.signed);
+        }
 
         if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
             let n = (op match {
