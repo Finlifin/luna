@@ -3320,16 +3320,28 @@ fn lift_nested_gamma_early_exit(
         continue while (gk_had_val and cont_row.results.len_usize() != 1usize)
             or (not gk_had_val and not cont_row.results.is_empty());
 
-        -- Walk up enclosing `gamma_branch`es to `root`, verifying each link is trailing.
+        -- Walk up enclosing `gamma_branch`es until reaching `root` or a tail region
+        -- (`value_tail` / `void_tail`) that `fold_region_guard` can fold directly.
         var chain_gammas = Vec<FlowNodeId>.new();
         var chain_arms = Vec<FlowRegionId>.new();
         var chain_others = Vec<FlowRegionId>.new();
         chain_gammas.push(gk);
         var cur_gamma = gk;
         var cur_region = gk_hot.region;
+        var stop_region = root;
         var chain_ok = true;
         var hops = 0usize;
         while cur_region != root {
+            let is_tail_stop = chain_gammas.len() >= 2usize
+                and (if no_result {
+                    void_tail(graph, cur_region, root, last)
+                } else {
+                    value_tail(graph, cur_region, root, last)
+                });
+            if is_tail_stop {
+                stop_region = cur_region;
+                break;
+            }
             hops += 1usize;
             if hops > graph.region_count() {
                 chain_ok = false;
@@ -3597,19 +3609,24 @@ fn lift_nested_gamma_early_exit(
         }
 
         -- 4. Emit top-level guard `gamma_branch(did_exit) { early_exit(exit_val?) } else {}`
-        --    immediately after `G_0` in `root`.
+        --    immediately after `G_0` in `stop_region`.
+        let stop_row = graph.region_row(stop_region).unwrap();
+        var stop_states = Vec<StateChainId>.new();
+        for k in stop_row.state_in.start_usize()..stop_row.state_in.end_usize() {
+            stop_states.push(StateChainId.new(graph.extra_word(k).unwrap()).unwrap());
+        }
         let g0 = chain_gammas.get(chain_gammas.len() - 1usize).unwrap();
         var inserted = Vec<u32>.new();
         let top_flag = if child_flag_idx == 0u32 {
             FlowValId.out_at(g0.raw_u32()).unwrap()
         } else {
-            let fnid = emit_region_out_node(graph, root, g0, child_flag_idx, ty_bool)!;
+            let fnid = emit_region_out_node(graph, stop_region, g0, child_flag_idx, ty_bool)!;
             inserted.push(fnid.raw_u32());
             FlowValId.out_at(fnid.raw_u32()).unwrap()
         }
         var top_eval_opt: ?FlowValId = null;
         if not no_result {
-            let enid = emit_region_out_node(graph, root, g0, child_eval_idx, exit_hot.result_ty)!;
+            let enid = emit_region_out_node(graph, stop_region, g0, child_eval_idx, exit_hot.result_ty)!;
             inserted.push(enid.raw_u32());
             top_eval_opt = FlowValId.out_at(enid.raw_u32()).unwrap();
         }
@@ -3619,13 +3636,13 @@ fn lift_nested_gamma_early_exit(
                 .append_region(
                     FlowRegionRow {
                         kind: .gamma,
-                        purity_bound: root_row.purity_bound,
+                        purity_bound: stop_row.purity_bound,
                         owner_node: null,
-                        parent: root,
+                        parent: stop_region,
                         args: ExtraSlice.EMPTY,
                         results: ExtraSlice.EMPTY,
-                        state_in: root_row.state_in,
-                        state_out: root_row.state_out,
+                        state_in: stop_row.state_in,
+                        state_out: stop_row.state_out,
                         nodes: ExtraSlice.EMPTY,
                     },
                 );
@@ -3634,13 +3651,13 @@ fn lift_nested_gamma_early_exit(
                 .append_region(
                     FlowRegionRow {
                         kind: .gamma,
-                        purity_bound: root_row.purity_bound,
+                        purity_bound: stop_row.purity_bound,
                         owner_node: null,
-                        parent: root,
+                        parent: stop_region,
                         args: ExtraSlice.EMPTY,
                         results: ExtraSlice.EMPTY,
-                        state_in: root_row.state_in,
-                        state_out: root_row.state_out,
+                        state_in: stop_row.state_in,
+                        state_out: stop_row.state_out,
                         nodes: ExtraSlice.EMPTY,
                     },
                 );
@@ -3671,9 +3688,9 @@ fn lift_nested_gamma_early_exit(
             graph
                 .encode_packet(
                     [top_flag].as_slice(),
-                    root_states.as_slice(),
+                    stop_states.as_slice(),
                     Slice<TypeId>.empty(),
-                    root_states.as_slice(),
+                    stop_states.as_slice(),
                     [guard_then.raw_u32(), guard_else.raw_u32()].as_slice(),
                 );
         let guard_nid =
@@ -3682,7 +3699,7 @@ fn lift_nested_gamma_early_exit(
                     FlowNodeHotRow {
                         op: .gamma_branch,
                         flags: FlowNodeFlags.STATEFUL_PACKET,
-                        region: root,
+                        region: stop_region,
                         result_ty: ty_unit,
                         data: guard_data,
                     },
@@ -3707,8 +3724,8 @@ fn lift_nested_gamma_early_exit(
         }
         inserted.push(guard_nid.raw_u32());
 
-        -- Splice `inserted` immediately after `g0` in `root.nodes`.
-        var r_upd = graph.region_row(root).unwrap();
+        -- Splice `inserted` immediately after `g0` in `stop_region.nodes`.
+        var r_upd = graph.region_row(stop_region).unwrap();
         var new_rnodes = Vec<u32>.with_capacity(r_upd.nodes.len_usize() + inserted.len());
         for k in r_upd.nodes.start_usize()..r_upd.nodes.end_usize() {
             let raw = graph.extra_word(k).unwrap();
@@ -3720,7 +3737,7 @@ fn lift_nested_gamma_early_exit(
             }
         }
         r_upd.nodes = graph.push_extra_words(new_rnodes.as_slice());
-        graph.try_update_region_row(root, r_upd)! {
+        graph.try_update_region_row(stop_region, r_upd)! {
             _ => return error LoweringErr.InvalidLowering,
         }
         return true;
@@ -5769,7 +5786,7 @@ where
 -- the round, then reclaim dead nodes after normalization. Reserve a
 -- final budget for sites inside loops. Explicit always hints still
 -- pass through the regular feature, frame and recursion gates.
-pub const CALLER_GROWTH_LIMIT: usize = 8usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
+pub const CALLER_GROWTH_LIMIT: usize = 24usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
 
 -- Constant operands enable folding, while a private address gives
 -- scalar promotion a chance to remove the materialized argument.

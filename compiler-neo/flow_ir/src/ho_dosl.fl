@@ -1560,6 +1560,97 @@ where use std.mem.alloc_binding
         refined += 1u32;
     }
 
+    -- If the entire function contains zero stores, calls, atomics, effects, or
+    -- volatile ops, non-volatile `mem_load`s on `system_io` are pure memory reads
+    -- and can be placed on a `mem_disjoint(k)` chain so LICM/PRE can hoist
+    -- mandatory-prefix invariant loads while preserving trap ordering.
+    var fn_is_readonly = next_group < MAX_DISJOINT_MEM_CHAINS;
+    if fn_is_readonly {
+        for i in 0usize..n {
+            let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+            let hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+            continue while hot.flags.is_dead;
+            if hot.flags.is_volatile or hot.flags.has_dialect_ext {
+                fn_is_readonly = false;
+                break;
+            }
+            let mutates = hot.op match {
+                .mem_store
+                or .bit_mem_write
+                or .simd_mem
+                or .apply_direct
+                or .apply_indirect
+                or .apply_dyn
+                or .intrinsic_call
+                or .handle_scope
+                or .eff_request
+                or .eff_resume
+                or .eff_stack_pool
+                or .osdc_drop_node
+                or .osdc_drop_call
+                or .atomic_op
+                or .cpu_hint
+                or .read_cycle_counter
+                or .dialect_ext => true,
+                _ => false,
+            }
+            if mutates {
+                fn_is_readonly = false;
+                break;
+            }
+        }
+    }
+    if fn_is_readonly {
+        var ro_chain: ?StateChainId = null;
+        for i in 0usize..n {
+            let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+            var hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+            continue while hot.flags.is_dead
+                or hot.flags.is_volatile
+                or not hot.flags.has_state_edge
+                or not hot.flags.is_packet
+                or hot.op != .mem_load;
+            let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+            continue while pkt.state_in.len_usize() != 1usize or pkt.state_out.len_usize() != 1usize;
+            let cur_chain? = graph.packet_state_in(pkt, 0usize) else { continue; }
+            continue while graph.packet_state_out(pkt, 0usize) != cur_chain;
+            continue while not (graph.state_chain_kind(cur_chain) matches .system_io?);
+            let target_chain = if ro_chain is existing? do {
+                existing
+            } else {
+                let created = graph.try_push_state_chain(StateChainKind.mem_disjoint(next_group))!;
+                next_group += 1u32;
+                ro_chain = created;
+                created
+            }
+            var vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+            for k in 0usize..pkt.val_in.len_usize() {
+                vin.try_push(graph.packet_val_in(pkt, k).unwrap())!;
+            }
+            var vout = Vec<u32, .A = A, .allocator = alloc>.new();
+            for k in 0usize..pkt.val_out_tys.len_usize() {
+                vout.try_push(graph.extra_word(pkt.val_out_tys.start_usize() + k).unwrap())!;
+            }
+            var aux = Vec<u32, .A = A, .allocator = alloc>.new();
+            for k in 0usize..pkt.aux.len_usize() {
+                aux.try_push(graph.packet_aux(pkt, k).unwrap())!;
+            }
+            let sin = [target_chain];
+            hot.data =
+                try_encode_packet_raw_tys(
+                    graph,
+                    vin.as_slice(),
+                    sin.as_slice(),
+                    vout.as_slice(),
+                    sin.as_slice(),
+                    aux.as_slice(),
+                )!;
+            graph.try_update_hot_row(nid, hot)!;
+            try_append_chain_to_enclosing(graph, hot.region, target_chain)!;
+            refined += 1u32;
+        }
+    }
+
     refined
 }
 

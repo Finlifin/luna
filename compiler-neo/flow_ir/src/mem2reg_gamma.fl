@@ -35,6 +35,78 @@ use std.prelude.*;
 const MAX_GAMMA_PROMOTED_FIELDS: usize = 8usize;
 const MAX_FORWARD_TRACKED_STORES: usize = 32usize;
 
+fn slot_has_overlapping_store(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    slot_val: FlowValId,
+    off: u32,
+    width: u32,
+) -> bool
+where use std.mem.alloc_binding
+{
+    return true while not slot_val.is_node_out();
+    let slot_nid? = FlowNodeId.from_index(slot_val.slot_index()) else { return true; }
+    let slot_hot? = graph.hot_row(slot_nid) else { return true; }
+    return true while slot_hot.op != .stack_slot or slot_hot.flags.is_packet or slot_hot.flags.is_dead;
+    let n = graph.node_count();
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        var touches_slot = false;
+        var ptr_off = 0u32;
+        for k in 0usize..pkt.val_in.len_usize() {
+            let arg? = graph.packet_val_in(pkt, k) else { continue; }
+            if strip_ptr_field_chain(graph, arg) is (root_v, base_off)? do {
+                if root_v == slot_val {
+                    touches_slot = true;
+                    if k == 0usize {
+                        ptr_off = base_off;
+                    }
+                    break;
+                }
+            }
+        }
+        continue while not touches_slot;
+        continue while is_sroa_projection_op(hot.op)
+            or hot.op == .mem_load
+            or hot.op == .field_get
+            or hot.op == .enum_tag_get;
+        if hot.op != .mem_store {
+            return true;
+        }
+        let (disp, sw)? = private_access(graph, hot.op, pkt) else { return true; }
+        let total? = ptr_off.checked_add(disp) else { return true; }
+        if total < off + width and off < total + sw {
+            return true;
+        }
+    }
+    false
+}
+
+fn balanced_load_state_chain(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> Tuple<bool, ?StateChainId>
+where use std.mem.alloc_binding
+{
+    let (simple, ch) = single_state_chain_exact(graph, nid);
+    return (true, ch) while simple;
+    let pkt? = graph.decode_packet(nid) else { return (false, null); }
+    let n_in = pkt.state_in.len_usize();
+    return (false, null) while n_in == 0usize or n_in != pkt.state_out.len_usize();
+    var picked: ?StateChainId = null;
+    for k in 0usize..n_in {
+        let sin? = graph.packet_state_in(pkt, k) else { return (false, null); }
+        let sout? = graph.packet_state_out(pkt, k) else { return (false, null); }
+        return (false, null) while sin != sout;
+        if picked.is_none() or (graph.state_chain_kind(sin) matches .mem_disjoint(_)?) {
+            picked = sin;
+        }
+    }
+    (true, picked)
+}
+
 -- 向上追踪 0 或多跳纯 `ptr_field` / 常量下标 `ptr_elem` 链，返回 `(根值, 累计字节偏移)`
 fn strip_ptr_field_chain(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -772,7 +844,7 @@ where use std.mem.alloc_binding
             }
             return false while hot.op != .mem_load and hot.op != .field_get and hot.op != .enum_tag_get;
             let (disp, width)? = private_access(graph, hot.op, pkt) else { return false; }
-            let (simple, ch) = single_state_chain_exact(graph, nid);
+            let (simple, ch) = balanced_load_state_chain(graph, nid);
             return false while not simple
                 or pkt.val_in.len_usize() != 1usize
                 or pkt.val_out_tys.len_usize() != 1usize
@@ -899,6 +971,38 @@ where use std.mem.alloc_binding
             for fi in 0usize..n_fields {
                 let f = sorted_fields[fi].*;
                 let load_off = src.base_off + f.offset;
+                if
+                    src.kind == .slot
+                        and is_pad_safe_scalar_ty(f.ty)
+                        and not slot_has_overlapping_store(graph, src.base_val, load_off, f.width)
+                {
+                    let const_op = if f.ty.term() == TermId.ty_f32 or f.ty.term() == TermId.ty_f64 {
+                        FlowOpKind.const_float
+                    } else {
+                        FlowOpKind.const_int
+                    }
+                    let cnid =
+                        graph
+                            .try_append_node(
+                                FlowNodeHotRow {
+                                    op: const_op,
+                                    flags: FlowNodeFlags.PURE_INLINE,
+                                    region: arid,
+                                    result_ty: f.ty,
+                                    data: 0u64,
+                                },
+                                FlowNodeColdRow {
+                                    span: span,
+                                    origin_inst: null,
+                                    dialect_op: null,
+                                    proof_tag: 0u32,
+                                },
+                                RuntimeEnvId.empty,
+                            )!;
+                    an.try_push(cnid.raw_u32())!;
+                    loaded_vals.try_push(FlowValId.out_at(cnid.raw_u32()).unwrap())!;
+                    continue;
+                }
                 let ldata =
                     graph
                         .try_encode_packet(
