@@ -163,14 +163,36 @@ impl Native {
 
     fn products(
         *self,
+        bindings: *Bindings,
         selected: ?DeclId,
         entry: ?DeclId,
         kind: ArtifactKind,
         single: bool,
         .tests: Slice<DeclId> = Slice<DeclId>.empty(),
-    ) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
+    ) -> !DriverErr Vec<Vec<u8>>
+    where
+        quote fc: *Fcu,
+        requires separated(fc, bindings),
+    {
         let opts = self.options.*;
         let test_wrappers = not tests.is_empty();
+        if opts.llvm_via_flow and not test_wrappers {
+            let (cpu_owned, feat_str) = self.resolved_llvm_target()!;
+            return flow_llvm_build
+                .build_products<fc>(
+                    self.host.*,
+                    self.pkg.*,
+                    selected,
+                    entry,
+                    kind,
+                    single,
+                    self.req.*,
+                    opts,
+                    bindings,
+                    cpu_owned.as_str(),
+                    feat_str.as_str(),
+                );
+        }
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
         var methods = Vec<luna_iir.CodegenMethod>.new();
         timings.analysis_boundary("iir_instances");
@@ -180,7 +202,7 @@ impl Native {
                     self.pkg.*,
                     selected,
                     opts,
-                    self.bindings.*,
+                    bindings,
                     null,
                     .roots = tests,
                     .cases = cases.ref,
@@ -200,7 +222,7 @@ impl Native {
                     .remap_prefixes = self.req.remap_path_prefixes.*,
                 )!;
 
-        info.freeze_projections<fc>(self.bindings.*.world, units.as_slice())! {
+        info.freeze_projections<fc>(bindings.world, units.as_slice())! {
             _ => return error DriverErr.CompilationFailed,
         }
         let (cpu_owned, feat_str) = self.resolved_llvm_target()!;
@@ -244,12 +266,17 @@ impl Native {
             )
     }
 
-    fn objects(*self, id: DeclId) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
+    fn objects(*self, bindings: *Bindings, id: DeclId) -> !DriverErr Vec<Vec<u8>>
+    where
+        quote fc: *Fcu,
+        requires separated(fc, bindings),
+    {
         let emit_bitcode = self.options.lto_mode.* == .thin
             or self.options.lto_mode.* == .full
             or (self.options.lto_mode.* == .auto_lto and self.options.thin_lto.*);
         self
             .products<fc>(
+                bindings,
                 id,
                 id,
                 if emit_bitcode { .thinlto_bitcode } else { .native_object },
@@ -320,6 +347,7 @@ fn execute(
 where
     quote fc: *Fcu,
     requires separated(union_view(fc, bindings, host), log),
+    requires separated(fc, bindings),
     requires separated(fc, req'reach),
 {
     let abi = host.backend_abi_id();
@@ -339,13 +367,13 @@ where
         cache: cache.as_str(),
     }
 
-    return test_runner.run<fc>(build.ref, log) while cmd == .test_cmd;
+    return test_runner.run<fc>(build.ref, bindings, log) while cmd == .test_cmd;
     let main = find_main(fc, pkg)!;
     if emits_module(cmd, req) {
         let (kind, suffix) = file_kind(cmd)!;
         let wrapper = if selected.is_none() or main == selected { main } else { null }
         let path = if cmd matches .dump_cmd(_) { String.new() } else { destination(req, suffix)! }
-        let bytes = build.products<fc>(selected, wrapper, kind, true)!;
+        let bytes = build.products<fc>(bindings, selected, wrapper, kind, true)!;
 
         if cmd matches .dump_cmd(_) {
             for i in 0usize..bytes.len() {
@@ -375,7 +403,7 @@ where
     build.options.lto_mode = lto_mode;
     build.options.thin_lto = thin or full_lto;
     let (link_cpu, _) = build.resolved_llvm_target()!;
-    let bytes = build.objects<fc>(id)!;
+    let bytes = build.objects<fc>(bindings, id)!;
     timings.analysis_boundary("link");
 
     if cmd == .run_cmd {

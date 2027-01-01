@@ -131,14 +131,20 @@ fn pre_inline_clean_flow(
     .tuning: ?luna_pipeline.TuningSnapshot = null,
     .inline_scale: u32 = inline_budget_scale(),
     .err_out: ?*MidendErrInfo = null,
+    .skip_mem2reg: bool = false,
 ) -> !DriverErr void {
     return while profile == .debug;
     let decl = graph.physical_key.*.decl;
-    let _m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
-        e => {
-            let dmsg = std.fmt.format("pre-inline mem2reg failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str(), .err_out = err_out);
-        },
+    let m2r_slots = if not skip_mem2reg and graph.node_count() <= 2048usize.wrapping_mul(inline_scale.as(usize)) {
+        let m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
+            e => {
+                let dmsg = std.fmt.format("pre-inline mem2reg failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str(), .err_out = err_out);
+            },
+        }
+        m2r.slots_promoted
+    } else {
+        0u32
     }
     let _ifc = if_convert_pure_gammas(graph, .fold_identity = true, .tuning = tuning)! {
         e => {
@@ -170,7 +176,7 @@ fn pre_inline_clean_flow(
     }
     if timings.opt_enabled() {
         let counters = timings.OptStats {
-            slots: _m2r.slots_promoted,
+            slots: m2r_slots,
             loop_guards: _dce.loop_guards_eliminated,
         }
         counters.report("pre-inline", graph.symbol.*, decl);

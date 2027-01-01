@@ -309,7 +309,21 @@ fn lower_batch(
             tuning: tuning,
             isa: isa,
         }
-        dispatch_flow(batch.ref, workers, ptr_bytes, results)!;
+        dispatch_flow(batch.ref, workers, ptr_bytes, results)! {
+            _ => {
+                let fallback_decl = if units.len() > 0usize {
+                    units[0usize].key.decl.*
+                } else {
+                    DeclId.new(0u32).unwrap()
+                }
+                return error codegen.failure(
+                    fc,
+                    fallback_decl,
+                    "FlowIR parallel lowering",
+                    "parallel lowering worker batch failed or was cancelled",
+                );
+            },
+        }
     }
 }
 
@@ -368,10 +382,7 @@ struct LoweredSession {
 }
 
 fn is_flurry_fast_call_conv(unit: *IirUnit) -> bool {
-    unit.link_attrs.call_conv.* match {
-        .c_abi or .sysv64 or .cold_cc => false,
-        _ => true,
-    }
+    unit.link_attrs.call_conv.* == .flurry_fast
 }
 
 fn add_dag_stage(
@@ -810,6 +821,7 @@ struct PreCleanBatch {
     ptr_bytes: u32,
     tuning: luna_pipeline.TuningSnapshot,
     inline_scale: u32,
+    skip_mem2reg: bool = false,
     errs: Vec<?MidendErrInfo>,
 }
 
@@ -837,6 +849,7 @@ impl Task for PreCleanJob {
                     .tuning = batch.tuning.*,
                     .inline_scale = batch.inline_scale.*,
                     .err_out = detail.ref,
+                    .skip_mem2reg = batch.skip_mem2reg.*,
                 );
             if res matches error _ {
                 batch.errs[k].* = detail;
@@ -955,6 +968,7 @@ struct SynthMidendBatch {
     target: TargetSpec,
     tuning: luna_pipeline.TuningSnapshot,
     inline_scale: u32,
+    skip_mem2reg: bool = false,
     errs: Vec<?MidendErrInfo>,
 }
 
@@ -983,6 +997,7 @@ impl Task for SynthMidendJob {
                     .tuning = batch.tuning.*,
                     .inline_scale = batch.inline_scale.*,
                     .err_out = detail.ref,
+                    .skip_mem2reg = batch.skip_mem2reg.*,
                 );
             if pre_res matches error _ {
                 batch.errs[si].* = detail;
@@ -1064,6 +1079,7 @@ struct InlineWaveBatch {
     flows: Slice<?FlowGraph>,
     summaries: Slice<InlineSummary>,
     early: Slice<luna_flow_ir.native_inline.EarlyBody>,
+    skip_mem2reg: bool = false,
 }
 
 struct InlineWaveJob {
@@ -1109,6 +1125,7 @@ impl Task for InlineWaveJob {
             batch.flows.*,
             batch.summaries.*,
             batch.early.*,
+            .skip_mem2reg = batch.skip_mem2reg.*,
         );
         Control.proceed
     }
@@ -1133,6 +1150,7 @@ fn inline_wave_round(
     flows: Slice<?FlowGraph>,
     summaries: Slice<InlineSummary>,
     early: Slice<luna_flow_ir.native_inline.EarlyBody>,
+    .skip_mem2reg: bool = false,
 ) -> InlineWaveSlot {
     var caller_flow = caller_val;
     var pending = Vec<SymId>.new();
@@ -1213,6 +1231,7 @@ fn inline_wave_round(
                             ptr_bytes,
                             .inline_scale = inline_scale,
                             .err_out = clean_err.ref,
+                            .skip_mem2reg = skip_mem2reg,
                         );
                     if clean_res matches error _ {
                         err_out = InlineWaveErr {
@@ -1357,6 +1376,7 @@ fn run_inline_wave(
     slots: *Vec<InlineWaveSlot>,
     weights: Slice<u32>,
     workers: *codegen.WavePool<InlineWaveJob>,
+    .skip_mem2reg: bool = false,
 ) -> !DriverErr void {
     var batch = InlineWaveBatch {
         pool: fc.pool,
@@ -1371,6 +1391,7 @@ fn run_inline_wave(
         flows: flows,
         summaries: summaries,
         early: early,
+        skip_mem2reg: skip_mem2reg,
     }
     let pooled = workers.prepare(slots.len());
     var wave = InlineWaveDispatch { batch: batch.ref, slots: slots.as_slice() }
@@ -1395,6 +1416,7 @@ fn run_inlining_rounds(
     features: PipelineIsaMask,
     .workers: usize = 1usize,
     .inline_scale: u32 = inline_budget_scale(),
+    .skip_mem2reg: bool = false,
 ) -> !DriverErr std.collections.HashMap<SymId, usize>
 where
     requires separated(union_view(fc, flows, units), early),
@@ -1497,6 +1519,7 @@ where
                 slots.ref,
                 weights.as_slice(),
                 wave_pool.ref,
+                .skip_mem2reg = skip_mem2reg,
             )!;
             -- Deterministically merge wave outputs in exact wave order.
             slots.reverse();
@@ -1610,7 +1633,15 @@ fn inline_synthetic_round(
             .previous_end = previous_end,
             .inline_scale = inline_scale,
             .inlined_callees = spliced.ref,
-        )!;
+        )! {
+            _ =>
+                return error codegen.failure(
+                    fc,
+                    helper.owner_decl.unwrap_or(DeclId.new(0u32).unwrap()),
+                    "FlowIR synthetic inlining",
+                    "cross-CGU inlining round failed for synthetic effect helper",
+                ),
+        }
     helper.import_syms.append(extra.ref);
     helper.call_facts.local_frame_est_bytes = result.frame_est;
     SyntheticInlineResult { unit: helper, dependencies: deps, callees: spliced, inlined: result.inlined }
@@ -1627,6 +1658,7 @@ fn lower_all_units(
     .prof: ?*timings.PhaseTimings = null,
     .prev_bundle: ?*codegen_cache.IncBundle = null,
     .allow_cached_products: bool = false,
+    .skip_capturing_rt_synth: bool = false,
 ) -> !DriverErr LoweredSession
 where
     quote fc: *Fcu,
@@ -1672,7 +1704,19 @@ where
             layout_world.ref,
             .tag_tables = backend == .max_opt,
         )! {
-        _ => return error DriverErr.CompilationFailed,
+        _ => {
+            let fallback_decl = if units.len() > 0usize {
+                units[0usize].key.decl.*
+            } else {
+                DeclId.new(0u32).unwrap()
+            }
+            return error codegen.failure(
+                fc,
+                fallback_decl,
+                "rodata collection",
+                "failed to collect rodata constants and static initializers",
+            );
+        },
     }
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, units.len());
@@ -2054,7 +2098,7 @@ where
         continue while prof == .debug;
         pre_clean_indices.push(i);
     }
-    if not pre_clean_indices.is_empty() {
+    if backend != .llvm and not pre_clean_indices.is_empty() {
         var ran_pre_par = false;
         if workers > 1usize and pre_clean_indices.len() >= 2usize {
             var pre_errs = Vec<?MidendErrInfo>.with_capacity(pre_clean_indices.len());
@@ -2068,6 +2112,7 @@ where
                 ptr_bytes: ptr_bytes,
                 tuning: tuning,
                 inline_scale: inline_scale,
+                skip_mem2reg: backend == .llvm,
                 errs: pre_errs,
             }
             let dispatched = dispatch_pre_clean(pre_batch.ref, workers)!;
@@ -2095,6 +2140,7 @@ where
                         .fc = fc,
                         .tuning = tuning,
                         .inline_scale = inline_scale,
+                        .skip_mem2reg = backend == .llvm,
                     )!;
                 }
             }
@@ -2130,7 +2176,19 @@ where
     -- Phase 2A: Run multi-round cross-CGU inlining.
     if run_inlining {
         var early = Vec<luna_flow_ir.native_inline.EarlyBody>.new();
-        var positions =
+        var positions = if backend == .llvm {
+            -- For LLVM, delegate ordinary cross-CGU inlining to LLVM's InlinerPass + ThinLTO,
+            -- while keeping `positions` populated so private effect-handler specialization below
+            -- still eliminates `flurry_find_operation` in hot loops.
+            var map = std.collections.HashMap<SymId, usize>.with_capacity(unit_syms.len());
+            for pi in 0usize..unit_syms.len() {
+                let psym = unit_syms[pi].*;
+                if not map.contains_key(psym) {
+                    let _ = map.insert(psym, pi);
+                }
+            }
+            map
+        } else {
             run_inlining_rounds(
                 fc,
                 ptr_bytes,
@@ -2145,7 +2203,9 @@ where
                 req_features,
                 .workers = workers,
                 .inline_scale = inline_scale,
-            )!;
+                .skip_mem2reg = backend == .llvm,
+            )!
+        }
 
         -- Visit calls in handler thunks and bound versions while
         -- every ordinary callee graph and its final summary are still available.
@@ -2184,7 +2244,13 @@ where
                     .tuning = tuning,
                     .isa = req_features,
                 )! {
-                    _ => return error DriverErr.CompilationFailed,
+                    _ =>
+                        return error codegen.failure(
+                            fc,
+                            u.key.decl.*,
+                            "FlowIR bound-call lowering",
+                            "failed to lower specialized effect bound call",
+                        ),
                 }
                 let bound_owner: ?DeclId = if arm_positions.get(bound.arm) is ai? do {
                     effect_synth.synth_units[ai].owner_decl.*
@@ -2238,12 +2304,27 @@ where
                     ptr_bytes,
                     .fc = fc,
                     .inline_scale = inline_scale,
+                    .skip_mem2reg = backend == .llvm,
                 )!;
             }
 
             -- Bound versions follow all original arms in emission order.
             if helper.bound_arm is symbol? do {
-                let ai = arm_positions.get(symbol).ok_or(DriverErr.CompilationFailed)!;
+                let helper_decl = helper.owner_decl.unwrap_or(
+                    if units.len() > 0usize {
+                        units[0usize].key.decl.*
+                    } else {
+                        DeclId.new(0u32).unwrap()
+                    },
+                );
+                let ai? = arm_positions.get(symbol) else {
+                    return error codegen.failure(
+                        fc,
+                        helper_decl,
+                        "FlowIR effect specialization",
+                        "missing handler arm position for specialized bound call",
+                    );
+                }
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
@@ -2251,7 +2332,13 @@ where
                 let spliced_arm = luna_flow_ir
                     .native_inline
                     .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)! {
-                    _ => return error DriverErr.CompilationFailed,
+                    _ =>
+                        return error codegen.failure(
+                            fc,
+                            helper_decl,
+                            "FlowIR effect inlining",
+                            "failed to inline private effect arm into specialized bound call",
+                        ),
                 }
                 pre_inline_clean_flow(
                     helper.graph.ref,
@@ -2259,6 +2346,7 @@ where
                     ptr_bytes,
                     .fc = fc,
                     .inline_scale = inline_scale,
+                    .skip_mem2reg = backend == .llvm,
                 )!;
                 if spliced_arm.is_some() {
                     if synth_dep_index.get(symbol) is arm_di? do {
@@ -2400,14 +2488,26 @@ where
                         ptr_bytes,
                         .loop_callee = true,
                     )! {
-                    _ => return error DriverErr.CompilationFailed,
+                    _ =>
+                        return error codegen.failure(
+                            fc,
+                            host.owner_decl.unwrap_or(
+                                if units.len() > 0usize {
+                                    units[0usize].key.decl.*
+                                } else {
+                                    DeclId.new(0u32).unwrap()
+                                },
+                            ),
+                            "FlowIR effect inlining",
+                            "failed to inline private effect producer into synthetic helper",
+                        ),
                 }
                 changed = changed or merged.is_some();
                 effect_synth.synth_units.push(producer);
                 let _ = effect_synth.synth_units.swap(at, tail);
             }
             if changed {
-                pre_inline_clean_flow(host.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
+                pre_inline_clean_flow(host.graph.ref, .max_opt, ptr_bytes, .fc = fc, .skip_mem2reg = backend == .llvm)!;
             }
             effect_synth.synth_units.push(host);
             let _ = effect_synth.synth_units.swap(i, last);
@@ -2449,8 +2549,22 @@ where
     var midend_self_syms = Vec<?u32>.with_capacity(metas.len());
     var midend_frames = Vec<u32>.with_capacity(metas.len());
     while metas.pop() is m? do {
-        let f_slot? = flows.pop() else { return error DriverErr.CompilationFailed; }
-        let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
+        let f_slot? = flows.pop() else {
+            return error codegen.failure(
+                fc,
+                units[m.unit_idx].key.decl.*,
+                "FlowIR lowering",
+                "missing FlowGraph slot after lowering",
+            );
+        }
+        let f_val? = f_slot else {
+            return error codegen.failure(
+                fc,
+                units[m.unit_idx].key.decl.*,
+                "FlowIR lowering",
+                "empty FlowGraph slot after lowering",
+            );
+        }
         let cached_idx_opt = cached_indices.pop().unwrap_or(null);
         let was_inlined = was_inlined_flags.pop().unwrap_or(false);
         let takes_ctx = luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, units[m.unit_idx]);
@@ -2526,7 +2640,13 @@ where
                                 .loop_callee = true,
                                 .ceiling = plan.max_frame_bytes,
                             )! {
-                            _ => return error DriverErr.CompilationFailed,
+                            _ =>
+                                return error codegen.failure(
+                                    fc,
+                                    units[m.unit_idx].key.decl.*,
+                                    "FlowIR effect inlining",
+                                    "failed to inline private effect producer into caller",
+                                ),
                         } is digest? do
                     {
                         deps.push(digest);
@@ -2583,7 +2703,7 @@ where
         continue while prof == .debug;
         midend_indices.push(li);
     }
-    if not midend_indices.is_empty() {
+    if backend != .llvm and not midend_indices.is_empty() {
         let first_decl = units[lowered[midend_indices.get(0usize).unwrap()].unit_idx.*].key.decl.*;
         let _ = midend_rules.ref.prepare_phase1_rule_pool(fc, first_decl)!;
         var ran_mid_par = false;
@@ -2639,9 +2759,10 @@ where
     }
 
     -- Phase 2C: Demand-synthesize zero-libc OSDC runtime helpers ONLY when algebraic effects are active.
-    if effect_synth.uses_effect_rt or effect_synth.uses_capturing_rt {
+    let synth_capturing_rt = effect_synth.uses_capturing_rt and not skip_capturing_rt_synth;
+    if effect_synth.uses_effect_rt or synth_capturing_rt {
         let single_threaded =
-            effect_synth.uses_capturing_rt
+            synth_capturing_rt
                 and prove_closed_world_single_threaded(
                     fc,
                     units.as_slice(),
@@ -2652,14 +2773,14 @@ where
         synthesize_osdc_runtime_units(
             fc,
             effect_synth.uses_effect_rt,
-            effect_synth.uses_capturing_rt,
+            synth_capturing_rt,
             effect_synth.synth_units.ref,
             .target = opts.target,
             .single_threaded = single_threaded,
         )!;
     }
     let synth_prof = profile_for_options(backend, opts);
-    if synth_prof != .debug and not effect_synth.synth_units.is_empty() {
+    if backend != .llvm and synth_prof != .debug and not effect_synth.synth_units.is_empty() {
         for si in 0usize..effect_synth.synth_units.len() {
             let su = effect_synth.synth_units[si];
             if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
@@ -2720,6 +2841,7 @@ where
                         .fc = fc,
                         .tuning = tuning,
                         .inline_scale = inline_scale,
+                        .skip_mem2reg = backend == .llvm,
                     )!;
                 }
                 optimize_flow_midend(
@@ -2774,7 +2896,19 @@ where
                 );
         }
         specialize(layout_world.ref, candidates.ref, effect_synth.synth_units.ref, rodata.ref)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => {
+                let fallback_decl = if units.len() > 0usize {
+                    units[0usize].key.decl.*
+                } else {
+                    DeclId.new(0u32).unwrap()
+                }
+                return error codegen.failure(
+                    fc,
+                    fallback_decl,
+                    "FlowIR return ABI specialization",
+                    "failed to specialize private return ABI",
+                );
+            },
         }
         for li in 0usize..lowered.len() {
             let fg = lowered[li].flow;
@@ -2850,7 +2984,13 @@ where
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
     var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)! {
-        _ => return error DriverErr.CompilationFailed,
+        _ =>
+            return error codegen.failure(
+                fc,
+                target_decl,
+                "rodata collection",
+                "failed to collect rodata constants for hotpatch leaf",
+            ),
     }
 
     let domain_sym = intern_str(fc, "host.native")!;
@@ -3288,7 +3428,19 @@ where
             layout_world.ref,
             .tag_tables = backend == .max_opt,
         )! {
-        _ => return error DriverErr.CompilationFailed,
+        _ => {
+            let fallback_decl = if dedup_units.len() > 0usize {
+                dedup_units[0usize].key.decl.*
+            } else {
+                DeclId.new(0u32).unwrap()
+            }
+            return error codegen.failure(
+                fc,
+                fallback_decl,
+                "rodata collection",
+                "failed to collect rodata constants for incremental lowering",
+            );
+        },
     }
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, dedup_units.len());

@@ -177,6 +177,7 @@ pub struct SessionOptions {
     pub thin_lto: bool = false,
     pub lto_mode: SessionLtoMode = .auto_lto,
     pub backend: BackendKind = .llvm,
+    pub llvm_via_flow: bool = true,
     pub hydrate_mode: HydrateMode = .auto_mode,
     pub hydrate_mem_budget: u64 = 0u64,
     pub target_cpu: TargetCpuProfile = .native_cpu,

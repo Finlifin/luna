@@ -16,6 +16,7 @@ derive Clone, Copy, Eq, Debug for DiagOrder;
 
 pub struct ZFlags {
     pub backend: ?BackendKind = null,
+    pub llvm_via_flow: ?bool = null,
     pub hydrate_mode: ?HydrateMode = null,
     pub hydrate_mem_budget: ?u64 = null,
     pub fuel: ?u64 = null,
@@ -26,8 +27,9 @@ pub struct ZFlags {
     pub lsp_ignore_resolve_errors: bool = false,
 }
 
-static KNOWN_Z_KEYS: Array<str, 8> = [
+static KNOWN_Z_KEYS: Array<str, 9> = [
     "backend",
+    "llvm-ir-source",
     "hydrate",
     "hydrate-mem-budget",
     "fuel",
@@ -161,6 +163,16 @@ fn parse_all(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr ZFlags {
                 }
                 out.backend = bk;
             },
+            "llvm-ir-source" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z llvm-ir-source` requires a value (flow|iir)"));
+                }
+                out.llvm_via_flow = v match {
+                    "flow" => true,
+                    "iir" => false,
+                    _ => return error invalid_value(err, "-Z llvm-ir-source", v, "flow or iir"),
+                }
+            },
             "hydrate" => {
                 let v? = val_opt else {
                     return error fail_usage(err, String.from_str("`-Z hydrate` requires a value (auto|hotpatch|parallel|streaming)"));
@@ -242,6 +254,7 @@ fn render_help_z() -> String {
     String.from_str(
         "Unstable compiler internal flags (-Z KEY or -Z KEY=VALUE):\n\n"
         "  -Z backend=<KIND>                Codegen backend: tpde, max-opt, wasm, or llvm\n"
+        "  -Z llvm-ir-source=<SRC>          LLVM IR lowering source: flow (default) or iir\n"
         "  -Z hydrate=<MODE>                Hydrator mode: auto, hotpatch, parallel, or streaming\n"
         "  -Z hydrate-mem-budget=<BYTES>    Streaming hydrator memory cap (e.g. 512MiB, 1GiB)\n"
         "  -Z fuel=<N>                      Evaluation/elaboration step budget (positive integer)\n"

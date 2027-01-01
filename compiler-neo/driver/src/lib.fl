@@ -86,6 +86,7 @@ use acceptance;
 use codegen_cache;
 use config_eval;
 use darwin_e2e_tests;
+use flow_llvm_build;
 use p19_incremental_tests;
 use native_attrs;
 use native_finite;

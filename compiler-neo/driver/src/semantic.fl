@@ -2174,6 +2174,7 @@ fn test_roots(
 where
     quote fc: *Fcu,
     requires separated(union_view(fc, bindings, host), payload),
+    requires separated(fc, bindings),
     requires separated(fc, req'reach),
 {
     var code = 0i32;

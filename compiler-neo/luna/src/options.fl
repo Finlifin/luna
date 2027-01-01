@@ -679,6 +679,9 @@ fn build_session_options(
     opts.locked = session.locked;
     opts.no_cache = session.no_cache;
     opts.no_sysroot = global.z.no_sysroot.*;
+    if global.z.llvm_via_flow.* is via_flow? do {
+        opts.llvm_via_flow = via_flow;
+    }
     opts.jobs = session.jobs;
     opts.format = global.format.*;
     opts.max_diagnostics = diag.max_diagnostics;
