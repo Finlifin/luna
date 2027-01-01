@@ -440,17 +440,119 @@ pub fn flurry_memset_avx2_x86_64_bytes() -> Vec<u8> {
 
 {-
     AVX2 `flurry_memcmp(rdi=a, rsi=b, rdx=len) -> eax`:
-    64B (`2 x vpcmpeqb ymm + vpand + vpmovmskb`) unrolled loop -> 32B -> 16B ->
-    8B `xor+bsf` -> scalar tail.
+    Branch-light short-key fast paths (`0..=3B`, overlapping `4..=7B` / `8..=15B` SWAR,
+    overlapping `16..=31B` XMM with zero `vzeroupper`) + 64B (`2 x vpcmpeqb ymm + vpand + vpmovmskb`)
+    unrolled loop -> 32B -> 16B -> 8B `xor+bsf` -> scalar tail for `len >= 32`.
 -}
 pub fn flurry_memcmp_avx2_x86_64_bytes() -> Vec<u8> {
     var a = StubAsm.new();
 
-    -- xor eax, eax; test rdx, rdx; jz eq_done; cmp rdi, rsi; je eq_done
-    a.emit([0x31u8, 0xC0u8].as_slice());
-    a.emit([0x48u8, 0x85u8, 0xD2u8].as_slice());
-    let j_eq0 = a.emit_jcc32(CC_E);
-    a.emit([0x48u8, 0x39u8, 0xF7u8].as_slice());
+    -- Fast dispatch for short keys (`len < 32`, zero YMM / zero `vzeroupper`):
+    --   cmp rdx, 32; jae ge32
+    a.emit([0x48u8, 0x83u8, 0xFAu8, 0x20u8].as_slice());
+    let j_ge32 = a.emit_jcc32(CC_AE);
+
+    -- cmp rdx, 16; jae len_16_31
+    a.emit([0x48u8, 0x83u8, 0xFAu8, 0x10u8].as_slice());
+    let j_16_31 = a.emit_jcc32(CC_AE);
+
+    -- cmp rdx, 8; jae len_8_15
+    a.emit([0x48u8, 0x83u8, 0xFAu8, 0x08u8].as_slice());
+    let j_8_15 = a.emit_jcc32(CC_AE);
+
+    -- cmp rdx, 4; jae len_4_7
+    a.emit([0x48u8, 0x83u8, 0xFAu8, 0x04u8].as_slice());
+    let j_4_7 = a.emit_jcc32(CC_AE);
+
+    -- 0..=3B scalar fast path (zero YMM, zero loop)
+    a.emit([0x31u8, 0xC0u8].as_slice()); -- xor eax, eax
+    a.emit([0x48u8, 0x85u8, 0xD2u8].as_slice()); -- test rdx, rdx
+    let j_short_ret0_a = a.emit_jcc32(CC_E);
+    a.emit([0x0Fu8, 0xB6u8, 0x07u8].as_slice()); -- movzx eax, byte ptr [rdi]
+    a.emit([0x0Fu8, 0xB6u8, 0x0Eu8].as_slice()); -- movzx ecx, byte ptr [rsi]
+    a.emit([0x29u8, 0xC8u8].as_slice()); -- sub eax, ecx
+    let j_short_diff_a = a.emit_jcc32(CC_NE);
+    a.emit([0x48u8, 0x83u8, 0xFAu8, 0x01u8].as_slice()); -- cmp rdx, 1
+    let j_short_ret0_b = a.emit_jcc32(CC_E);
+    a.emit([0x0Fu8, 0xB6u8, 0x47u8, 0x01u8].as_slice()); -- movzx eax, byte ptr [rdi + 1]
+    a.emit([0x0Fu8, 0xB6u8, 0x4Eu8, 0x01u8].as_slice()); -- movzx ecx, byte ptr [rsi + 1]
+    a.emit([0x29u8, 0xC8u8].as_slice()); -- sub eax, ecx
+    let j_short_diff_b = a.emit_jcc32(CC_NE);
+    a.emit([0x48u8, 0x83u8, 0xFAu8, 0x02u8].as_slice()); -- cmp rdx, 2
+    let j_short_ret0_c = a.emit_jcc32(CC_E);
+    a.emit([0x0Fu8, 0xB6u8, 0x47u8, 0x02u8].as_slice()); -- movzx eax, byte ptr [rdi + 2]
+    a.emit([0x0Fu8, 0xB6u8, 0x4Eu8, 0x02u8].as_slice()); -- movzx ecx, byte ptr [rsi + 2]
+    a.emit([0x29u8, 0xC8u8].as_slice()); -- sub eax, ecx
+    a.patch_here(j_short_diff_a);
+    a.patch_here(j_short_diff_b);
+    a.emit([0x48u8, 0x98u8, 0xC3u8].as_slice()); -- cdqe; ret
+    a.patch_here(j_short_ret0_a);
+    a.patch_here(j_short_ret0_b);
+    a.patch_here(j_short_ret0_c);
+    a.emit([0x31u8, 0xC0u8, 0xC3u8].as_slice()); -- xor eax, eax; ret
+
+    -- 4..=7B overlapping 2x u32 SWAR compare (zero YMM, zero loop)
+    a.patch_here(j_4_7);
+    a.emit([0x8Bu8, 0x0Fu8].as_slice()); -- mov ecx, [rdi]
+    a.emit([0x33u8, 0x0Eu8].as_slice()); -- xor ecx, [rsi]
+    let j_diff4_head = a.emit_jcc32(CC_NE);
+    a.emit([0x8Bu8, 0x4Cu8, 0x17u8, 0xFCu8].as_slice()); -- mov ecx, [rdi + rdx - 4]
+    a.emit([0x33u8, 0x4Cu8, 0x16u8, 0xFCu8].as_slice()); -- xor ecx, [rsi + rdx - 4]
+    let j_eq4 = a.emit_jcc32(CC_E);
+    a.emit([0x48u8, 0x8Du8, 0x7Cu8, 0x17u8, 0xFCu8].as_slice()); -- lea rdi, [rdi + rdx - 4]
+    a.emit([0x48u8, 0x8Du8, 0x74u8, 0x16u8, 0xFCu8].as_slice()); -- lea rsi, [rsi + rdx - 4]
+    let j_diff4_tail = a.emit_jmp32();
+
+    -- 8..=15B overlapping 2x u64 SWAR compare (zero YMM, zero loop)
+    a.patch_here(j_8_15);
+    a.emit([0x48u8, 0x8Bu8, 0x0Fu8].as_slice()); -- mov rcx, [rdi]
+    a.emit([0x48u8, 0x33u8, 0x0Eu8].as_slice()); -- xor rcx, [rsi]
+    let j_diff8_head = a.emit_jcc32(CC_NE);
+    a.emit([0x48u8, 0x8Bu8, 0x4Cu8, 0x17u8, 0xF8u8].as_slice()); -- mov rcx, [rdi + rdx - 8]
+    a.emit([0x48u8, 0x33u8, 0x4Cu8, 0x16u8, 0xF8u8].as_slice()); -- xor rcx, [rsi + rdx - 8]
+    let j_eq8_short = a.emit_jcc32(CC_E);
+    a.emit([0x48u8, 0x8Du8, 0x7Cu8, 0x17u8, 0xF8u8].as_slice()); -- lea rdi, [rdi + rdx - 8]
+    a.emit([0x48u8, 0x8Du8, 0x74u8, 0x16u8, 0xF8u8].as_slice()); -- lea rsi, [rsi + rdx - 8]
+    a.patch_here(j_diff4_head);
+    a.patch_here(j_diff4_tail);
+    a.patch_here(j_diff8_head);
+    a.emit([0x48u8, 0x0Fu8, 0xBCu8, 0xC9u8].as_slice()); -- bsf rcx, rcx
+    a.emit([0x48u8, 0xC1u8, 0xE9u8, 0x03u8].as_slice()); -- shr rcx, 3
+    a.emit([0x0Fu8, 0xB6u8, 0x04u8, 0x0Fu8].as_slice()); -- movzx eax, byte ptr [rdi + rcx]
+    a.emit([0x0Fu8, 0xB6u8, 0x14u8, 0x0Eu8].as_slice()); -- movzx edx, byte ptr [rsi + rcx]
+    a.emit([0x29u8, 0xD0u8].as_slice()); -- sub eax, edx
+    a.emit([0x48u8, 0x98u8, 0xC3u8].as_slice()); -- cdqe; ret
+
+    -- 16..=31B overlapping 2x XMM compare (zero YMM, zero `vzeroupper`)
+    a.patch_here(j_16_31);
+    a.emit([0xC5u8, 0xFAu8, 0x6Fu8, 0x07u8].as_slice()); -- vmovdqu xmm0, [rdi]
+    a.emit([0xC5u8, 0xF9u8, 0x74u8, 0x06u8].as_slice()); -- vpcmpeqb xmm0, xmm0, [rsi]
+    a.emit([0xC5u8, 0xF9u8, 0xD7u8, 0xC0u8].as_slice()); -- vpmovmskb eax, xmm0
+    a.emit([0x35u8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8].as_slice()); -- xor eax, 0xFFFF
+    let j_diff16_head = a.emit_jcc32(CC_NE);
+    a.emit([0xC5u8, 0xFAu8, 0x6Fu8, 0x44u8, 0x17u8, 0xF0u8].as_slice()); -- vmovdqu xmm0, [rdi + rdx - 16]
+    a.emit([0xC5u8, 0xF9u8, 0x74u8, 0x44u8, 0x16u8, 0xF0u8].as_slice()); -- vpcmpeqb xmm0, xmm0, [rsi + rdx - 16]
+    a.emit([0xC5u8, 0xF9u8, 0xD7u8, 0xC0u8].as_slice()); -- vpmovmskb eax, xmm0
+    a.emit([0x35u8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8].as_slice()); -- xor eax, 0xFFFF
+    let j_eq16_short = a.emit_jcc32(CC_E);
+    a.emit([0x48u8, 0x8Du8, 0x7Cu8, 0x17u8, 0xF0u8].as_slice()); -- lea rdi, [rdi + rdx - 16]
+    a.emit([0x48u8, 0x8Du8, 0x74u8, 0x16u8, 0xF0u8].as_slice()); -- lea rsi, [rsi + rdx - 16]
+    a.patch_here(j_diff16_head);
+    a.emit([0x0Fu8, 0xBCu8, 0xC8u8].as_slice()); -- bsf ecx, eax
+    a.emit([0x0Fu8, 0xB6u8, 0x04u8, 0x0Fu8].as_slice()); -- movzx eax, byte ptr [rdi + rcx]
+    a.emit([0x0Fu8, 0xB6u8, 0x14u8, 0x0Eu8].as_slice()); -- movzx edx, byte ptr [rsi + rcx]
+    a.emit([0x29u8, 0xD0u8].as_slice()); -- sub eax, edx
+    a.emit([0x48u8, 0x98u8, 0xC3u8].as_slice()); -- cdqe; ret
+
+    a.patch_here(j_eq4);
+    a.patch_here(j_eq8_short);
+    a.patch_here(j_eq16_short);
+    a.emit([0x31u8, 0xC0u8, 0xC3u8].as_slice()); -- xor eax, eax; ret
+
+    -- >= 32B AVX2 path
+    a.patch_here(j_ge32);
+    a.emit([0x31u8, 0xC0u8].as_slice()); -- xor eax, eax
+    a.emit([0x48u8, 0x39u8, 0xF7u8].as_slice()); -- cmp rdi, rsi
     let j_eq1 = a.emit_jcc32(CC_E);
 
     -- 64B unrolled AVX2 loop
@@ -530,7 +632,6 @@ pub fn flurry_memcmp_avx2_x86_64_bytes() -> Vec<u8> {
     a.emit([0x31u8, 0xC0u8].as_slice()); -- xor eax, eax
     a.patch_here(j_ret_diff);
     a.emit([0x48u8, 0x98u8, 0xC5u8, 0xF8u8, 0x77u8, 0xC3u8].as_slice()); -- cdqe; vzeroupper; ret
-    a.patch_here(j_eq0);
     a.patch_here(j_eq1);
     a.emit([0xC3u8].as_slice()); -- ret (no YMM touched)
 

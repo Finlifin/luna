@@ -635,6 +635,7 @@ where
         block_sext32_vregs: Vec<VReg, .A = A, .allocator = alloc>.new(),
         block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>.new(),
         block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>.new(),
+        block_store4_bases: Vec<VReg, .A = A, .allocator = alloc>.new(),
         projection_links: Vec<u32, .A = A, .allocator = alloc>.new(),
         nested_projection_heads: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),

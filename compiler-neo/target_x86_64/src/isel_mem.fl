@@ -102,13 +102,18 @@ where use std.mem.alloc_binding
                 and ((single_use_home and byte_len >= 64u32) or (snapshot and not scalar_words));
         -- Amortize the cost of clearing upper lanes across multiple chunks.
         let use_ymm = use_xmm and byte_len >= 64u32;
+        -- Avoid 4B-store -> 8B-load partial STLF stalls (~18 cycles on Zen 4/5)
+        -- when copying a small struct whose source base just received 4-byte stores
+        -- (e.g. `f32` / `u32` fields) in the same basic block.
+        let prefer_word32 =
+            not use_xmm and not is_volatile and byte_len <= 32u32 and self.has_block_store4(src_ptr);
         var off: u32 = 0u32;
         while off < byte_len {
             let rem = byte_len - off;
             let (step, ld_op, st_op) = when {
                 use_ymm and rem >= 32u32 => (32u32, X86MachOp.vmovdqu_ym, X86MachOp.vmovdqu_my),
                 use_xmm and rem >= 16u32 => (16u32, X86MachOp.vmovdqu_xm, X86MachOp.vmovdqu_mx),
-                rem >= 8u32 => (8u32, X86MachOp.mov_rm64, X86MachOp.mov_mr64),
+                not prefer_word32 and rem >= 8u32 => (8u32, X86MachOp.mov_rm64, X86MachOp.mov_mr64),
                 rem >= 4u32 => (4u32, X86MachOp.mov_rm32, X86MachOp.mov_mr32),
                 rem >= 2u32 => (2u32, X86MachOp.movzx_r64_m16, X86MachOp.mov_mr16),
                 else => (1u32, X86MachOp.movzx_r64_m8, X86MachOp.mov_mr8),
@@ -163,6 +168,9 @@ where use std.mem.alloc_binding
         }
         for i in 0usize..pending.len() {
             insts.try_push(pending[i].*)!;
+        }
+        if prefer_word32 {
+            self.try_record_block_store4(dst_ptr)!;
         }
     }
 
@@ -1324,6 +1332,9 @@ where use std.mem.alloc_binding
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             insts.try_push(id)!;
+            if width_hint == 4u32 {
+                self.try_record_block_store4(base_r)!;
+            }
         }
     }
 

@@ -1268,7 +1268,11 @@ test wave3_syscall0_to_6_osdc_seed_and_avx2_memops_stubs {
     let cmp_base = flurry_memcmp_baseline_x86_64_bytes();
     std.panic.assert_eq(cmp_base.len(), 28usize);
 
-    -- Verify `cdqe` (`48 98`) sign-extension before `ret` / `vzeroupper; ret`
+    -- Verify short-key dispatch (`cmp rdx, 32` at entry) and `cdqe` (`48 98`) sign-extension
+    std.panic.assert_eq(cmp_avx2.get(0usize).unwrap(), 0x48u8);
+    std.panic.assert_eq(cmp_avx2.get(1usize).unwrap(), 0x83u8);
+    std.panic.assert_eq(cmp_avx2.get(2usize).unwrap(), 0xFAu8);
+    std.panic.assert_eq(cmp_avx2.get(3usize).unwrap(), 0x20u8);
     std.panic.assert_eq(cmp_base[25usize].*, 0x48u8);
     std.panic.assert_eq(cmp_base[26usize].*, 0x98u8);
     std.panic.assert_eq(cmp_base[27usize].*, 0xC3u8);

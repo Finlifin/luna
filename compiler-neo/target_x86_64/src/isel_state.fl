@@ -350,6 +350,7 @@ where use std.mem.alloc_binding
     block_sext32_vregs: Vec<VReg, .A = A, .allocator = alloc>,
     block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>,
     block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>,
+    block_store4_bases: Vec<VReg, .A = A, .allocator = alloc>,
 
     -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` / `scaled` / `addr` fusion, and `region_out`.
     projection_links: Vec<u32, .A = A, .allocator = alloc>,
@@ -530,6 +531,19 @@ where use std.mem.alloc_binding
         self.block_sext32_vregs.clear();
         self.block_zext32_vals.clear();
         self.block_zext32_vregs.clear();
+        self.block_store4_bases.clear();
+    }
+
+    fn has_block_store4(*self, base: VReg) -> bool {
+        for i in 0usize..self.block_store4_bases.len() {
+            return true while self.block_store4_bases.get(i).unwrap() == base;
+        }
+        false
+    }
+
+    fn try_record_block_store4(*self, base: VReg) -> !AllocErr void {
+        return while self.has_block_store4(base);
+        self.block_store4_bases.try_push(base)!;
     }
 
     fn lookup_block_sext32(*self, fv: FlowValId) -> ?VReg {
