@@ -5,7 +5,7 @@
     - 阶段 A（`scan_promotable_slots`）：保守逃逸分析 + 访问位宽一致性 + 读取存在性标记；
     - 阶段 B（`verify_dominating_defs_in_region`）：结构化区域支配定义校验与循环携带端口兼容性验证。
 -}
-use graph.FlowGraph;
+use graph.{FlowGraph, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use luna_pool.TypeId;
 use mem2reg_simd.is_simd_packet_value;
@@ -577,6 +577,106 @@ where use std.mem.alloc_binding
     slots
 }
 
+fn const_int_val_of(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?u64
+where use std.mem.alloc_binding
+{
+    return null while not v.is_node_out();
+    let nid? = FlowNodeId.from_index(v.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return null while hot.flags.is_dead or hot.flags.is_packet or hot.op != .const_int;
+    hot.data
+}
+
+fn arm_is_slot_free_exit(graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId) -> bool
+where use std.mem.alloc_binding
+{
+    return false while not graph.arm_always_exits(rid);
+    let row? = graph.region_row(rid) else { return false; }
+    for i in 0usize..row.nodes.len_usize() {
+        let nw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
+        let nid? = FlowNodeId.new(nw) else { return false; }
+        let hot? = graph.hot_row(nid) else { return false; }
+        continue while hot.flags.is_dead;
+        let ok = hot.op
+            matches .const_int
+            or .const_float
+            or .const_unit
+            or .err_wrap
+            or .early_exit
+            or .runtime_trap
+            or .record_make
+            or .int_binary
+            or .int_unary
+            or .scalar_cmp
+            or .scalar_conv
+            or .bool_logic;
+        return false while not ok;
+    }
+    true
+}
+
+-- Recognize the two-gamma `let x? = expr else { return ... }` pattern:
+-- `gamma_nid` yields distinct constants (0 vs non-zero) on its two arms and the
+-- immediately following live node is a `gamma_branch` on `gamma_nid` whose matching
+-- arm always exits without reading any stack slot.
+fn correlated_guard_exits_arms(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    gamma_nid: FlowNodeId,
+    tr: FlowRegionId,
+    er: FlowRegionId,
+    next_live: ?FlowNodeId,
+) -> Tuple<bool, bool>
+where use std.mem.alloc_binding
+{
+    let t_direct = graph.arm_always_exits(tr);
+    let e_direct = graph.arm_always_exits(er);
+    return (t_direct, e_direct) while t_direct or e_direct;
+    let guard_nid? = next_live else { return (false, false); }
+    let ghot? = graph.hot_row(guard_nid) else { return (false, false); }
+    return (false, false) while ghot.flags.is_dead or ghot.op != .gamma_branch;
+    let gpkt? = graph.decode_packet(guard_nid) else { return (false, false); }
+    return (false, false) while gpkt.val_in.len_usize() != 1usize;
+    let gamma_out? = FlowValId.out_at(gamma_nid.raw_u32()) else { return (false, false); }
+    return (false, false) while graph.packet_val_in(gpkt, 0usize) != gamma_out;
+    let trow? = graph.region_row(tr) else { return (false, false); }
+    let erow? = graph.region_row(er) else { return (false, false); }
+    return (false, false) while trow.results.len_usize() != 1usize or erow.results.len_usize() != 1usize;
+    let tv? = graph.extra_word(trow.results.start_usize()).and_then(|w: u32| FlowValId.new(w)) else {
+        return (false, false);
+    }
+    let ev? = graph.extra_word(erow.results.start_usize()).and_then(|w: u32| FlowValId.new(w)) else {
+        return (false, false);
+    }
+    let ct? = const_int_val_of(graph, tv) else { return (false, false); }
+    let ce? = const_int_val_of(graph, ev) else { return (false, false); }
+    return (false, false) while ct == ce or (ct != 0u64 and ce != 0u64);
+    let gtr? = graph.packet_aux(gpkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) else {
+        return (false, false);
+    }
+    let ger? = graph.packet_aux(gpkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) else {
+        return (false, false);
+    }
+    let t_exits = if ct == 0u64 { arm_is_slot_free_exit(graph, ger) } else { arm_is_slot_free_exit(graph, gtr) };
+    let e_exits = if ce == 0u64 { arm_is_slot_free_exit(graph, ger) } else { arm_is_slot_free_exit(graph, gtr) };
+    (t_exits, e_exits)
+}
+
+fn next_live_node_in_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rrow: FlowRegionRow,
+    after_k: usize,
+) -> ?FlowNodeId
+where use std.mem.alloc_binding
+{
+    for j in (after_k + 1usize)..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + j) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        return nid while not hot.flags.is_dead;
+    }
+    null
+}
+
 -- 阶段 A2：只读支配初始化与结构端口对齐验证（支持任意多出口 `region_out` 投影 + 只写死槽直消）
 fn verify_dominating_defs_in_region(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -724,6 +824,14 @@ where use std.mem.alloc_binding
                             if e_rej {
                                 rejected_any = true;
                             }
+                            let (t_exits, e_exits) =
+                                correlated_guard_exits_arms(
+                                    graph,
+                                    nid,
+                                    tr,
+                                    er,
+                                    next_live_node_in_region(graph, rrow, k),
+                                );
                             for s in 0usize..defined.len() {
                                 if written[s].* and not read_after[s].* {
                                     defined.set(s, false);
@@ -732,11 +840,7 @@ where use std.mem.alloc_binding
                                     let e = e_def[s].*;
                                     let info = slots[s].*;
                                     let single =
-                                        t != e and info.can_pad_exit() and graph.arm_always_exits(if t {
-                                            er
-                                        } else {
-                                            tr
-                                        });
+                                        t != e and info.can_pad_exit() and (if t { e_exits } else { t_exits });
                                     defined.set(s, (t and e) or single);
                                 }
                             }

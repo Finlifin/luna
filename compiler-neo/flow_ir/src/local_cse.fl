@@ -429,11 +429,14 @@ where use std.mem.alloc_binding
                 or not (hot.op
                     matches .int_binary
                     or .int_unary
+                    or .float_binary
+                    or .float_unary
                     or .scalar_cmp
                     or .scalar_conv
                     or .ptr_field
                     or .ptr_elem
-                    or .const_int);
+                    or .const_int
+                    or .const_float);
         }
     }
     true
@@ -580,10 +583,13 @@ where use std.mem.alloc_binding
                 continue while not (hot.op
                     matches .int_binary
                     or .int_unary
+                    or .float_binary
+                    or .float_unary
                     or .scalar_cmp
                     or .scalar_conv
                     or .ptr_field
-                    or .const_int);
+                    or .const_int
+                    or .const_float);
             }
             var key = hot.op.code().as(u32);
             var start = first;
@@ -604,7 +610,9 @@ where use std.mem.alloc_binding
                 }
                 key = packet_key(graph, hot.op, pkt, values.as_slice())!;
             } else {
-                key = key.wrapping_add(hot.data'bitvec[0..32].as(u32));
+                let lo = hot.data'bitvec[0..32].as(u32);
+                let hi = hot.data'bitvec[32..64].as(u32);
+                key = key.wrapping_mul(31u32).wrapping_add(lo).wrapping_mul(31u32).wrapping_add(hi);
             }
             let index = key.as(usize) % table.len();
             if table.get(index).unwrap() is prior? do {

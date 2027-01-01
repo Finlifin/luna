@@ -434,8 +434,20 @@ where use std.mem.alloc_binding
                     depth + 1usize,
                 )!;
 
-                let t_exits = graph.arm_always_exits(tr);
-                let e_exits = graph.arm_always_exits(er);
+                var next_live: ?FlowNodeId = null;
+                for nj in (ni + 1usize)..orig_nodes.len() {
+                    let cand = orig_nodes[nj].*;
+                    if graph.hot_row(cand) is ch? do {
+                        if not ch.flags.is_dead {
+                            next_live = cand;
+                            break;
+                        }
+                    }
+                }
+                let t_direct_exits = graph.arm_always_exits(tr);
+                let e_direct_exits = graph.arm_always_exits(er);
+                let (t_exits, e_exits) =
+                    mem2reg_scan.correlated_guard_exits_arms(graph, nid, tr, er, next_live);
                 var merged_slots = Vec<usize, .A = A, .allocator = alloc>.new();
                 if t_exits and e_exits {
                     for s in 0usize..ctx.slots.len() {
@@ -520,19 +532,19 @@ where use std.mem.alloc_binding
                 if not merged_slots.is_empty() {
                     let trow = graph.region_row(tr).unwrap();
                     let erow = graph.region_row(er).unwrap();
-                    let base_res_len = if t_exits { erow.results.len_usize() } else { trow.results.len_usize() }
+                    let base_res_len = if t_direct_exits { erow.results.len_usize() } else { trow.results.len_usize() }
                     var t_res =
                         Vec<u32, .A = A, .allocator = alloc>
                             .try_with_capacity(trow.results.len_usize() + merged_slots.len())!;
                     var e_res =
                         Vec<u32, .A = A, .allocator = alloc>
                             .try_with_capacity(erow.results.len_usize() + merged_slots.len())!;
-                    if not t_exits {
+                    if not t_direct_exits {
                         for i in 0usize..trow.results.len_usize() {
                             t_res.try_push(graph.extra_word(trow.results.start_usize() + i).unwrap())!;
                         }
                     }
-                    if not e_exits {
+                    if not e_direct_exits {
                         for i in 0usize..erow.results.len_usize() {
                             e_res.try_push(graph.extra_word(erow.results.start_usize() + i).unwrap())!;
                         }
@@ -567,13 +579,21 @@ where use std.mem.alloc_binding
 
                     for mi in 0usize..merged_slots.len() {
                         let s = merged_slots[mi].*;
-                        let rtv_opt = if not t_exits {
-                            resolve_val(ctx.node_remap.as_slice(), t_env[s].*.unwrap())
+                        let rtv_opt = if not t_direct_exits {
+                            if t_env[s].* is tv? do {
+                                resolve_val(ctx.node_remap.as_slice(), tv)
+                            } else {
+                                null
+                            }
                         } else {
                             null
                         }
-                        let rev_opt = if not e_exits {
-                            resolve_val(ctx.node_remap.as_slice(), e_env[s].*.unwrap())
+                        let rev_opt = if not e_direct_exits {
+                            if e_env[s].* is ev? do {
+                                resolve_val(ctx.node_remap.as_slice(), ev)
+                            } else {
+                                null
+                            }
                         } else {
                             null
                         }
@@ -586,14 +606,22 @@ where use std.mem.alloc_binding
                             let other = merged_slots[prev].*;
                             continue while slot_tys[other].* != mty;
                             let t_eq = if rtv_opt is rtv? do {
-                                resolve_val(ctx.node_remap.as_slice(), t_env[other].*.unwrap()) == rtv
+                                if t_env[other].* is otv? do {
+                                    resolve_val(ctx.node_remap.as_slice(), otv) == rtv
+                                } else {
+                                    false
+                                }
                             } else {
-                                true
+                                t_env[other].*.is_none()
                             }
                             let e_eq = if rev_opt is rev? do {
-                                resolve_val(ctx.node_remap.as_slice(), e_env[other].*.unwrap()) == rev
+                                if e_env[other].* is oev? do {
+                                    resolve_val(ctx.node_remap.as_slice(), oev) == rev
+                                } else {
+                                    false
+                                }
                             } else {
-                                true
+                                e_env[other].*.is_none()
                             }
                             if t_eq and e_eq {
                                 shared = slot_env[other].*;
@@ -604,12 +632,22 @@ where use std.mem.alloc_binding
                             slot_env.set(s, value);
                             continue;
                         }
-                        let out_idx = if t_exits { e_res.len() } else { t_res.len() }
-                        if rtv_opt is rtv? do {
-                            t_res.try_push(rtv.raw_u32())!;
+                        let out_idx = if t_direct_exits { e_res.len() } else { t_res.len() }
+                        if not t_direct_exits {
+                            let tv_final = if rtv_opt is rtv? do {
+                                rtv
+                            } else {
+                                try_pad_exiting_arm(graph, tr, mty)!
+                            }
+                            t_res.try_push(tv_final.raw_u32())!;
                         }
-                        if rev_opt is rev? do {
-                            e_res.try_push(rev.raw_u32())!;
+                        if not e_direct_exits {
+                            let ev_final = if rev_opt is rev? do {
+                                rev
+                            } else {
+                                try_pad_exiting_arm(graph, er, mty)!
+                            }
+                            e_res.try_push(ev_final.raw_u32())!;
                         }
                         g_vout.try_push(mty.term().raw_u32())!;
 
@@ -625,8 +663,8 @@ where use std.mem.alloc_binding
                     let arms_now_pure =
                         not region_has_live_stateful_or_trap(graph, tr, 0usize)
                             and not region_has_live_stateful_or_trap(graph, er, 0usize);
-                    var next_trow = trow;
-                    next_trow.results = if t_exits {
+                    var next_trow = graph.region_row(tr).unwrap();
+                    next_trow.results = if t_direct_exits {
                         ExtraSlice.EMPTY
                     } else {
                         graph.try_push_extra_words(t_res.as_slice())!
@@ -637,8 +675,8 @@ where use std.mem.alloc_binding
                     }
                     graph.try_update_region_row(tr, next_trow)!;
 
-                    var next_erow = erow;
-                    next_erow.results = if e_exits {
+                    var next_erow = graph.region_row(er).unwrap();
+                    next_erow.results = if e_direct_exits {
                         ExtraSlice.EMPTY
                     } else {
                         graph.try_push_extra_words(e_res.as_slice())!

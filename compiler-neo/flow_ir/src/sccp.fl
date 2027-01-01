@@ -44,6 +44,8 @@ use ops.{
     FLOW_AGG_PACK_MAGIC,
     FLOW_RET_ABI_SCALAR,
     FlowCmpKind,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
     unpack_agg_field_bit_off,
     unpack_agg_field_bit_width,
     FlowIntBinOp,
@@ -180,6 +182,7 @@ const SYNTHETIC_COLD: FlowNodeColdRow = FlowNodeColdRow {
 enum LatVal {
     unknown,
     const_int { value: u64, ty: TypeId },
+    const_float { bits: u64, ty: TypeId },
     copy_of { target: FlowValId },
     overdefined,
 }
@@ -345,6 +348,13 @@ pure fn meet_lat(a: LatVal, b: LatVal) -> LatVal {
                 LatVal.overdefined
             }
         },
+        (.const_float { bits: b1, ty: ty1 }, .const_float { bits: b2, ty: ty2 }) => {
+            if b1 == b2 and ty1.term().raw_u32() == ty2.term().raw_u32() {
+                LatVal.const_float { bits: b1, ty: ty1 }
+            } else {
+                LatVal.overdefined
+            }
+        },
         (.copy_of { target: t1 }, .copy_of { target: t2 }) => {
             if t1.raw_u32() == t2.raw_u32() { LatVal.copy_of { target: t1 } } else { LatVal.overdefined }
         },
@@ -448,6 +458,7 @@ fn phi_operand_lat(
         lv match {
             .unknown => return .unknown,
             .const_int { value: v, ty: t } => return .const_int { value: v, ty: t },
+            .const_float { bits: b, ty: t } => return .const_float { bits: b, ty: t },
             .copy_of { target: nxt } => {
                 if nxt.raw_u32() == cur.raw_u32() {
                     return .copy_of { target: cur }
@@ -579,6 +590,66 @@ fn eval_scalar_cmp_const(cmp_k: FlowCmpKind, a_raw: u64, b_raw: u64, width: u32)
     if hit { 1u64 } else { 0u64 }
 }
 
+pure fn eval_const_float_unary(op: FlowFloatUnOp, bits: u64, ty: TypeId) -> ?u64 {
+    let raw = ty.term().raw_u32();
+    if raw == TermId.ty_f32.raw_u32() {
+        return op match {
+            .neg => bit_and(bit_xor(bits, 0x8000_0000u64), 0xFFFF_FFFFu64),
+            _ => null,
+        };
+    }
+    if raw == TermId.ty_f64.raw_u32() {
+        return op match {
+            .neg => bit_xor(bits, 0x8000_0000_0000_0000u64),
+            _ => null,
+        };
+    }
+    null
+}
+
+pure fn eval_const_float_binary(op: FlowFloatBinOp, a_bits: u64, b_bits: u64, ty: TypeId) -> ?u64 {
+    let raw = ty.term().raw_u32();
+    if raw == TermId.ty_f32.raw_u32() {
+        let a = a_bits'bitvec[0..32].as(u32)'bitvec.as(f32);
+        let b = b_bits'bitvec[0..32].as(u32)'bitvec.as(f32);
+        return null while a != a or b != b;
+        let r: f32 = op match {
+            .add => a + b,
+            .sub => a - b,
+            .mul => a * b,
+            .div => {
+                return null while b == 0.0f32;
+                a / b
+            },
+            .min => if a < b { a } else if b < a { b } else { return null; },
+            .max => if a > b { a } else if b > a { b } else { return null; },
+            _ => return null,
+        }
+        return null while r != r;
+        return r'bitvec.as(u32).as(u64);
+    }
+    if raw == TermId.ty_f64.raw_u32() {
+        let a = a_bits'bitvec.as(f64);
+        let b = b_bits'bitvec.as(f64);
+        return null while a != a or b != b;
+        let r: f64 = op match {
+            .add => a + b,
+            .sub => a - b,
+            .mul => a * b,
+            .div => {
+                return null while b == 0.0f64;
+                a / b
+            },
+            .min => if a < b { a } else if b < a { b } else { return null; },
+            .max => if a > b { a } else if b > a { b } else { return null; },
+            _ => return null,
+        }
+        return null while r != r;
+        return r'bitvec.as(u64);
+    }
+    null
+}
+
 fn eval_node_lattice(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
@@ -592,6 +663,13 @@ where use std.mem.alloc_binding
 {
     if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
         return LatVal.const_int { value: hot.data, ty: hot.result_ty }
+    }
+    if hot.op.code() == FlowOpKind.const_float.code() and not hot.flags.is_packet {
+        let rt = hot.result_ty.term().raw_u32();
+        if rt == TermId.ty_f32.raw_u32() or rt == TermId.ty_f64.raw_u32() {
+            return LatVal.const_float { bits: hot.data, ty: hot.result_ty }
+        }
+        return .overdefined;
     }
     return .overdefined while not hot.flags.is_packet
         or hot.flags.is_volatile
@@ -1122,6 +1200,43 @@ where use std.mem.alloc_binding
                         raw
                     }
                     LatVal.const_int { value: out, ty: hot.result_ty }
+                },
+                _ => .overdefined,
+            }
+        },
+        .float_unary => {
+            return .overdefined while pkt.val_in.len_usize() != 1usize;
+            let sub_raw? = graph.packet_aux(pkt, 0usize) else { return .overdefined; }
+            let un_op? = FlowFloatUnOp.from_code(sub_raw) else { return .overdefined; }
+            let av? = graph.packet_val_in(pkt, 0usize) else { return .overdefined; }
+            resolve_val_lat(node_lat, arg_lat, refinements, av) match {
+                .unknown => .unknown,
+                .const_float { bits: ab, ty: _ } => {
+                    if eval_const_float_unary(un_op, ab, hot.result_ty) is out? do {
+                        LatVal.const_float { bits: out, ty: hot.result_ty }
+                    } else {
+                        .overdefined
+                    }
+                },
+                _ => .overdefined,
+            }
+        },
+        .float_binary => {
+            return .overdefined while pkt.val_in.len_usize() != 2usize;
+            let sub_raw? = graph.packet_aux(pkt, 0usize) else { return .overdefined; }
+            let bin_op? = FlowFloatBinOp.from_code(sub_raw) else { return .overdefined; }
+            let lv? = graph.packet_val_in(pkt, 0usize) else { return .overdefined; }
+            let rv? = graph.packet_val_in(pkt, 1usize) else { return .overdefined; }
+            let ll = resolve_val_lat(node_lat, arg_lat, refinements, lv);
+            let rl = resolve_val_lat(node_lat, arg_lat, refinements, rv);
+            (ll, rl) match {
+                (.unknown, _) or (_, .unknown) => .unknown,
+                (.const_float { bits: ab, ty: _ }, .const_float { bits: bb, ty: _ }) => {
+                    if eval_const_float_binary(bin_op, ab, bb, hot.result_ty) is out? do {
+                        LatVal.const_float { bits: out, ty: hot.result_ty }
+                    } else {
+                        .overdefined
+                    }
                 },
                 _ => .overdefined,
             }
@@ -3284,6 +3399,15 @@ where use std.mem.alloc_binding
                 report.constants_folded.* += 1u32;
                 any_rewrote = true;
             },
+            .const_float { bits: c, ty: _ } => {
+                var folded = hot;
+                folded.op = .const_float;
+                folded.flags = FlowNodeFlags.PURE_INLINE;
+                folded.data = c;
+                graph.try_update_hot_row(nid, folded)!;
+                report.constants_folded.* += 1u32;
+                any_rewrote = true;
+            },
             .copy_of { target: tgt } => {
                 let own_v = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
                 if
@@ -4471,4 +4595,163 @@ test sccp_respects_target_pointer_width_for_usize_and_isize {
             std.panic.assert_eq(slt_row.data, 0u64);
         }
     }
+}
+
+test sccp_folds_finite_float_constants_and_preserves_div_by_zero {
+    var pool = luna_pool.SemanticPool.new();
+    let ty_f32 = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+    let sym = luna_base.SymId.new(777u32).unwrap();
+    var g = FlowGraph.new(tests.test_phys_key(777u32), sym);
+    let r0 =
+        g
+            .append_region(
+                graph.FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    let c_one =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_float,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_f32,
+                    data: 1.0f32'bitvec.as(u32).as(u64),
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let c_24 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_float,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_f32,
+                    data: 2.4f32'bitvec.as(u32).as(u64),
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let c_zero =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_float,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_f32,
+                    data: 0.0f32'bitvec.as(u32).as(u64),
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let div_data =
+        g
+            .encode_packet(
+                [
+                    FlowValId.out_at(c_one.raw_u32()).unwrap(),
+                    FlowValId.out_at(c_24.raw_u32()).unwrap(),
+                ].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_f32].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowFloatBinOp.div.code()].as_slice(),
+            );
+    let n_div =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .float_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_f32,
+                    data: div_data,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let neg_data =
+        g
+            .encode_packet(
+                [FlowValId.out_at(n_div.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_f32].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowFloatUnOp.neg.code()].as_slice(),
+            );
+    let n_neg =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .float_unary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_f32,
+                    data: neg_data,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let dbz_data =
+        g
+            .encode_packet(
+                [
+                    FlowValId.out_at(c_one.raw_u32()).unwrap(),
+                    FlowValId.out_at(c_zero.raw_u32()).unwrap(),
+                ].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_f32].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowFloatBinOp.div.code()].as_slice(),
+            );
+    let n_dbz =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .float_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_f32,
+                    data: dbz_data,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(r0).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    c_one.raw_u32(),
+                    c_24.raw_u32(),
+                    c_zero.raw_u32(),
+                    n_div.raw_u32(),
+                    n_neg.raw_u32(),
+                    n_dbz.raw_u32(),
+                ].as_slice(),
+            );
+    rrow.results = g.push_extra_words([FlowValId.out_at(n_neg.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(r0, rrow)! {
+        _ => std.panic.panic("update region row failed"),
+    };
+    let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+    let expected_div = (1.0f32 / 2.4f32)'bitvec.as(u32).as(u64);
+    let expected_neg = (-(1.0f32 / 2.4f32))'bitvec.as(u32).as(u64);
+    std.panic.assert_eq(g.hot_row(n_div).unwrap().op, FlowOpKind.const_float);
+    std.panic.assert_eq(g.hot_row(n_div).unwrap().data, expected_div);
+    std.panic.assert_eq(g.hot_row(n_neg).unwrap().op, FlowOpKind.const_float);
+    std.panic.assert_eq(g.hot_row(n_neg).unwrap().data, expected_neg);
+    std.panic.assert_eq(g.hot_row(n_dbz).unwrap().op, FlowOpKind.float_binary);
 }

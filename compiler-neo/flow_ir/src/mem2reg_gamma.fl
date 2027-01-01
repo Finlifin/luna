@@ -1098,6 +1098,251 @@ where use std.mem.alloc_binding
 }
 
 -- 遍历全图 `gamma_branch` / `gamma_switch`，将返回非逃逸局部 `stack_slot` 的聚合输出端口提升为直接标量 SSA 输出
+-- Forward a read-only whole-slot copy `mem_store(dst_slot, src_gamma, 0, sz)`
+-- where `src_gamma` returns non-escaping `stack_slot(sz)`s that are never written
+-- after `src_gamma`, and `dst_slot` has no other writes or escaping uses.
+-- Eliminating `dst_slot` exposes the direct reads on `src_gamma` to
+-- `try_promote_gamma_aggregates`.
+fn try_forward_gamma_slot_copy(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    in_catch: Slice<bool>,
+) -> ![AllocErr, FlowErr] bool
+where use std.mem.alloc_binding
+{
+    let n_regs = graph.region_count();
+    let n = graph.node_count();
+    for ri in 0usize..n_regs {
+        continue while ri < in_catch.len() and in_catch[ri].*;
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        let row? = graph.region_row(rid) else { continue; }
+        let len = row.nodes.len_usize();
+        for pos in 0usize..len {
+            let store_nid? = FlowNodeId.new(graph.extra_word(row.nodes.start_usize() + pos).unwrap()) else {
+                continue;
+            }
+            let shot? = graph.hot_row(store_nid) else { continue; }
+            continue while shot.flags.is_dead
+                or shot.flags.is_volatile
+                or not shot.flags.is_packet
+                or shot.op != .mem_store
+                or not graph.env_of(store_nid).unwrap().is_empty();
+            let spkt? = graph.decode_packet(store_nid) else { continue; }
+            continue while spkt.val_in.len_usize() != 2usize;
+            let (disp, width)? = private_access(graph, shot.op, spkt) else { continue; }
+            continue while disp != 0u32 or width <= 8u32 or width > 64u32;
+            let dst_v = graph.packet_val_in(spkt, 0usize).unwrap();
+            let src_v = graph.packet_val_in(spkt, 1usize).unwrap();
+            continue while not dst_v.is_node_out() or not src_v.is_node_out();
+            let dst_nid = FlowNodeId.from_index(dst_v.slot_index()).unwrap();
+            let src_nid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
+            let dhot? = graph.hot_row(dst_nid) else { continue; }
+            let grhot? = graph.hot_row(src_nid) else { continue; }
+            continue while dhot.flags.is_dead
+                or dhot.flags.is_volatile
+                or dhot.flags.is_packet
+                or dhot.op != .stack_slot
+                or dhot.data != width.as(u64)
+                or not graph.env_of(dst_nid).unwrap().is_empty()
+                or (dhot.region.index() < in_catch.len() and in_catch[dhot.region.index()].*);
+            continue while grhot.flags.is_dead
+                or grhot.flags.is_volatile
+                or not grhot.flags.is_packet
+                or (grhot.op != .gamma_branch and grhot.op != .gamma_switch)
+                or grhot.region != rid
+                or not graph.env_of(src_nid).unwrap().is_empty();
+
+            -- Confirm `src_nid` precedes `store_nid` in `rid`.
+            var gamma_pos: ?usize = null;
+            for gp in 0usize..pos {
+                if graph.extra_word(row.nodes.start_usize() + gp).unwrap() == src_nid.raw_u32() {
+                    gamma_pos = gp;
+                    break;
+                }
+            }
+            let gpos? = gamma_pos else { continue; }
+
+            -- Verify `src_nid`'s arms only return non-escaping `stack_slot(width)`s not written after `src_nid`.
+            let gpkt? = graph.decode_packet(src_nid) else { continue; }
+            var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+            if grhot.op == .gamma_branch {
+                let tr? = graph.packet_aux(gpkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else { continue; }
+                let er? = graph.packet_aux(gpkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else { continue; }
+                continue while tr == er;
+                arms.try_push(tr)!;
+                arms.try_push(er)!;
+            } else {
+                continue while not collect_gamma_switch_arms(graph, src_nid, arms.ref)!;
+                continue while arms.is_empty();
+            }
+            var watched = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+            var arms_ok = true;
+            var any_live_arm = false;
+            for ai in 0usize..arms.len() {
+                let arid = arms[ai].*;
+                let arow? = graph.region_row(arid) else {
+                    arms_ok = false;
+                    break;
+                }
+                if arow.results.len_usize() == 0usize {
+                    arms_ok = false;
+                    break;
+                }
+                continue while graph.arm_always_exits(arid);
+                let rv? = FlowValId.new(graph.extra_word(arow.results.start_usize()).unwrap()) else {
+                    arms_ok = false;
+                    break;
+                }
+                let (root_v, base_off)? = strip_ptr_field_chain(graph, rv) else {
+                    arms_ok = false;
+                    break;
+                }
+                if base_off != 0u32 or not root_v.is_node_out() {
+                    arms_ok = false;
+                    break;
+                }
+                let rnid = FlowNodeId.from_index(root_v.slot_index()).unwrap();
+                let rhot? = graph.hot_row(rnid) else {
+                    arms_ok = false;
+                    break;
+                }
+                if
+                    rhot.flags.is_dead
+                        or rhot.flags.is_volatile
+                        or rhot.flags.is_packet
+                        or rhot.op != .stack_slot
+                        or rhot.data != width.as(u64)
+                        or not region_is_ancestor_or_eq(graph, rhot.region, arid)
+                {
+                    arms_ok = false;
+                    break;
+                }
+                let (ok_slot, _) = slot_is_non_escaping_for_gamma(graph, rnid, width, arms.as_slice(), 0usize, in_catch)!;
+                if not ok_slot {
+                    arms_ok = false;
+                    break;
+                }
+                if not contains_nid_slice(watched.as_slice(), rnid) {
+                    watched.try_push(rnid)!;
+                }
+                any_live_arm = true;
+            }
+            continue while not arms_ok or not any_live_arm;
+            if not watched.is_empty() {
+                continue while region_from_writes_any_slot(graph, rid, gpos + 1usize, watched.as_slice(), 0usize)!;
+            }
+
+            -- Verify `dst_nid` has NO other writes, NO region-result escapes, and all other uses
+            -- are read-only accesses strictly after `store_nid` inside `rid` (or its descendants).
+            var dst_derived = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+            for _ in 0usize..n {
+                dst_derived.try_push(false)!;
+            }
+            dst_derived.set(dst_nid.index(), true);
+            var dpass = 0usize;
+            var dchanged = true;
+            while dchanged and dpass < 4usize {
+                dchanged = false;
+                dpass += 1usize;
+                for i in 0usize..n {
+                    continue while dst_derived[i].*;
+                    let nid = FlowNodeId.from_index(i).unwrap();
+                    let (base, _)? = sroa_projection_step(graph, nid) else { continue; }
+                    continue while not base.is_node_out() or base.slot_index() >= n;
+                    continue while not dst_derived[base.slot_index()].*;
+                    dst_derived.set(i, true);
+                    dchanged = true;
+                }
+            }
+            var dst_ok = true;
+            for r in 0usize..graph.region_count() {
+                let rrow = graph.region_row(FlowRegionId.from_index(r).unwrap()).unwrap();
+                for j in 0usize..rrow.results.len_usize() {
+                    let fv? = FlowValId.new(graph.extra_word(rrow.results.start_usize() + j).unwrap()) else { continue; }
+                    if fv.is_node_out() and fv.slot_index() < n and dst_derived[fv.slot_index()].* {
+                        dst_ok = false;
+                        break;
+                    }
+                }
+                break while not dst_ok;
+            }
+            continue while not dst_ok;
+
+            for i in 0usize..n {
+                let unid = FlowNodeId.from_index(i).unwrap();
+                continue while unid == store_nid;
+                let uhot? = graph.hot_row(unid) else { continue; }
+                continue while uhot.flags.is_dead or not uhot.flags.is_packet;
+                let upkt? = graph.decode_packet(unid) else { continue; }
+                var uses_dst = false;
+                for k in 0usize..upkt.val_in.len_usize() {
+                    let fv? = graph.packet_val_in(upkt, k) else { continue; }
+                    if fv.is_node_out() and fv.slot_index() < n and dst_derived[fv.slot_index()].* {
+                        uses_dst = true;
+                        break;
+                    }
+                }
+                continue while not uses_dst;
+                -- Must be a read or projection, never a write or call or early_exit.
+                let is_proj = dst_derived[i].*;
+                let is_read = (uhot.op == .mem_load or uhot.op == .field_get or uhot.op == .enum_tag_get)
+                    and not uhot.flags.is_volatile
+                    and upkt.val_in.len_usize() == 1usize;
+                if not is_proj and not is_read {
+                    dst_ok = false;
+                    break;
+                }
+                -- Confirm `unid` is in `rid` after `store_nid`, or inside a descendant of a node in `rid` after `store_nid`.
+                var top_nid = unid;
+                var cur_r = uhot.region;
+                var dom_ok = false;
+                var rhops = 0usize;
+                while rhops <= n_regs {
+                    if cur_r == rid {
+                        for ap in (pos + 1usize)..len {
+                            if graph.extra_word(row.nodes.start_usize() + ap).unwrap() == top_nid.raw_u32() {
+                                dom_ok = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    let crow? = graph.region_row(cur_r) else { break; }
+                    let owner? = crow.owner_node else { break; }
+                    let par? = crow.parent else { break; }
+                    top_nid = owner;
+                    cur_r = par;
+                    rhops += 1usize;
+                }
+                if not dom_ok {
+                    dst_ok = false;
+                    break;
+                }
+            }
+            continue while not dst_ok;
+
+            -- All checks passed! Remap `dst_v -> src_v` and kill `store_nid` and `dst_nid`.
+            var remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+            for _ in 0usize..n {
+                remap.try_push(null)!;
+            }
+            remap.set(dst_nid.index(), src_v);
+            for i in 0usize..n {
+                let unid = FlowNodeId.from_index(i).unwrap();
+                continue while unid == store_nid;
+                try_remap_packet_inputs(graph, unid, remap.as_slice())!;
+            }
+            var dead_store = shot;
+            dead_store.flags.is_dead = true;
+            graph.try_update_hot_row(store_nid, dead_store)!;
+            var dead_dst = dhot;
+            dead_dst.flags.is_dead = true;
+            graph.try_update_hot_row(dst_nid, dead_dst)!;
+            return true;
+        }
+    }
+    false
+}
+
 fn try_promote_gamma_aggregates(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     pointer_bytes: u32,
@@ -1105,6 +1350,11 @@ fn try_promote_gamma_aggregates(
 where use std.mem.alloc_binding
 {
     let in_catch = compute_in_catch_subtree(graph)!;
+    var fwd_rounds: usize = 0usize;
+    while fwd_rounds < 8usize {
+        break while not (try_forward_gamma_slot_copy(graph, in_catch.as_slice())!);
+        fwd_rounds += 1usize;
+    }
     var promoted: u32 = 0u32;
 
     var round: usize = 0usize;
