@@ -262,6 +262,20 @@ impl:wide FlowLowerer {
             let high = self.emit_int_binop(rid, op, .wrapping, word, ah, bh, span, inst);
             return self.wide_pair(rid, low, high, span, inst);
         }
+        if op == .int_mul and not checked {
+            let word = self.ty_u64.*;
+            let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
+            let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);
+            let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, inst);
+            let bh = self.emit_mem_load(rid, rhs, 8i32, word, false, span, inst);
+            let low = self.emit_int_binop(rid, .int_mul, .wrapping, word, al, bl, span, inst);
+            let hi_base = self.emit_int_binop(rid, .int_mulhi_u, .wrapping, word, al, bl, span, inst);
+            let cross1 = self.emit_int_binop(rid, .int_mul, .wrapping, word, al, bh, span, inst);
+            let cross2 = self.emit_int_binop(rid, .int_mul, .wrapping, word, ah, bl, span, inst);
+            let hi_mid = self.emit_int_binop(rid, .int_add, .wrapping, word, hi_base, cross1, span, inst);
+            let high = self.emit_int_binop(rid, .int_add, .wrapping, word, hi_mid, cross2, span, inst);
+            return self.wide_pair(rid, low, high, span, inst);
+        }
         let code = op match {
             .int_mul => 2u64,
             .int_udiv or .int_sdiv => 3u64,

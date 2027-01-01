@@ -789,6 +789,24 @@ where use std.mem.alloc_binding
                             }
                         }
                     }
+                } else if bin_op == .int_add or bin_op == .bit_or or bin_op == .bit_xor {
+                    for side in 0usize..2usize {
+                        let known = if side == 0usize { ll } else { rl }
+                        if known is .const_int { value: k, ty: _ } do {
+                            if mask_to_width(k, width) == 0u64 {
+                                let other = if side == 0usize { rv_id } else { lv_id }
+                                if val_type_of(graph, other) == hot.result_ty {
+                                    return phi_operand_lat(node_lat, arg_lat, refinements, other);
+                                }
+                            }
+                        }
+                    }
+                } else if bin_op == .int_sub {
+                    if rl is .const_int { value: k, ty: _ } do {
+                        if mask_to_width(k, width) == 0u64 and val_type_of(graph, lv_id) == hot.result_ty {
+                            return phi_operand_lat(node_lat, arg_lat, refinements, lv_id);
+                        }
+                    }
                 }
             }
             (ll, rl) match {
