@@ -401,6 +401,8 @@ pub enum X86MachOp {
     vdivpd_zzz = 358,
     vshufi64x2_zzzi = 359,
     vextract_byte_rzi = 360,
+    rol_ri8_w32 = 361,
+    ror_ri8_w32 = 362,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;

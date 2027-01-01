@@ -1011,9 +1011,16 @@ where use std.mem.alloc_binding
                         return true;
                     }
                 }
-                let narrow_sh = is_w32 and imm > 0i32 and imm < 32i32 and bin_op == .bit_shl;
+                let narrow_sh = is_w32
+                    and imm > 0i32
+                    and imm < 32i32
+                    and (bin_op == .bit_shl or bin_op == .bit_rotl or bin_op == .bit_rotr);
                 let op = if narrow_sh {
-                    X86MachOp.shl_ri8_w32
+                    bin_op match {
+                        .bit_shl => X86MachOp.shl_ri8_w32,
+                        .bit_rotl => X86MachOp.rol_ri8_w32,
+                        _ => X86MachOp.ror_ri8_w32,
+                    }
                 } else {
                     bin_op match {
                         .bit_shl => X86MachOp.shl_ri8,
@@ -1143,6 +1150,119 @@ where use std.mem.alloc_binding
         insts.try_push(id)!;
         self.node_is_zext32.set(slot, true);
         self.node_is_sext32.set(slot, width < 32u32);
+    }
+
+    fn extract_const_shift(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        val: FlowValId,
+    ) -> ?Tuple<FlowIntBinOp, FlowValId, i32>
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
+    {
+        return null while not val.is_node_out();
+        let snid = FlowNodeId.from_index(val.slot_index())?;
+        return null while graph.op_of(snid) != FlowOpKind.int_binary;
+        let spkt = graph.decode_packet(snid)?;
+        let sop = FlowIntBinOp.from_code(graph.packet_aux(spkt, 0usize).unwrap_or(0u32))?;
+        return null while sop != .bit_shl and sop != .bit_shr;
+        let base_v = graph.packet_val_in(spkt, 0usize)?;
+        let amt_v = graph.packet_val_in(spkt, 1usize)?;
+        let k_u64 = self.node_const_u64_of(amt_v)?;
+        return null while k_u64 == 0u64 or k_u64 >= 64u64;
+        (sop, base_v, k_u64.as(i32))
+    }
+
+    fn unwrap_mask32_val(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        val: FlowValId,
+    ) -> ?FlowValId
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
+    {
+        return null while not val.is_node_out();
+        let mnid = FlowNodeId.from_index(val.slot_index())?;
+        return null while graph.op_of(mnid) != FlowOpKind.int_binary;
+        let mpkt = graph.decode_packet(mnid)?;
+        let mop = FlowIntBinOp.from_code(graph.packet_aux(mpkt, 0usize).unwrap_or(0u32))?;
+        return null while mop != .bit_and;
+        let a = graph.packet_val_in(mpkt, 0usize)?;
+        let b = graph.packet_val_in(mpkt, 1usize)?;
+        if self.node_const_u64_of(b) == 0xFFFF_FFFFu64 {
+            return a;
+        }
+        if self.node_const_u64_of(a) == 0xFFFF_FFFFu64 {
+            return b;
+        }
+        null
+    }
+
+    fn try_lower_or_rotate(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        lhs_v: FlowValId,
+        rhs_v: FlowValId,
+        dst: VReg,
+        out_slot: usize,
+        use_w32: bool,
+    ) -> ![AllocErr, X86CodegenErr] bool
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
+    {
+        let (op_a, base_a, k_a)? = self.extract_const_shift(graph, lhs_v) else { return false; }
+        let (op_b, base_b, k_b)? = self.extract_const_shift(graph, rhs_v) else { return false; }
+        let (shl_base, k_l, shr_base, k_r) = when {
+            op_a == .bit_shl and op_b == .bit_shr => (base_a, k_a, base_b, k_b),
+            op_a == .bit_shr and op_b == .bit_shl => (base_b, k_b, base_a, k_a),
+            else => return false,
+        }
+        if k_l + k_r == 32i32 and use_w32 {
+            let shr_unwrapped = self.unwrap_mask32_val(graph, shr_base);
+            let shr_zext = shr_unwrapped.is_some() or self.is_zext32_val(shr_base);
+            return false while not shr_zext;
+            let shl_unwrapped = self.unwrap_mask32_val(graph, shl_base);
+            let shl_root = shl_unwrapped.unwrap_or(shl_base);
+            let shr_root = shr_unwrapped.unwrap_or(shr_base);
+            return false while shl_base != shr_base and shl_root != shr_root;
+            let src_v = if shl_root == shr_root and self.lookup_existing_val_vreg(shl_root).is_some() {
+                shl_root
+            } else {
+                shl_base
+            }
+            let src_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
+            let lt = self.try_copy_gpr(insts, src_r)!;
+            var flags = MachInstFlags.empty();
+            flags.is_two_addr = true;
+            flags.defs_flags = true;
+            let ops = [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                MachOperand.imm_i32(k_l),
+            ];
+            let id = self.func.try_push_inst(X86MachOp.rol_ri8_w32.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            self.node_is_zext32.set(out_slot, true);
+            return true;
+        }
+        if k_l + k_r == 64i32 and not use_w32 and shl_base == shr_base {
+            let src_r = self.try_get_val_vreg(shl_base, RegClass.gpr64)!;
+            let lt = self.try_copy_gpr(insts, src_r)!;
+            var flags = MachInstFlags.empty();
+            flags.is_two_addr = true;
+            flags.defs_flags = true;
+            let ops = [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                MachOperand.imm_i32(k_l),
+            ];
+            let id = self.func.try_push_inst(X86MachOp.rol_ri8.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return true;
+        }
+        false
     }
 
     fn try_lower_int_binary(
@@ -1618,6 +1738,15 @@ where use std.mem.alloc_binding
                 if folded {
                     return;
                 }
+            }
+        }
+
+        -- Recognize constant-amount rotate idioms `(x << k) | (x >> (W - k))` (either order)
+        -- for 32-bit (with zext32 source + 32-bit/masked result -> `rol_ri8_w32`) and 64-bit (`rol_ri8`).
+        if bin_op == .bit_or and lhs_v.is_node_out() and rhs_v.is_node_out() {
+            let rotated = self.try_lower_or_rotate(graph, insts, lhs_v, rhs_v, dst, out_slot, use_w32)!;
+            if rotated {
+                return;
             }
         }
 

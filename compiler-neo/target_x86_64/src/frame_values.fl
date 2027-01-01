@@ -133,6 +133,8 @@ fn zero_extended(
             or .or_ri32_w32
             or .xor_ri32_w32
             or .shl_ri8_w32
+            or .rol_ri8_w32
+            or .ror_ri8_w32
             or .lea_disp32
             or .lea_sib32
             or .bswap_r32

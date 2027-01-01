@@ -82,7 +82,7 @@ fn try_thread_predicate_edges(
     taken: MachBlockId,
     fall: MachBlockId,
     take_zero: bool,
-    uses: Slice<u32>,
+    uses: *Vec<u32, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool where use std.mem.alloc_binding {
     var b = func.blocks.get(join.index()).unwrap();
     var destination = func.blocks.get(taken.index()).unwrap();
@@ -130,7 +130,7 @@ fn try_thread_predicate_edges(
             or row.flags.is_terminator
             or row.mem_chain != 0u16
             or ops[0usize].* != MachOperand.def_reg(value, .gpr64)
-            or uses[value.index()].* != 1u32
+            or uses.get(value.index()).unwrap() != 1u32
             or p.insts.len() < 3u32;
         let end = p.insts.end_usize();
         return false while func.block_insts.get(end - 2usize) != id;
@@ -146,9 +146,13 @@ fn try_thread_predicate_edges(
 
     -- Keep both successors reachable and preserve the fall edge's
     -- predecessor identity. The emitter resolves the forwarding block.
+    let n_taken = func.block_param_slice(taken).len();
+    let n_fall = func.block_param_slice(fall).len();
+    let join_ea_start = b.edge_args.start_usize();
     return false while moved == 0usize
         or (moved == actions.len() and splits == 0usize)
-        or func.block_succs.len() + 2usize * splits > u32.MAX.as(usize);
+        or func.block_succs.len() + 2usize * splits > u32.MAX.as(usize)
+        or func.edge_args.len() + moved * n_taken > u32.MAX.as(usize);
     let old = destination.preds;
     var matches_join = 0usize;
     for i in old.start_usize()..old.end_usize() {
@@ -173,6 +177,7 @@ fn try_thread_predicate_edges(
     var flags = MachInstFlags.empty();
     flags.is_terminator = true;
     func.block_succs.try_reserve(2usize * splits)!;
+    func.edge_args.try_reserve(moved * n_taken)!;
     for i in 0usize..actions.len() {
         let pred = func.block_preds.get(b.preds.start_usize() + i).unwrap();
         var p = func.blocks.get(pred.index()).unwrap();
@@ -182,7 +187,9 @@ fn try_thread_predicate_edges(
             kept += 1usize;
         }
         action match {
-            .fallthrough => {},
+            .fallthrough => {
+                p.edge_args = ExtraSlice.EMPTY;
+            },
             .taken => {
                 let jump = func
                     .try_push_inst(
@@ -195,6 +202,17 @@ fn try_thread_predicate_edges(
                 func.block_insts.set(p.insts.end_usize() - 1usize, jump);
                 func.block_succs.set(p.succs.start_usize(), taken);
                 func.block_preds.try_push(pred)!;
+                if n_taken > 0usize {
+                    let ea_start = func.edge_args.len();
+                    for k in 0usize..n_taken {
+                        let v = func.edge_args.get(join_ea_start + k).unwrap();
+                        func.edge_args.try_push(v)!;
+                        uses.set(v.index(), uses.get(v.index()).unwrap() + 1u32);
+                    }
+                    p.edge_args = ExtraSlice.new(ea_start.as(u32), n_taken.as(u32)).unwrap();
+                } else {
+                    p.edge_args = ExtraSlice.EMPTY;
+                }
             },
             .branch(cc) => {
                 var cond = flags;
@@ -215,9 +233,19 @@ fn try_thread_predicate_edges(
                 func.block_succs.try_push(taken)!;
                 func.block_succs.try_push(join)!;
                 func.block_preds.try_push(pred)!;
+                if n_taken > 0usize {
+                    let ea_start = func.edge_args.len();
+                    for k in 0usize..n_taken {
+                        let v = func.edge_args.get(join_ea_start + k).unwrap();
+                        func.edge_args.try_push(v)!;
+                        uses.set(v.index(), uses.get(v.index()).unwrap() + 1u32);
+                    }
+                    p.edge_args = ExtraSlice.new(ea_start.as(u32), n_taken.as(u32)).unwrap();
+                } else {
+                    p.edge_args = ExtraSlice.EMPTY;
+                }
             },
         }
-        p.edge_args = ExtraSlice.EMPTY;
         func.blocks.set(pred.index(), p);
     }
 
@@ -227,6 +255,11 @@ fn try_thread_predicate_edges(
     b.params = ExtraSlice.EMPTY;
     b.insts = ExtraSlice.new((b.insts.end_usize() - 1usize).as(u32), 1u32).unwrap();
     b.succs = ExtraSlice.new((b.succs.end_usize() - 1usize).as(u32), 1u32).unwrap();
+    b.edge_args = if n_fall > 0usize {
+        ExtraSlice.new((join_ea_start + n_taken).as(u32), n_fall.as(u32)).unwrap()
+    } else {
+        ExtraSlice.EMPTY
+    }
     func.blocks.set(join.index(), b);
     func.blocks.set(taken.index(), destination);
     func.spl_root.* = null;
@@ -254,8 +287,7 @@ where
         continue while b.is_loop_header
             or b.params.len() != 1u32
             or b.preds.len() < 2u32
-            or b.succs.len() != 2u32
-            or not b.edge_args.is_empty();
+            or b.succs.len() != 2u32;
         let inverted = b.insts.len() == 5u32;
         continue while not inverted and b.insts.len() != 3u32;
         let arg = func.block_param_slice(join)[0usize].*;
@@ -275,13 +307,14 @@ where
         continue while operands[1usize].*.as_vreg() != tested;
         let taken = func.block_succ_slice(join)[0usize].*;
         let fall = func.block_succ_slice(join)[1usize].*;
+        let n_taken = func.block_param_slice(taken).len();
+        let n_fall = func.block_param_slice(fall).len();
         continue while taken == fall
             or taken == join
             or fall == join
             or func.inst_operands(branch)[0usize].*.as_block() != taken
             or func.inst_operands(jump)[0usize].*.as_block() != fall
-            or not func.block_param_slice(taken).is_empty()
-            or not func.block_param_slice(fall).is_empty();
+            or b.edge_args.len_usize() != n_taken + n_fall;
 
         -- Count only reachable instruction and edge operands. The backing
         -- stores can also contain older versions of patched blocks.
@@ -339,7 +372,7 @@ where
                 taken,
                 fall,
                 op == X86MachOp.jcc_z.code() != inverted,
-                uses.as_slice(),
+                uses.ref,
             )!;
         if threaded {
             if join_tmp is tmp? do {
@@ -407,6 +440,9 @@ where
                 }
             }
             let pred_idx? = replace else { continue; }
+            let keep_len = if keep_taken { n_taken } else { n_fall }
+            let keep_src = b.edge_args.start_usize() + (if keep_taken { 0usize } else { n_taken });
+            continue while func.edge_args.len() + keep_len > u32.MAX.as(usize);
 
             -- Transfer the join's two outgoing edges to the comparison.
             -- Reuse the comparison's old single-successor slot for the
@@ -465,13 +501,26 @@ where
             func.block_succs.set(d.succs.start_usize(), keep);
             func.block_preds.set(b.preds.start_usize(), constant);
             func.block_preds.set(pred_idx, dynamic);
+            let join_keep_args = if keep_len > 0usize {
+                func.edge_args.try_reserve(keep_len)!;
+                let ea_start = func.edge_args.len();
+                for k in 0usize..keep_len {
+                    let v = func.edge_args.get(keep_src + k).unwrap();
+                    func.edge_args.try_push(v)!;
+                    uses.set(v.index(), uses.get(v.index()).unwrap() + 1u32);
+                }
+                ExtraSlice.new(ea_start.as(u32), keep_len.as(u32)).unwrap()
+            } else {
+                ExtraSlice.EMPTY
+            }
             let single = d.succs;
             d.succs = b.succs;
-            d.edge_args = ExtraSlice.EMPTY;
+            d.edge_args = b.edge_args;
             c.edge_args = ExtraSlice.EMPTY;
             b.preds = b.preds.shrink_len(1u32);
             b.succs = single;
             b.params = ExtraSlice.EMPTY;
+            b.edge_args = join_keep_args;
             b.insts = b.insts.shrink_len(1u32);
             func.blocks.set(dynamic.index(), d);
             func.blocks.set(constant.index(), c);
@@ -1093,4 +1142,82 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
             .panic
             .assert_eq(f.block_pred_slice(join).len(), (all_dynamic or take_zero).select(3usize, 2usize));
     }
+}
+
+test branch_threading_threads_boolean_join_with_loop_edge_args {
+    var f = MachFunc.new(SymId.new(902u32).unwrap());
+    let entry = f.add_block().unwrap();
+    let header = f.add_block(.is_loop_header = true, .loop_depth = 1u16).unwrap();
+    let arm_const = f.add_block(.loop_depth = 1u16).unwrap();
+    let arm_dyn = f.add_block(.loop_depth = 1u16).unwrap();
+    let join = f.add_block(.loop_depth = 1u16).unwrap();
+    let exit_bb = f.add_block().unwrap();
+
+    let v_init = f.new_vreg(.gpr64).unwrap();
+    let v_acc = f.new_vreg(.gpr64).unwrap();
+    let v_next = f.new_vreg(.gpr64).unwrap();
+    let v_zero = f.new_vreg(.gpr64).unwrap();
+    let v_cmp = f.new_vreg(.gpr64).unwrap();
+    let v_cond = f.new_vreg(.gpr64).unwrap();
+    let v_out = f.new_vreg(.gpr64).unwrap();
+
+    var br = MachInstFlags.empty();
+    br.is_terminator = true;
+    var jcc = br;
+    jcc.uses_flags = true;
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    var set_f = MachInstFlags.empty();
+    set_f.uses_flags = true;
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var add_f = MachInstFlags.empty();
+    add_f.is_two_addr = true;
+    add_f.defs_flags = true;
+
+    let e0 = f.push_inst(X86MachOp.mov_ri32.code(), [MachOperand.def_reg(v_init, .gpr64), MachOperand.imm_i32(0i32)].as_slice()).unwrap();
+    let e1 = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(header)].as_slice(), .flags = br).unwrap();
+    f.set_block_contents(entry, [e0, e1].as_slice(), Slice<VReg>.empty(), [header].as_slice(), Slice<MachBlockId>.empty(), [v_init].as_slice()).unwrap();
+
+    let h_copy = f.new_vreg(.gpr64).unwrap();
+    let h0 = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(h_copy, .gpr64), MachOperand.use_reg(v_acc, .gpr64)].as_slice(), .flags = copy_f).unwrap();
+    let h1 = f.push_inst(X86MachOp.add_ri32.code(), [MachOperand.def_reg(v_next, .gpr64), MachOperand.tied_use(h_copy, .gpr64, 0u8), MachOperand.imm_i32(1i32)].as_slice(), .flags = add_f).unwrap();
+    let h2 = f.push_inst(X86MachOp.cmp_ri32.code(), [MachOperand.use_reg(v_next, .gpr64), MachOperand.imm_i32(10i32)].as_slice(), .flags = cmp_f).unwrap();
+    let h3 = f.push_inst(X86MachOp.jcc_cc.code(), [MachOperand.branch_target(arm_const), MachOperand.imm_i32(CondCode.ge.raw_u8().as(i32))].as_slice(), .flags = jcc).unwrap();
+    let h4 = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(arm_dyn)].as_slice(), .flags = br).unwrap();
+    f.set_block_contents(header, [h0, h1, h2, h3, h4].as_slice(), [v_acc].as_slice(), [arm_const, arm_dyn].as_slice(), [entry, join].as_slice(), Slice<VReg>.empty()).unwrap();
+
+    let c0 = f.push_inst(X86MachOp.mov_ri32.code(), [MachOperand.def_reg(v_zero, .gpr64), MachOperand.imm_i32(0i32)].as_slice()).unwrap();
+    let c1 = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = br).unwrap();
+    f.set_block_contents(arm_const, [c0, c1].as_slice(), Slice<VReg>.empty(), [join].as_slice(), [header].as_slice(), [v_zero].as_slice()).unwrap();
+
+    let d0 = f.push_inst(X86MachOp.cmp_ri32.code(), [MachOperand.use_reg(v_next, .gpr64), MachOperand.imm_i32(5i32)].as_slice(), .flags = cmp_f).unwrap();
+    let d1 = f.push_inst(X86MachOp.setcc_r8.code(), [MachOperand.def_reg(v_cmp, .gpr64), MachOperand.imm_i32(CondCode.ne.raw_u8().as(i32))].as_slice(), .flags = set_f).unwrap();
+    let d2 = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = br).unwrap();
+    f.set_block_contents(arm_dyn, [d0, d1, d2].as_slice(), Slice<VReg>.empty(), [join].as_slice(), [header].as_slice(), [v_cmp].as_slice()).unwrap();
+
+    let j0 = f.push_inst(X86MachOp.test_rr32.code(), [MachOperand.use_reg(v_cond, .gpr64), MachOperand.use_reg(v_cond, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
+    let j1 = f.push_inst(X86MachOp.jcc_nz.code(), [MachOperand.branch_target(header)].as_slice(), .flags = jcc).unwrap();
+    let j2 = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(exit_bb)].as_slice(), .flags = br).unwrap();
+    f.set_block_contents(join, [j0, j1, j2].as_slice(), [v_cond].as_slice(), [header, exit_bb].as_slice(), [arm_const, arm_dyn].as_slice(), [v_next, v_next].as_slice()).unwrap();
+
+    let x0 = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_out, .gpr64, luna_mach_ir.PReg.gp(0u8).unwrap())].as_slice(), .flags = br).unwrap();
+    f.set_block_contents(exit_bb, [x0].as_slice(), [v_out].as_slice(), Slice<MachBlockId>.empty(), [join].as_slice(), Slice<VReg>.empty()).unwrap();
+
+    let changed = try_thread_boolean_joins(f.ref) match {
+        v! => v,
+        _ => std.panic.panic("threading failed"),
+    }
+    std.panic.assert(changed);
+    std.panic.assert(f.block_param_slice(join).is_empty());
+    std.panic.assert_eq(f.block_succ_slice(arm_dyn).len(), 2usize);
+    std.panic.assert(f.block_succ_slice(arm_dyn)[0usize].* == header);
+    std.panic.assert(f.block_succ_slice(arm_dyn)[1usize].* == exit_bb);
+    std.panic.assert_eq(f.block_edge_args_for_succ(arm_dyn, 0usize).len(), 1usize);
+    std.panic.assert_eq(f.block_edge_args_for_succ(arm_dyn, 1usize).len(), 1usize);
+    std.panic.assert_eq(f.block_edge_args_for_succ(join, 0usize).len(), 1usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
 }

@@ -102,6 +102,8 @@ pub pure fn x86_mach_op_llvm_inst(op: X86MachOp) -> ?Instruction {
         .ror_ri8 => Instruction.ror64_ri,
         .shl_ri8_w32 => Instruction.shl32_ri,
         .shr_ri8_w32 => Instruction.shr32_ri,
+        .rol_ri8_w32 => Instruction.rol32_ri,
+        .ror_ri8_w32 => Instruction.ror32_ri,
         .shl_cl64 => Instruction.shl64_rcl,
         .shr_cl64 => Instruction.shr64_rcl,
         .sar_cl64 => Instruction.sar64_rcl,

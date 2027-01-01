@@ -649,10 +649,12 @@ where
     let vcount = func.vreg_count();
 
     -- Track local defining instruction index per VReg in O(n) space, and in Pre-RA mode
-    -- map only VRegs that actually have a local `.fixed_def`/`.fixed_use` constraint.
+    -- map only VRegs that actually have a local `.fixed_def`/`.fixed_use` or `.tied_use_vreg` constraint.
     var vreg_def_local = LocalVRegMap.with_hint(n);
     var vreg_fixed_pf = LocalVRegMap.with_hint(0usize);
     var has_local_fixed = false;
+    var vreg_tied_idx = LocalVRegMap.with_hint(0usize);
+    var tied_reader_heads = Vec<u32>.new();
     if not post_ra {
         for i in 0usize..n {
             let ops = func.inst_operands(insts[i].*);
@@ -666,6 +668,14 @@ where
                                 vreg_fixed_pf.set(fk, fp.flat_index().as(u16));
                                 has_local_fixed = true;
                             }
+                        }
+                    }
+                } else if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        let tk = tv.raw_u32();
+                        if tv.index() < vcount and vreg_tied_idx.get(tk).is_none() {
+                            vreg_tied_idx.set(tk, tied_reader_heads.len().as(u16));
+                            tied_reader_heads.push(0u32);
                         }
                     }
                 }
@@ -861,6 +871,25 @@ where
                             if is_fuse { .macro_fuse } else { .data_true },
                             if is_fuse { 8u8 } else { 1u8 },
                         );
+                    }
+                    if not post_ra and not tied_reader_heads.is_empty() {
+                        if vreg_tied_idx.get(v.raw_u32()) is tslot? do {
+                            let ti = tslot.as(usize);
+                            if op.role == .tied_use_vreg {
+                                var cur = tied_reader_heads.get(ti).unwrap();
+                                while cur != 0u32 {
+                                    let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
+                                    if reader.as(usize) != i {
+                                        push_arc(arcs.ref, reader.as(usize), i, 0u16, .anti_war, 1u8);
+                                    }
+                                    cur = next;
+                                }
+                                tied_reader_heads.set(ti, 0u32);
+                            } else {
+                                let head = readers.push(tied_reader_heads.get(ti).unwrap(), i.as(u16));
+                                tied_reader_heads.set(ti, head);
+                            }
+                        }
                     }
                     if op.reg_class == .flags {
                         explicit_flags_use = true;

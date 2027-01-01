@@ -454,11 +454,23 @@ where use std.mem.alloc_binding
     -- Compound GP-Bit-Slot Scalar Float Helpers (shared by TPDE & `emit_mach`)
     -- =========================================================================
     fn try_load_f_xmm(*self, x: XmmReg, r: Gpr64, is_f32: bool) -> !AllocErr void {
-        if is_f32 { self.try_movd_xr(x, r) } else { self.try_movq_xr(x, r) }
+        if self.avx.* {
+            if is_f32 { self.try_vmovd_xr(x, r) } else { self.try_vmovq_xr(x, r) }
+        } else if is_f32 {
+            self.try_movd_xr(x, r)
+        } else {
+            self.try_movq_xr(x, r)
+        }
     }
 
     fn try_store_f_xmm(*self, r: Gpr64, x: XmmReg, is_f32: bool) -> !AllocErr void {
-        if is_f32 { self.try_movd_rx(r, x) } else { self.try_movq_rx(r, x) }
+        if self.avx.* {
+            if is_f32 { self.try_vmovd_rx(r, x) } else { self.try_vmovq_rx(r, x) }
+        } else if is_f32 {
+            self.try_movd_rx(r, x)
+        } else {
+            self.try_movq_rx(r, x)
+        }
     }
 
     fn try_emit_float_round_kernel(
@@ -916,7 +928,13 @@ where use std.mem.alloc_binding
         let swap = cc matches .slt or .ult or .sle or .ule;
         let a = if swap { rhs } else { lhs }
         let b = if swap { lhs } else { rhs }
-        if is_f32 {
+        if self.avx.* {
+            if is_f32 {
+                self.try_vucomiss(a, b)!;
+            } else {
+                self.try_vucomisd(a, b)!;
+            }
+        } else if is_f32 {
             self.try_ucomiss(a, b)!;
         } else {
             self.try_ucomisd(a, b)!;
@@ -968,11 +986,11 @@ where use std.mem.alloc_binding
     {
         kind match {
             .f32_to_f64 => {
-                self.try_movd_xr(dst, src)!;
+                self.try_load_f_xmm(dst, src, true)!;
                 self.try_cvtss2sd(dst, dst)!;
             },
             .f64_to_f32 => {
-                self.try_movq_xr(dst, src)!;
+                self.try_load_f_xmm(dst, src, false)!;
                 self.try_cvtsd2ss(dst, dst)!;
             },
             .i64_to_f32 => {

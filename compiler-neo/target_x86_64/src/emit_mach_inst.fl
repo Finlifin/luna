@@ -1119,17 +1119,18 @@ where
                 )!;
             true
         },
-        .shl_ri8_w32 or .shr_ri8_w32 => {
+        .shl_ri8_w32 or .shr_ri8_w32 or .rol_ri8_w32 or .ror_ri8_w32 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
             let cnt = ops[2usize].*.payload'bitvec[0..5];
             if dst != lhs {
                 code.try_mov_rr32(dst, lhs)!;
             }
-            if op == .shl_ri8_w32 {
-                code.try_shl_ri8_w32(dst, cnt)!;
-            } else {
-                code.try_shr_ri8_w32(dst, cnt)!;
+            op match {
+                .shl_ri8_w32 => code.try_shl_ri8_w32(dst, cnt)!,
+                .shr_ri8_w32 => code.try_shr_ri8_w32(dst, cnt)!,
+                .rol_ri8_w32 => code.try_rol_ri8_w32(dst, cnt)!,
+                _ => code.try_ror_ri8_w32(dst, cnt)!,
             }
             true
         },
@@ -1328,7 +1329,11 @@ where
             if not keep {
                 let out = resolve_operand_gpr(func, ops[0usize].*)!;
                 if single {
-                    code.try_movd_rx(out, dst)!;
+                    if use_vex {
+                        code.try_vmovd_rx(out, dst)!;
+                    } else {
+                        code.try_movd_rx(out, dst)!;
+                    }
                 } else if use_vex {
                     code.try_vmovq_rx(out, dst)!;
                 } else {
@@ -1354,7 +1359,13 @@ where
                 code.try_load_f_xmm(scratch, resolve_operand_gpr(func, ops[1usize].*)!, single)!;
                 scratch
             }
-            if single {
+            if use_vex {
+                if single {
+                    code.try_vucomiss(a, b)!;
+                } else {
+                    code.try_vucomisd(a, b)!;
+                }
+            } else if single {
                 code.try_ucomiss(a, b)!;
             } else {
                 code.try_ucomisd(a, b)!;
@@ -2911,7 +2922,13 @@ where
                         }
                     }
                     let done_lbl = map_enc(code.try_alloc_label())!;
-                    if single {
+                    if use_vex {
+                        if single {
+                            code.try_vucomiss(eff_r, eff_r)!;
+                        } else {
+                            code.try_vucomisd(eff_r, eff_r)!;
+                        }
+                    } else if single {
                         code.try_ucomiss(eff_r, eff_r)!;
                     } else {
                         code.try_ucomisd(eff_r, eff_r)!;
@@ -2949,7 +2966,11 @@ where
             if not keep {
                 let out = resolve_operand_gpr(func, ops[0usize].*)!;
                 if width == 32u32 {
-                    code.try_movd_rx(out, dst)!;
+                    if use_vex {
+                        code.try_vmovd_rx(out, dst)!;
+                    } else {
+                        code.try_movd_rx(out, dst)!;
+                    }
                 } else if use_vex {
                     code.try_vmovq_rx(out, dst)!;
                 } else {

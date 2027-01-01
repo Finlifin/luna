@@ -1468,6 +1468,8 @@ impl ReloadState {
             or .sar_ri8
             or .shl_ri8_w32
             or .shr_ri8_w32
+            or .rol_ri8_w32
+            or .ror_ri8_w32
             or .shl_cl64
             or .shr_cl64
             or .sar_cl64
@@ -3154,10 +3156,12 @@ where
     let nop_cap = tuning_flags.max_nop_bytes();
     code.long_nops = nop_cap >= 10u8;
     code.max_nop_bytes = nop_cap;
+    code.avx = config.features.avx;
     code.avx512f = config.features.avx512f;
     var cold_code = CodeBuffer<.A = A, .allocator = alloc>.new();
     cold_code.long_nops = nop_cap >= 10u8;
     cold_code.max_nop_bytes = nop_cap;
+    cold_code.avx = config.features.avx;
     cold_code.avx512f = config.features.avx512f;
 
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();

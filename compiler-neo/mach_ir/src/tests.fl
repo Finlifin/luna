@@ -6762,3 +6762,76 @@ test verifier_rejects_invalid_assignments_edits_and_uninitialized_join_paths {
         _ => std.panic.panic("edits beyond the last instruction cannot disappear"),
     }
 }
+
+test pre_ra_ddg_preserves_tied_use_last_use_order {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let sym = SymId.new(901u32).unwrap();
+    var f = MachFunc.new(sym);
+    let b0 = f.add_block().unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let v2 = f.new_vreg(.gpr64).unwrap();
+    let v3 = f.new_vreg(.gpr64).unwrap();
+    let v4 = f.new_vreg(.gpr64).unwrap();
+
+    var two_addr = MachInstFlags.empty();
+    two_addr.is_two_addr = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i1 = f.push_inst(1u16, [MachOperand.def_reg(v1, .gpr64)].as_slice()).unwrap();
+    -- i2 reads v0 (normal use); i3 destructively overwrites v0 via tied_use_vreg.
+    let i2 = f.push_inst(2u16, [MachOperand.def_reg(v2, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i3 =
+        f
+            .push_inst(
+                4u16,
+                [
+                    MachOperand.def_reg(v3, .gpr64),
+                    MachOperand.tied_use(v0, .gpr64, 0u8),
+                    MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+                .flags = two_addr,
+            )
+            .unwrap();
+    let i4 =
+        f
+            .push_inst(
+                2u16,
+                [MachOperand.def_reg(v4, .gpr64), MachOperand.use_reg(v2, .gpr64), MachOperand.use_reg(v3, .gpr64)]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i5 =
+        f
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v4, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = ret_f)
+            .unwrap();
+
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3, i4, i5].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let ddg = build_block_ddg(f.ref, b0, test_latency, target, .post_ra = false).unwrap();
+    std.panic.assert(ddg.has_edge(2usize, 3usize));
+    let pre = schedule_pre_ra(f.ref, b0, target, test_latency).unwrap();
+    f
+        .set_block_contents(
+            b0,
+            pre.order.as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}

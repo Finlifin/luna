@@ -492,6 +492,20 @@ where use std.mem.alloc_binding
         self.try_shift_ri8(OpSize.b64, 1, dst, count.as(u8))
     }
 
+    pub fn try_rol_ri8_w32(*self, dst: Gpr64, count: BitVec<5>) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_shift_ri8(OpSize.b32, 0, dst, count.as(u8))
+    }
+
+    pub fn try_ror_ri8_w32(*self, dst: Gpr64, count: BitVec<5>) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_shift_ri8(OpSize.b32, 1, dst, count.as(u8))
+    }
+
     pub fn try_shl_cl(*self, dst: Gpr64) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
@@ -1008,16 +1022,38 @@ where use std.mem.alloc_binding
     where
         outcomes self.emit_fixup_outcomes(alloc),
     {
+        let cc = if is_signed { CondCode.o } else { CondCode.b }
+        if is_sub and dst == rhs and dst != lhs and lhs == Gpr64.r11 {
+            -- `lhs` occupies scratch `r11` and `dst` aliases `rhs`: subtract directly
+            -- into `r11`, branch on the fused `sub + jcc`, then move result to `dst`.
+            bits match {
+                8u32 => self.try_sub_rr8(Gpr64.r11, dst)!,
+                16u32 => self.try_sub_rr16(Gpr64.r11, dst)!,
+                32u32 => self.try_sub_rr32(Gpr64.r11, dst)!,
+                _ => self.try_sub_rr64(Gpr64.r11, dst)!,
+            }
+            self.try_jcc_label(cc, trap_lbl)!;
+            if bits == 8u32 {
+                if is_signed {
+                    self.try_movsx_r64_r8(dst, Gpr64.r11)!;
+                } else {
+                    self.try_movzx_r64_r8(dst, Gpr64.r11)!;
+                }
+            } else if bits == 16u32 {
+                if is_signed {
+                    self.try_movsx_r64_r16(dst, Gpr64.r11)!;
+                } else {
+                    self.try_movzx_r64_r16(dst, Gpr64.r11)!;
+                }
+            } else {
+                self.try_mov_rr64(dst, Gpr64.r11)!;
+            }
+            return;
+        }
         let (eff_rhs, need_mov) = if dst == rhs and dst != lhs {
             if not is_sub {
                 -- Addition is commutative: `dst` already holds `rhs`, so add `lhs` directly.
                 (lhs, false)
-            } else if lhs == Gpr64.r11 {
-                -- `lhs` occupies scratch `r11` (e.g. reloaded spill); swap `dst` (`rhs`) and `r11` (`lhs`).
-                self.try_xor_rr64(dst, Gpr64.r11)!;
-                self.try_xor_rr64(Gpr64.r11, dst)!;
-                self.try_xor_rr64(dst, Gpr64.r11)!;
-                (Gpr64.r11, false)
             } else {
                 self.try_mov_rr64(Gpr64.r11, rhs)!;
                 (Gpr64.r11, true)
@@ -1043,7 +1079,6 @@ where use std.mem.alloc_binding
                 _ => self.try_add_rr64(dst, eff_rhs)!,
             }
         }
-        let cc = if is_signed { CondCode.o } else { CondCode.b }
         self.try_jcc_label(cc, trap_lbl)!;
         if bits == 8u32 {
             if is_signed {

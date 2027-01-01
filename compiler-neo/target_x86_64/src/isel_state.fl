@@ -2487,6 +2487,7 @@ where use std.mem.alloc_binding
         source: VReg,
         rhs: MachOperand,
     ) -> ![AllocErr, X86CodegenErr] VReg {
+        let src_copy = self.try_copy_gpr(insts, source)!;
         let out = self.func.try_new_vreg(.gpr64)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -2500,7 +2501,7 @@ where use std.mem.alloc_binding
                 op.code(),
                 [
                     MachOperand.def_reg(out, .gpr64),
-                    MachOperand.tied_use(source, .gpr64, 0u8),
+                    MachOperand.tied_use(src_copy, .gpr64, 0u8),
                     rhs,
                 ].as_slice(),
                 .flags = flags

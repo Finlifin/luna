@@ -65,6 +65,7 @@ where use std.mem.alloc_params
     -- the byte stream and recomputes each alignment gap.
     long_nops: bool = false,
     max_nop_bytes: u8 = 0u8,
+    avx: bool = false,
     avx512f: bool = false,
 
     -- Set by post-RA emission only for a body with invariant RBP - RSP.
