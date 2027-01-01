@@ -102,6 +102,7 @@ derive Clone, Copy for CleanupLink;
 const OSDC_CTX_POOL_OFF: i32 = 16i32;
 const OSDC_CTX_STATE_FLAGS_OFF: i32 = 24i32;
 const OSDC_CTX_EVIDENCE_HEAD_OFF: i32 = 48i32;
+const OSDC_CTX_CALLER_HEAD_OFF: i32 = 72i32;
 
 const OSDC_EV_BYTES: u32 = 48u32;
 const OSDC_EV_NEXT_OFF: i32 = 0i32;
@@ -1704,6 +1705,19 @@ impl:calls FlowLowerer {
         } else {
             self.emit_mem_load(rid, ctx_ptr, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, origin)
         }
+        let prior_caller =
+            self.emit_mem_load(rid, ctx_ptr, OSDC_CTX_CALLER_HEAD_OFF, self.ty_u64.*, false, span, origin);
+        self
+            .emit_mem_store(
+                rid,
+                ctx_ptr,
+                saved,
+                self.ty_u64.*,
+                OSDC_CTX_CALLER_HEAD_OFF,
+                false,
+                span,
+                origin,
+            );
         self
             .emit_mem_store(
                 rid,
@@ -1737,6 +1751,17 @@ impl:calls FlowLowerer {
                 saved,
                 self.ty_u64.*,
                 OSDC_CTX_EVIDENCE_HEAD_OFF,
+                false,
+                span,
+                origin,
+            );
+        self
+            .emit_mem_store(
+                rid,
+                ctx_ptr,
+                prior_caller,
+                self.ty_u64.*,
+                OSDC_CTX_CALLER_HEAD_OFF,
                 false,
                 span,
                 origin,
@@ -3183,7 +3208,7 @@ impl:calls FlowLowerer {
                 span,
                 inst,
                 .known_arm = known_arm,
-                .known_head = if self.bound_call.*.is_some() { entry_ptr } else { null },
+                .known_head = null,
             );
         self.check_direct_return(rid, ctx, span, inst)!;
         self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst)

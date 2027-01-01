@@ -273,6 +273,14 @@ fn layout_field_byte_offset(world: *PoolLayoutWorld, fc: *Fcu, base_term: TermId
     } else {
         base_term
     }
+    if world.nominal_kind(subject) is kind? do {
+        if kind == .array or kind == .vector {
+            if pool.extra_word(subject, 2usize).and_then(|r| TermId.from_raw(r)) is elem? do {
+                let stride = layout_type_size_bytes(world, elem);
+                return (field_idx * stride).as(i32);
+            }
+        }
+    }
     let layout = world.layout_of(subject)! {
         _ => return (field_idx * 8u32).as(i32),
     }
@@ -961,9 +969,7 @@ impl UnitSymTable {
         -- names (plus compiler runtime evidence/continuation entrypoints) so
         -- an unrelated local definition cannot capture a C/runtime relocation.
         var reserved = native_symbols.resolve_extern_c_imports(fc, candidates.ref);
-        if fc.strings.lookup("flurry_find_operation") is ff_sym? do {
-            reserved.insert(ff_sym);
-        }
+        let main_sym = fc.strings.lookup("main");
 
         -- Count occurrences of each raw symbol in O(n) to detect collisions.
         var name_keys = Vec<u32>.with_capacity(cap);
@@ -1006,7 +1012,9 @@ impl UnitSymTable {
                 }
                 nslot = bit_and(nslot + 1usize, mask);
             }
-            if rec.keep_raw or (n_occ == 1u32 and not reserved.ref.contains(rec.raw_sym)) {
+            let is_main = if main_sym is ms? do { ms == rec.raw_sym } else { false }
+            let allow_raw = rec.keep_raw or (is_main and n_occ == 1u32 and not reserved.ref.contains(rec.raw_sym));
+            if allow_raw {
                 used_syms.ref.insert(rec.raw_sym);
             }
         }
@@ -1050,7 +1058,9 @@ impl UnitSymTable {
                 nslot = bit_and(nslot + 1usize, mask);
             }
 
-            let sym = if not rec.keep_raw and (n_occ > 1u32 or reserved.ref.contains(rec.raw_sym)) {
+            let is_main = if main_sym is ms? do { ms == rec.raw_sym } else { false }
+            let allow_raw = rec.keep_raw or (is_main and n_occ == 1u32 and not reserved.ref.contains(rec.raw_sym));
+            let sym = if not allow_raw {
                 let base_str = String.from_str(fc.strings.get(rec.raw_sym).unwrap_or("fn"));
                 var ord = name_next_ord.get(nslot).unwrap();
                 var chosen = rec.raw_sym;

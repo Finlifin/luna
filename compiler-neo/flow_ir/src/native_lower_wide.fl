@@ -281,14 +281,14 @@ impl:wide FlowLowerer {
         lhs: FlowValId,
         rhs: FlowValId,
         span: ItemRelSpan,
-        inst: IirInstId,
+        origin: ?IirInstId,
     ) -> !LoweringErr FlowValId {
         let word = self.ty_u64.*;
         let flag = self.ty_bool.*;
-        let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);
-        let bh = self.emit_mem_load(rid, rhs, 8i32, word, false, span, inst);
-        let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
-        let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, inst);
+        let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, origin);
+        let bh = self.emit_mem_load(rid, rhs, 8i32, word, false, span, origin);
+        let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, origin);
+        let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, origin);
         -- Only the high word carries a sign. For equal high words the
         -- low halves always determine order as unsigned magnitudes.
         let low_cc = cc match {
@@ -298,9 +298,9 @@ impl:wide FlowLowerer {
             .sge => FlowCmpKind.uge,
             _ => cc,
         }
-        let equal = self.emit_scalar_cmp(rid, .eq, flag, ah, bh, span, inst);
-        let lo = self.emit_scalar_cmp(rid, low_cc, flag, al, bl, span, inst);
-        let hi = self.emit_scalar_cmp(rid, cc, flag, ah, bh, span, inst);
-        self.emit_scalar_select(rid, equal, lo, hi, flag, span, inst)
+        let equal = self.emit_scalar_cmp(rid, .eq, flag, ah, bh, span, origin);
+        let lo = self.emit_scalar_cmp(rid, low_cc, flag, al, bl, span, origin);
+        let hi = self.emit_scalar_cmp(rid, cc, flag, ah, bh, span, origin);
+        self.emit_scalar_select(rid, equal, lo, hi, flag, span, origin)
     }
 }

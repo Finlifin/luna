@@ -1246,31 +1246,68 @@ impl:arith FlowFnState {
                     e => return error map_llvm_err(e),
                 }
             } else {
-                let l_bw = self.graph.*.value_type(lhs_fv).and_then(|t| scalar_int_bit_width(t));
-                let r_bw = self.graph.*.value_type(rhs_fv).and_then(|t| scalar_int_bit_width(t));
-                let first_w = l_bw.unwrap_or(r_bw.unwrap_or(64u32));
-                let second_w = r_bw.unwrap_or(first_w);
-                let unsigned_order = cmp_kind == .ult or cmp_kind == .uge or cmp_kind == .ule or cmp_kind == .ugt;
-                let cmp_w = if unsigned_order and second_w > first_w { second_w } else { first_w }
-                let a = coerce_to_i64(self.ctx.*, self.builder.ref, lv_raw)!;
-                let b = coerce_to_i64(self.ctx.*, self.builder.ref, rv_raw)!;
-                if cmp_w < 64u32 and cmp_w > 0u32 {
-                    let wt = self.ctx.*.integer(cmp_w)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let aw = self.builder.cast(.trunc, a, wt)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let bw = self.builder.cast(.trunc, b, wt)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    self.builder.compare(map_int_pred(cmp_kind), aw, bw)! {
+                let l_ty = self.graph.*.value_type(lhs_fv);
+                let r_ty = self.graph.*.value_type(rhs_fv);
+                let l_bw = l_ty.and_then(|t| scalar_int_bit_width(t));
+                let r_bw = r_ty.and_then(|t| scalar_int_bit_width(t));
+                let cmp_w = l_bw.unwrap_or(64u32).max(r_bw.unwrap_or(64u32));
+                let a0 = coerce_to_i64(self.ctx.*, self.builder.ref, lv_raw)!;
+                let b0 = coerce_to_i64(self.ctx.*, self.builder.ref, rv_raw)!;
+                let wt = if cmp_w < 64u32 and cmp_w > 0u32 {
+                    self.ctx.*.integer(cmp_w)! {
                         e => return error map_llvm_err(e),
                     }
                 } else {
-                    self.builder.compare(map_int_pred(cmp_kind), a, b)! {
+                    i64_t
+                }
+                let l_narrow = l_bw.unwrap_or(cmp_w);
+                let aw = if l_narrow > 0u32 and l_narrow < cmp_w {
+                    let nt = self.ctx.*.integer(l_narrow)! {
                         e => return error map_llvm_err(e),
                     }
+                    let tr = self.builder.cast(.trunc, a0, nt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let ext_op = if l_ty.map(|t| scalar_int_is_signed(t)).unwrap_or(false) {
+                        llvm_kit.Cast.sext
+                    } else {
+                        llvm_kit.Cast.zext
+                    }
+                    self.builder.cast(ext_op, tr, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else if cmp_w < 64u32 and cmp_w > 0u32 {
+                    self.builder.cast(.trunc, a0, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    a0
+                }
+                let r_narrow = r_bw.unwrap_or(cmp_w);
+                let bw_val = if r_narrow > 0u32 and r_narrow < cmp_w {
+                    let nt = self.ctx.*.integer(r_narrow)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let tr = self.builder.cast(.trunc, b0, nt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let ext_op = if r_ty.map(|t| scalar_int_is_signed(t)).unwrap_or(false) {
+                        llvm_kit.Cast.sext
+                    } else {
+                        llvm_kit.Cast.zext
+                    }
+                    self.builder.cast(ext_op, tr, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else if cmp_w < 64u32 and cmp_w > 0u32 {
+                    self.builder.cast(.trunc, b0, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    b0
+                }
+                self.builder.compare(map_int_pred(cmp_kind), aw, bw_val)! {
+                    e => return error map_llvm_err(e),
                 }
             }
         }
@@ -1359,7 +1396,6 @@ impl:arith FlowFnState {
     }
 
     fn emit_scalar_conv(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
-        let _ = hot;
         let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
         let src_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
             return error LlvmBackendErr.VerificationFailed;
@@ -1367,6 +1403,8 @@ impl:arith FlowFnState {
         let conv_raw = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let conv_kind = FlowScalarConvKind.from_code(conv_raw).unwrap_or(FlowScalarConvKind.identity);
         let src = self.val(src_fv)!;
+        let src_is_128 = self.graph.*.value_type(src_fv).map(|t| is_int128_ty(t)).unwrap_or(false);
+        let dst_is_128 = is_int128_ty(hot.result_ty);
         let i64_t = self.i64_ty()!;
         let i32_t = self.i32_ty()!;
         let f32_t = self.ctx.*.floating(.single);
@@ -1398,28 +1436,44 @@ impl:arith FlowFnState {
                 coerce_from_float(self.ctx.*, self.builder.ref, tr)!
             },
             .i64_to_f32 => {
-                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let a = if src_is_128 {
+                    self.load_i128_from_val(src)!
+                } else {
+                    coerce_to_i64(self.ctx.*, self.builder.ref, src)!
+                }
                 let fv = self.builder.cast(.sitofp, a, f32_t)! {
                     e => return error map_llvm_err(e),
                 }
                 coerce_from_float(self.ctx.*, self.builder.ref, fv)!
             },
             .i64_to_f64 => {
-                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let a = if src_is_128 {
+                    self.load_i128_from_val(src)!
+                } else {
+                    coerce_to_i64(self.ctx.*, self.builder.ref, src)!
+                }
                 let fv = self.builder.cast(.sitofp, a, f64_t)! {
                     e => return error map_llvm_err(e),
                 }
                 coerce_from_float(self.ctx.*, self.builder.ref, fv)!
             },
             .u64_to_f32 => {
-                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let a = if src_is_128 {
+                    self.load_i128_from_val(src)!
+                } else {
+                    coerce_to_i64(self.ctx.*, self.builder.ref, src)!
+                }
                 let fv = self.builder.cast(.uitofp, a, f32_t)! {
                     e => return error map_llvm_err(e),
                 }
                 coerce_from_float(self.ctx.*, self.builder.ref, fv)!
             },
             .u64_to_f64 => {
-                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let a = if src_is_128 {
+                    self.load_i128_from_val(src)!
+                } else {
+                    coerce_to_i64(self.ctx.*, self.builder.ref, src)!
+                }
                 let fv = self.builder.cast(.uitofp, a, f64_t)! {
                     e => return error map_llvm_err(e),
                 }
@@ -1427,26 +1481,58 @@ impl:arith FlowFnState {
             },
             .f32_to_i64 => {
                 let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 32u32)!;
-                self.builder.cast(.fptosi, fv, i64_t)! {
-                    e => return error map_llvm_err(e),
+                if dst_is_128 {
+                    let i128_t = self.i128_ty()!;
+                    let w = self.builder.cast(.fptosi, fv, i128_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.store_i128_to_slot(w)!
+                } else {
+                    self.builder.cast(.fptosi, fv, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             },
             .f64_to_i64 => {
                 let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 64u32)!;
-                self.builder.cast(.fptosi, fv, i64_t)! {
-                    e => return error map_llvm_err(e),
+                if dst_is_128 {
+                    let i128_t = self.i128_ty()!;
+                    let w = self.builder.cast(.fptosi, fv, i128_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.store_i128_to_slot(w)!
+                } else {
+                    self.builder.cast(.fptosi, fv, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             },
             .f32_to_u64 => {
                 let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 32u32)!;
-                self.builder.cast(.fptoui, fv, i64_t)! {
-                    e => return error map_llvm_err(e),
+                if dst_is_128 {
+                    let i128_t = self.i128_ty()!;
+                    let w = self.builder.cast(.fptoui, fv, i128_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.store_i128_to_slot(w)!
+                } else {
+                    self.builder.cast(.fptoui, fv, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             },
             .f64_to_u64 => {
                 let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 64u32)!;
-                self.builder.cast(.fptoui, fv, i64_t)! {
-                    e => return error map_llvm_err(e),
+                if dst_is_128 {
+                    let i128_t = self.i128_ty()!;
+                    let w = self.builder.cast(.fptoui, fv, i128_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.store_i128_to_slot(w)!
+                } else {
+                    self.builder.cast(.fptoui, fv, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             },
             .f32_to_u8_sat => self.emit_float_to_u_sat(src, 32u32, 8u32, 255.0f64)!,

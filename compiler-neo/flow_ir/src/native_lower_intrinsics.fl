@@ -80,6 +80,7 @@ const CONT_CTX_ACTIVE_CONT_OFF: i32 = 8i32;
 const CONT_CTX_TASK_ID_OFF: i32 = 40i32;
 const CONT_CTX_EVIDENCE_HEAD_OFF: i32 = 48i32;
 const CONT_CTX_ANCESTOR_OFF: i32 = 56i32;
+const CONT_CTX_CALLER_HEAD_OFF: i32 = 72i32;
 
 const CONT_EV_OWNER_OFF: i32 = 40i32;
 
@@ -1417,7 +1418,7 @@ impl:intrinsics FlowLowerer {
         no_v: FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
-        inst: IirInstId,
+        inst: ?IirInstId,
     ) -> !LoweringErr FlowValId {
         let t_rid = self.alloc_child_region(rid, .gamma);
         let f_rid = self.alloc_child_region(rid, .gamma);
@@ -2522,13 +2523,23 @@ impl:intrinsics FlowLowerer {
         }
         if dst_fb is dfb? do {
             let is_s = is_signed_int_term(src_term);
+            let i64_ty = TypeId.from_term(self.fc.*.pool, TermId.ty_i64).unwrap_or(self.ty_u64.*);
+            let conv_in = if src_term == TermId.ty_i8 {
+                self.emit_sign_extend_shift(rid, val, 56u64, i64_ty, span, inst)
+            } else if src_term == TermId.ty_i16 {
+                self.emit_sign_extend_shift(rid, val, 48u64, i64_ty, span, inst)
+            } else if src_term == TermId.ty_i32 {
+                self.emit_movsxd_conv(rid, val, i64_ty, span, inst)
+            } else {
+                val
+            }
             let kind = when {
                 dfb == 32u32 and is_s => FlowScalarConvKind.i64_to_f32,
                 dfb == 32u32 => FlowScalarConvKind.u64_to_f32,
                 is_s => FlowScalarConvKind.i64_to_f64,
                 else => FlowScalarConvKind.u64_to_f64,
             }
-            return self.emit_scalar_conv(rid, kind, dst_ty, val, span, inst);
+            return self.emit_scalar_conv(rid, kind, dst_ty, conv_in, span, inst);
         }
         self.emit_canonicalize_int(rid, val, dst_ty, span, inst)
     }
@@ -3529,6 +3540,24 @@ impl:intrinsics FlowLowerer {
             },
             .x86_sse2_pminub or .x86_avx2_vpminub or .aarch64_neon_vminq_u8 or .simd_min
                 if args.len() >= 2usize => {
+                if op == .simd_min {
+                    if float_bit_width(def_elem) is fb? do {
+                        let bytes = def_lb / 8u32;
+                        let width = def_ln * bytes;
+                        let lane_ty = TypeId.from_term(self.fc.*.pool, def_elem).unwrap_or(self.ty_u64.*);
+                        let a = self.simd_input_slot(rid, args[0usize].*, width, span, inst);
+                        let b = self.simd_input_slot(rid, args[1usize].*, width, span, inst);
+                        let dst = self.alloc_root_stack_slot(width.max(16u32), span);
+                        for lane in 0u32..def_ln {
+                            let off = (lane * bytes).as(i32);
+                            let av = self.emit_mem_load(rid, a, off, lane_ty, false, span, inst);
+                            let bv = self.emit_mem_load(rid, b, off, lane_ty, false, span, inst);
+                            let r = self.emit_float_binary(rid, FlowFloatBinOp.min, fb, lane_ty, av, bv, span, inst);
+                            self.emit_mem_store(rid, dst, r, lane_ty, off, false, span, inst);
+                        }
+                        return self.simd_result_from_slot(rid, dst, width, ty, span, inst);
+                    }
+                }
                 let (sub, lb, ln) = op match {
                     .x86_sse2_pminub or .aarch64_neon_vminq_u8 => (10u32, 8u32, 16u32),
                     .x86_avx2_vpminub => (10u32, 8u32, 32u32),
@@ -3549,6 +3578,24 @@ impl:intrinsics FlowLowerer {
             },
             .x86_sse2_pmaxub or .x86_avx2_vpmaxub or .aarch64_neon_vmaxq_u8 or .simd_max
                 if args.len() >= 2usize => {
+                if op == .simd_max {
+                    if float_bit_width(def_elem) is fb? do {
+                        let bytes = def_lb / 8u32;
+                        let width = def_ln * bytes;
+                        let lane_ty = TypeId.from_term(self.fc.*.pool, def_elem).unwrap_or(self.ty_u64.*);
+                        let a = self.simd_input_slot(rid, args[0usize].*, width, span, inst);
+                        let b = self.simd_input_slot(rid, args[1usize].*, width, span, inst);
+                        let dst = self.alloc_root_stack_slot(width.max(16u32), span);
+                        for lane in 0u32..def_ln {
+                            let off = (lane * bytes).as(i32);
+                            let av = self.emit_mem_load(rid, a, off, lane_ty, false, span, inst);
+                            let bv = self.emit_mem_load(rid, b, off, lane_ty, false, span, inst);
+                            let r = self.emit_float_binary(rid, FlowFloatBinOp.max, fb, lane_ty, av, bv, span, inst);
+                            self.emit_mem_store(rid, dst, r, lane_ty, off, false, span, inst);
+                        }
+                        return self.simd_result_from_slot(rid, dst, width, ty, span, inst);
+                    }
+                }
                 let (sub, lb, ln) = op match {
                     .x86_sse2_pmaxub or .aarch64_neon_vmaxq_u8 => (11u32, 8u32, 16u32),
                     .x86_avx2_vpmaxub => (11u32, 8u32, 32u32),
@@ -3700,6 +3747,25 @@ impl:intrinsics FlowLowerer {
                 if args.len() >= 1usize => {
                 let v0_term = self.intrinsic_arg_term(call, 0usize);
                 let (lb, ln, elem) = self.simd_geometry_for_term(v0_term);
+                if op != .simd_reduce_xor {
+                    if float_bit_width(elem) is fb? do {
+                        let lbytes = lb / 8u32;
+                        let lwidth = ln * lbytes;
+                        let lane_ty = TypeId.from_term(self.fc.*.pool, elem).unwrap_or(ty);
+                        let a = self.simd_input_slot(rid, args[0usize].*, lwidth, span, inst);
+                        let fop = op match {
+                            .simd_reduce_add => FlowFloatBinOp.add,
+                            .simd_reduce_min => FlowFloatBinOp.min,
+                            _ => FlowFloatBinOp.max,
+                        }
+                        var acc = self.emit_mem_load(rid, a, 0i32, lane_ty, false, span, inst);
+                        for lane in 1u32..ln {
+                            let cur = self.emit_mem_load(rid, a, (lane * lbytes).as(i32), lane_ty, false, span, inst);
+                            acc = self.emit_float_binary(rid, fop, fb, lane_ty, acc, cur, span, inst);
+                        }
+                        return acc;
+                    }
+                }
                 let is_s = is_signed_int_term(elem);
                 let sub = op match {
                     .simd_reduce_add => SIMD_SUB_REDUCE_ADD,
@@ -4442,7 +4508,7 @@ impl:intrinsics FlowLowerer {
                             .emit_mem_load(
                                 live_rid,
                                 ctx,
-                                CONT_CTX_EVIDENCE_HEAD_OFF,
+                                CONT_CTX_CALLER_HEAD_OFF,
                                 self.ty_u64.*,
                                 false,
                                 span,

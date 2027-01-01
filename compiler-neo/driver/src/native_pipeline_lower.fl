@@ -3222,7 +3222,9 @@ fn build_incremental_unit_sym_table(
 
         let raw_sym = u.symbol.*;
         let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
-        let sym = if not keep_raw and (used_syms.contains(raw_sym) or reserved.ref.contains(raw_sym)) {
+        let is_main = fc.strings.get(raw_sym).unwrap_or("") == "main";
+        let allow_raw = keep_raw or (is_main and not used_syms.contains(raw_sym) and not reserved.ref.contains(raw_sym));
+        let sym = if not allow_raw {
             let base_str = String.from_str(fc.strings.get(raw_sym).unwrap_or("fn"));
             var ord = 0u32;
             var chosen = raw_sym;

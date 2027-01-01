@@ -589,6 +589,20 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where use std.mem.alloc_binding
         scalar(size, item.align)
     }
 
+    pub fn nominal_kind(*self, core: TermId) -> ?NominalKind {
+        let p = self.pool.*;
+        let tag = p.tag_of(core);
+        let head = if tag == RawTermTag.nominal_nullary {
+            p.data_of(core)
+        } else if tag == RawTermTag.nominal or tag == RawTermTag.normal_form_type {
+            p.extra_word(core, 0usize)?
+        } else {
+            return null;
+        }
+        let decl = DeclId.new(head)?;
+        self.defs.get(decl).map(|d| d.kind)
+    }
+
     fn nominal(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
         let p = self.pool.*;
         let zero = tag == RawTermTag.nominal_nullary;

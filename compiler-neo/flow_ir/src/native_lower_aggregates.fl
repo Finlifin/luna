@@ -35,6 +35,7 @@ use luna_iir.{
     Store,
 }
 use luna_pool.{BitEncoding, CaptureFields, EnumRepr, NicheKind, RawTermTag, RuntimeEnvId, TermId, TypeId}
+use native_lower_wide.wide_integer;
 use native_lower.{
     FlowLowerer,
     SyntheticFlowUnit,
@@ -1703,6 +1704,10 @@ impl:aggregates FlowLowerer {
         let core_ty = TypeId.from_term(self.fc.*.pool, core).unwrap_or(self.ty_u64.*);
         if op == RawPatOp.lit_inline {
             let raw = literal'bitvec[32..64].as(u32).as(u64);
+            if wide_integer(core) {
+                let lit_v = self.wide_literal(rid, raw, 0u64, span, origin);
+                return self.wide_compare(rid, FlowCmpKind.eq, input, lit_v, span, origin);
+            }
             let lit0 = self.emit_const_int(rid, core_ty, raw, span);
             let lit_v = self.emit_canonicalize_int(rid, lit0, core_ty, span, origin);
             return self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, input, lit_v, span, origin);
@@ -1718,6 +1723,9 @@ impl:aggregates FlowLowerer {
             -- The two encodings of zero compare equal, NaNs never do.
             if float_bit_width(core) is bits? do {
                 return self.emit_float_cmp(rid, .eq, bits, self.ty_bool.*, input, lit_v, span, origin);
+            }
+            if wide_integer(core) {
+                return self.wide_compare(rid, FlowCmpKind.eq, input, lit_v, span, origin);
             }
             let lit_c = self.emit_canonicalize_int(rid, lit_v, core_ty, span, origin);
             return self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, input, lit_c, span, origin);
