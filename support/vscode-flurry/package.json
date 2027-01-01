@@ -1,7 +1,7 @@
 {
   "name": "vscode-flurry",
   "displayName": "Flurry",
-  "description": "Official Flurry language support for Visual Studio Code with automatic Stage-1 language server discovery.",
+  "description": "Official Flurry language support for Visual Studio Code powered by the luna language server.",
   "version": "0.2.1",
   "publisher": "flurry-lang",
   "license": "MPL-2.0",
@@ -75,17 +75,17 @@
         "flurry.anar.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Start the Flurry language server. Stage-1 uses `serve lsp --stdio`."
+          "description": "Start the Flurry language server (`luna`)."
         },
         "flurry.anar.path": {
           "type": "string",
           "default": "",
-          "description": "Path to a Flurry compiler executable. Leave empty to prefer the newest Stage-1 build in the workspace, then fall back to ordinary luna builds or PATH."
+          "description": "Path to the `luna` executable (supports `~` and `${workspaceFolder}`). Leave empty to resolve `luna` from `LUNA_BIN` or `PATH`."
         },
         "flurry.anar.sysroot": {
           "type": "string",
           "default": "",
-          "description": "Explicit path to the Flurry `library/` sysroot directory containing `builtin`, `meta`, `build`, `attrs`, `verification`, and `std`."
+          "description": "Optional explicit path to the Flurry sysroot directory (supports `~` and `${workspaceFolder}`). Leave empty to let `luna` auto-discover its sysroot."
         },
         "flurry.anar.extraArgs": {
           "type": "array",

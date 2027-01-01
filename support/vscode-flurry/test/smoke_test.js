@@ -366,8 +366,11 @@ async function testExtensionModuleLoadsWithStubVscode() {
       ext.serverArguments("/tmp/library", [], true),
       ["lsp", "--stdio", "--sysroot", "/tmp/library", "--ignore-resolve-errors"]
     );
-    const sysroot = ext.resolveSysroot(EXT_ROOT, "");
-    assert.strictEqual(sysroot, path.join(REPO_ROOT, "library"));
+    assert.strictEqual(ext.resolveSysroot(""), null);
+    assert.strictEqual(
+      ext.resolveSysroot("${workspaceFolder}/library"),
+      path.join(REPO_ROOT, "library")
+    );
 
     // Client-side name-resolution error filter tests
     assert.strictEqual(ext.isNameResolutionDiagnostic({ code: "E4005" }), true);
@@ -400,12 +403,12 @@ async function testExtensionModuleLoadsWithStubVscode() {
       fs.writeFileSync(fakeAnar, "#!/bin/sh\nexit 2\n", { mode: 0o755 });
       fs.writeFileSync(fakeSiblingLuna, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       assert.strictEqual(
-        ext.resolveLunaBinary(EXT_ROOT, fakeAnar, sysroot),
+        ext.resolveLunaBinary(fakeAnar),
         fakeSiblingLuna,
         "legacy anar path must prefer sibling luna executable when present"
       );
       fs.unlinkSync(fakeSiblingLuna);
-      const fallback = ext.resolveLunaBinary(EXT_ROOT, fakeAnar, sysroot);
+      const fallback = ext.resolveLunaBinary(fakeAnar);
       if (fallback !== null) {
         assert.strictEqual(
           ext.isLegacyAnarBinary(fallback),
@@ -428,21 +431,21 @@ function findRealLunaBinary() {
     return explicit;
   }
   const ext = require(path.join(EXT_ROOT, "src", "extension.js"));
-  return ext.resolveLunaBinary(EXT_ROOT, "", ext.resolveSysroot(EXT_ROOT, ""));
+  return ext.resolveLunaBinary("");
 }
 
 async function testLiveLunaRoundtripIfAvailable() {
   const lunaBin = findRealLunaBinary();
   if (!lunaBin) {
     console.log(
-      "[smoke_test] real `luna` binary not found in target cache; skipping live binary check"
+      "[smoke_test] real `luna` binary not found in LUNA_BIN or PATH; skipping live binary check"
     );
     return;
   }
 
   const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
   const { resolveServerArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
-  const args = resolveServerArguments(lunaBin, path.join(REPO_ROOT, "library"));
+  const args = resolveServerArguments(lunaBin, null);
   console.log("[smoke_test] testing live server:", lunaBin, ...args);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vscode-flurry-smoke-"));
   const filePath = path.join(tmpDir, "main.fl");

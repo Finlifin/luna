@@ -533,35 +533,134 @@ function loadExtensionWithStubs(vscode, LspClientClass) {
   }
 }
 
-function testStageOneDiscovery() {
-  const { vscode } = createRichVscodeStub();
-  const ext = loadExtensionWithStubs(vscode);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "flurry-stage1-"));
-  vscode.workspace.workspaceFolders = [{ uri: { fsPath: root } }];
-  const resolve = (setting = "") => ext.resolveLunaBinary(root, setting);
-  const binary = (relative, seconds) => {
-    const full = path.join(root, "target", relative + (process.platform === "win32" ? ".exe" : ""));
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, "", { mode: 0o755 });
-    fs.utimesSync(full, seconds, seconds);
-    return full;
+async function testLunaBinaryResolutionAndMissingError() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "flurry-release-resolve-"));
+  const homeDir = path.join(root, "home");
+  const binDir = path.join(root, "path-bin");
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const makeBin = (fullPath) => {
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    return fullPath;
   };
   try {
-    const cargo = binary("cargo/release/luna", 600);
-    binary("bootstrap-test/stage2", 700);
-    binary("scratch/stage1", 800);
-    assert.strictEqual(resolve(), cargo);
-    const release = binary("release/luna-stage1", 100);
-    assert.strictEqual(resolve(), release);
-    const installed = binary("stage1/luna", 200);
-    assert.strictEqual(resolve(), installed);
-    const built = binary("bootstrap-new/stage1", 400);
-    binary("bootstrap-old/stage1", 300);
-    assert.strictEqual(resolve(), built);
-    assert.strictEqual(resolve(cargo), cargo);
-    assert.strictEqual(resolve(path.join(root, "missing")), null);
-    fs.utimesSync(installed, 500, 500);
-    assert.strictEqual(resolve(), installed);
+    const { vscode } = createRichVscodeStub();
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: root } }];
+    const ext = loadExtensionWithStubs(vscode);
+
+    // Dev-only workspace build artifacts and library/ must NOT be auto-discovered.
+    makeBin(path.join(root, "target", "debug", "luna" + suffix));
+    makeBin(path.join(root, "target", "release", "luna" + suffix));
+    makeBin(path.join(root, "target", "cargo", "release", "luna" + suffix));
+    makeBin(path.join(root, "target", "stage1", "luna" + suffix));
+    makeBin(path.join(root, "target", "bootstrap-new", "stage1" + suffix));
+    fs.mkdirSync(path.join(root, "library", "builtin"), { recursive: true });
+    fs.mkdirSync(path.join(root, "library", "meta"), { recursive: true });
+
+    const emptyEnv = { PATH: "" };
+    assert.strictEqual(
+      ext.resolveLunaBinary("", { env: emptyEnv, workspaceFolder: root, homeDir }),
+      null,
+      "must not discover dev target/ binaries when unconfigured and not in PATH"
+    );
+    assert.strictEqual(
+      ext.resolveSysroot("", { workspaceFolder: root, homeDir }),
+      null,
+      "must not auto-discover workspace library/ sysroot when unconfigured"
+    );
+
+    // Standard PATH resolution
+    const pathLuna = makeBin(path.join(binDir, "luna" + suffix));
+    const pathEnv = { PATH: binDir };
+    assert.strictEqual(
+      ext.resolveLunaBinary("", { env: pathEnv, workspaceFolder: root, homeDir }),
+      pathLuna
+    );
+
+    // Optional LUNA_BIN override takes precedence over PATH
+    const envLuna = makeBin(path.join(root, "env-luna", "luna" + suffix));
+    assert.strictEqual(
+      ext.resolveLunaBinary("", { env: { PATH: binDir, LUNA_BIN: envLuna }, workspaceFolder: root, homeDir }),
+      envLuna
+    );
+    // Invalid LUNA_BIN returns null rather than silently falling back
+    assert.strictEqual(
+      ext.resolveLunaBinary("", {
+        env: { PATH: binDir, LUNA_BIN: path.join(root, "missing-env-luna") },
+        workspaceFolder: root,
+        homeDir,
+      }),
+      null
+    );
+
+    // Explicit setting takes precedence over LUNA_BIN and PATH, with ~ and ${workspaceFolder} expansion
+    const homeLuna = makeBin(path.join(homeDir, "bin", "luna" + suffix));
+    assert.strictEqual(
+      ext.resolveLunaBinary("~/bin/luna" + suffix, {
+        env: { PATH: binDir, LUNA_BIN: envLuna },
+        workspaceFolder: root,
+        homeDir,
+      }),
+      homeLuna
+    );
+
+    const wsLuna = makeBin(path.join(root, "custom", "luna" + suffix));
+    assert.strictEqual(
+      ext.resolveLunaBinary("${workspaceFolder}/custom/luna" + suffix, {
+        env: { PATH: binDir, LUNA_BIN: envLuna },
+        workspaceFolder: root,
+        homeDir,
+      }),
+      wsLuna
+    );
+
+    // Bare command name in explicit setting resolves via PATH
+    assert.strictEqual(
+      ext.resolveLunaBinary("luna", { env: pathEnv, workspaceFolder: root, homeDir }),
+      pathLuna
+    );
+
+    // Missing explicit setting returns null (does not silently fall back to PATH)
+    assert.strictEqual(
+      ext.resolveLunaBinary(path.join(root, "missing-luna"), { env: pathEnv, workspaceFolder: root, homeDir }),
+      null
+    );
+
+    // Explicit sysroot supports ~ and ${workspaceFolder} expansion
+    assert.strictEqual(
+      ext.resolveSysroot("~/flurry-sysroot", { workspaceFolder: root, homeDir }),
+      path.join(homeDir, "flurry-sysroot")
+    );
+    assert.strictEqual(
+      ext.resolveSysroot("${workspaceFolder}/library", { workspaceFolder: root, homeDir }),
+      path.join(root, "library")
+    );
+
+    // Missing luna during activation shows an error message with an "Open Settings" action
+    const { vscode: vscodeMissing, settings: missingSettings } = createRichVscodeStub();
+    missingSettings["anar.path"] = path.join(root, "definitely-missing-luna");
+    const errorCalls = [];
+    const executedCommands = [];
+    vscodeMissing.window.showErrorMessage = (msg, ...actions) => {
+      errorCalls.push({ msg, actions });
+      return Promise.resolve("Open Settings");
+    };
+    vscodeMissing.commands.executeCommand = (cmd, ...args) => {
+      executedCommands.push({ cmd, args });
+    };
+    const extMissing = loadExtensionWithStubs(vscodeMissing);
+    try {
+      await extMissing.activate({ extensionPath: EXT_ROOT, subscriptions: [] });
+      await new Promise((r) => setImmediate(r));
+      assert.strictEqual(errorCalls.length, 1);
+      assert.ok(errorCalls[0].msg.includes("flurry.anar.path"));
+      assert.deepStrictEqual(errorCalls[0].actions, ["Open Settings"]);
+      assert.deepStrictEqual(executedCommands, [
+        { cmd: "workbench.action.openSettings", args: ["flurry.anar.path"] },
+      ]);
+    } finally {
+      await extMissing.deactivate();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1030,7 +1129,7 @@ async function runAll() {
   testUtf8MultiByteSplitAcrossChunks();
   testInvalidHeadersAndJsonRecovery();
   await testRequestLatencyTimelineLogging();
-  testStageOneDiscovery();
+  await testLunaBinaryResolutionAndMissingError();
   testCliDetectionAndServerArguments();
   testConvertersAndCapabilities();
   await testProviderRegistrationAndDispatch();

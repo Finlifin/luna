@@ -2,6 +2,7 @@
 
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { performance } = require("perf_hooks");
 const vscode = require("vscode");
@@ -119,7 +120,7 @@ async function activate(context) {
     // on LSP restarts and works even if `flurry.anar.enable` is false (via `luna fmt`).
     vscode.languages.registerDocumentFormattingEditProvider(DOCUMENT_SELECTOR, {
       async provideDocumentFormattingEdits(doc, options, token) {
-        return provideFlurryFormattingEdits(context.extensionPath, doc, options, token);
+        return provideFlurryFormattingEdits(doc, options, token);
       },
     })
   );
@@ -197,6 +198,7 @@ async function activate(context) {
       if (
         event.affectsConfiguration("flurry.anar.enable") ||
         event.affectsConfiguration("flurry.anar.path") ||
+        event.affectsConfiguration("flurry.anar.sysroot") ||
         event.affectsConfiguration("flurry.anar.extraArgs")
       ) {
         crashTimestamps = [];
@@ -290,22 +292,25 @@ async function startLanguageServer(context, notifyUser) {
   }
 
   const configuredPath = cfg.get("anar.path", "");
-  const sysrootPath = resolveSysroot(context.extensionPath, cfg.get("anar.sysroot", ""));
+  const sysrootPath = resolveSysroot(cfg.get("anar.sysroot", ""));
   const legacyConfigured = isLegacyAnarBinary(configuredPath);
-  const binaryPath = resolveLunaBinary(context.extensionPath, configuredPath, sysrootPath);
+  const binaryPath = resolveLunaBinary(configuredPath);
   if (!binaryPath) {
-    const msg = configuredPath
-      ? `Cannot use ${configuredPath} as the Flurry compiler. Set flurry.anar.path to a Stage-1 executable or clear it for automatic discovery.`
-      : "No Flurry compiler found. Build Stage-1 or set flurry.anar.path to its executable.";
-    logLine(`[warn] ${msg}`);
-    updateStatusBar("$(warning) Flurry: luna not found", msg);
-    if (notifyUser || legacyConfigured) {
-      vscode.window.showWarningMessage(msg, "Open Settings").then((choice) => {
-        if (choice === "Open Settings") {
-          vscode.commands.executeCommand("workbench.action.openSettings", "flurry.anar.path");
-        }
-      });
+    let msg;
+    if (configuredPath && configuredPath.trim().length > 0 && !legacyConfigured) {
+      msg = `Flurry language server executable not found at "${configuredPath.trim()}". Check "flurry.anar.path" in Settings or clear it to resolve "luna" from PATH.`;
+    } else if (process.env.LUNA_BIN && process.env.LUNA_BIN.trim().length > 0) {
+      msg = `Flurry language server executable from LUNA_BIN ("${process.env.LUNA_BIN.trim()}") was not found or is not executable. Update LUNA_BIN or set "flurry.anar.path" in Settings.`;
+    } else {
+      msg = `Flurry language server ("luna") was not found in PATH. Install "luna" on your PATH or set "flurry.anar.path" in Settings.`;
     }
+    logLine(`[error] ${msg}`);
+    updateStatusBar("$(error) Flurry: luna not found", msg);
+    Promise.resolve(vscode.window.showErrorMessage(msg, "Open Settings")).then((choice) => {
+      if (choice === "Open Settings") {
+        vscode.commands.executeCommand("workbench.action.openSettings", "flurry.anar.path");
+      }
+    });
     return;
   }
 
@@ -492,13 +497,12 @@ function refreshRunningStatusBar() {
  * Format a Flurry document via the live server (fast-path, non-blocking) with timeout & cancellation
  * safety, falling back to `luna fmt --emit stdout` when the language server is disabled/unavailable.
  *
- * @param {string} extensionPath
  * @param {vscode.TextDocument} doc
  * @param {vscode.FormattingOptions} options
  * @param {vscode.CancellationToken} token
  * @returns {Promise<vscode.TextEdit[]>}
  */
-async function provideFlurryFormattingEdits(extensionPath, doc, options, token) {
+async function provideFlurryFormattingEdits(doc, options, token) {
   const cfg = vscode.workspace.getConfiguration("flurry");
   if (!cfg.get("format.enable", true)) {
     return [];
@@ -545,8 +549,7 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
   }
 
   // Fallback: direct `luna fmt --emit stdout --stdin-filepath <file>` (e.g. when LSP is disabled).
-  const sysrootPath = resolveSysroot(extensionPath, cfg.get("anar.sysroot", ""));
-  const binaryPath = resolveLunaBinary(extensionPath, cfg.get("anar.path", ""), sysrootPath);
+  const binaryPath = resolveLunaBinary(cfg.get("anar.path", ""));
   if (!binaryPath) {
     return [];
   }
@@ -1368,181 +1371,137 @@ function isLegacyAnarBinary(filePath) {
   return base === "anar" || base === "anar.exe";
 }
 
-function newestExecutable(candidates) {
-  let newest = null;
-  let newestTime = -Infinity;
-  for (const full of candidates) {
-    const time = executableMtimeMs(full);
-    if (time !== null && time > newestTime) {
-      newest = full;
-      newestTime = time;
+/**
+ * Expand `~` and `${workspaceFolder}` in a user-configured path.
+ * @param {string} rawPath
+ * @param {{ workspaceFolder?: string, homeDir?: string }} [options]
+ * @returns {string}
+ */
+function expandConfiguredPath(rawPath, options = {}) {
+  if (!rawPath || typeof rawPath !== "string") {
+    return "";
+  }
+  let value = rawPath.trim();
+  if (!value) {
+    return "";
+  }
+  if (value.includes("${workspaceFolder}")) {
+    const folders = vscode.workspace.workspaceFolders || [];
+    const workspaceFolder =
+      typeof options.workspaceFolder === "string"
+        ? options.workspaceFolder
+        : folders.length > 0 && folders[0].uri && folders[0].uri.fsPath
+          ? folders[0].uri.fsPath
+          : "";
+    if (workspaceFolder) {
+      value = value.replace(/\$\{workspaceFolder\}/g, workspaceFolder);
     }
   }
-  return newest;
+  const homeDir = typeof options.homeDir === "string" ? options.homeDir : os.homedir();
+  if (homeDir) {
+    if (value === "~") {
+      value = homeDir;
+    } else if (value.startsWith("~/") || value.startsWith("~\\")) {
+      value = path.join(homeDir, value.slice(2));
+    }
+  }
+  return value;
 }
 
-// Bootstrap output directories are revision-specific. Only consider the
-// stage1 executable, never stage2, test binaries or arbitrary scratch output.
-function stageOneBinary(root) {
-  const target = path.join(root, "target");
-  const suffix = process.platform === "win32" ? ".exe" : "";
-  const candidates = [
-    path.join(target, "stage1", "luna" + suffix),
-    path.join(target, "release", "luna-stage1" + suffix),
-  ];
-  let entries = [];
-  try {
-    entries = fs.readdirSync(target, { withFileTypes: true });
-  } catch (_) {
-    // The target directory may be absent or only searchable by name.
+function findExecutableInPath(commandName, pathEnv = process.env.PATH || "") {
+  if (!commandName || !pathEnv) {
+    return null;
   }
-  for (const entry of entries) {
-    if (entry.isDirectory() && entry.name.startsWith("bootstrap-")) {
-      candidates.push(path.join(target, entry.name, "stage1" + suffix));
+  const names =
+    process.platform === "win32" && !/\.(?:exe|cmd|bat)$/i.test(commandName)
+      ? [`${commandName}.exe`, `${commandName}.cmd`, `${commandName}.bat`, commandName]
+      : [commandName];
+  for (const segment of pathEnv.split(path.delimiter)) {
+    if (!segment) {
+      continue;
+    }
+    for (const name of names) {
+      const full = path.join(segment, name);
+      if (isExecutableFile(full)) {
+        return full;
+      }
     }
   }
-  return newestExecutable(candidates);
+  return null;
+}
+
+function resolveExecutableCandidate(rawCandidate, options = {}) {
+  const expanded = expandConfiguredPath(rawCandidate, options);
+  if (!expanded) {
+    return null;
+  }
+  const env = options.env || process.env;
+  if (!expanded.includes("/") && !expanded.includes("\\")) {
+    return findExecutableInPath(expanded, env.PATH || "");
+  }
+  let candidate = expanded;
+  if (!path.isAbsolute(candidate)) {
+    const folders = vscode.workspace.workspaceFolders || [];
+    const workspaceFolder =
+      typeof options.workspaceFolder === "string"
+        ? options.workspaceFolder
+        : folders.length > 0 && folders[0].uri && folders[0].uri.fsPath
+          ? folders[0].uri.fsPath
+          : "";
+    if (workspaceFolder) {
+      candidate = path.resolve(workspaceFolder, candidate);
+    }
+  }
+  return isExecutableFile(candidate) ? candidate : null;
 }
 
 /**
- * Prefer an explicit setting, then Stage-1 in workspace, sysroot or extension
- * roots. Keep ordinary Cargo builds, the dev cache and PATH as fallbacks.
- * If `configuredPath` points to a retired standalone `anar` binary, ignores it and falls back to `luna` discovery.
+ * Resolve the `luna` executable in release order:
+ * 1. Explicit `flurry.anar.path` setting (supporting `~` and `${workspaceFolder}`).
+ *    If `configuredPath` points to a retired standalone `anar` binary, prefers a sibling `luna`
+ *    in the same directory or falls through to `LUNA_BIN` / `PATH`.
+ * 2. Optional `LUNA_BIN` environment variable override.
+ * 3. Standard `PATH` resolution (`luna` / `luna.exe`).
  *
- * @param {string} extensionPath
- * @param {string} configuredPath
- * @param {string | null} [resolvedSysroot]
+ * @param {string} [configuredPath]
+ * @param {{ env?: NodeJS.ProcessEnv, workspaceFolder?: string, homeDir?: string }} [options]
  * @returns {string | null}
  */
-function resolveLunaBinary(extensionPath, configuredPath, resolvedSysroot = null) {
+function resolveLunaBinary(configuredPath = "", options = {}) {
+  const env = options.env || process.env;
   const exeName = process.platform === "win32" ? "luna.exe" : "luna";
-  if (configuredPath && configuredPath.trim().length > 0) {
-    const expanded = configuredPath.trim();
+
+  if (configuredPath && typeof configuredPath === "string" && configuredPath.trim().length > 0) {
+    const expanded = expandConfiguredPath(configuredPath, options);
     if (!isLegacyAnarBinary(expanded)) {
-      if (isExecutableFile(expanded)) {
-        return expanded;
-      }
-      return null;
+      return resolveExecutableCandidate(expanded, options);
     }
     // Legacy `.../anar`: prefer a sibling `luna` in the same directory if installed,
-    // otherwise fall through to normal `luna` auto-discovery.
+    // otherwise fall through to standard `LUNA_BIN` / `PATH` resolution.
     const siblingLuna = path.join(path.dirname(expanded), exeName);
     if (isExecutableFile(siblingLuna)) {
       return siblingLuna;
     }
   }
 
-  const seenRoots = new Set();
-  const candidateRoots = [];
-  const pushRoot = (root) => {
-    if (root && !seenRoots.has(root)) {
-      seenRoots.add(root);
-      candidateRoots.push(root);
-    }
-  };
-
-  for (const folder of vscode.workspace.workspaceFolders || []) {
-    pushRoot(folder.uri.fsPath);
-  }
-  if (resolvedSysroot && typeof resolvedSysroot === "string" && resolvedSysroot.trim().length > 0) {
-    pushRoot(path.dirname(resolvedSysroot.trim()));
-  }
-  // Walk up from the extension directory (e.g. `<repo>/eco/vscode-flurry`).
-  let dir = extensionPath;
-  for (let i = 0; i < 4; i++) {
-    pushRoot(dir);
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      break;
-    }
-    dir = parent;
+  if (env.LUNA_BIN && typeof env.LUNA_BIN === "string" && env.LUNA_BIN.trim().length > 0) {
+    return resolveExecutableCandidate(env.LUNA_BIN, options);
   }
 
-  for (const root of candidateRoots) {
-    const stageOne = stageOneBinary(root);
-    if (stageOne) return stageOne;
-  }
-
-  const targetRelPaths = [
-    path.join("target", "cargo", "release", exeName),
-    path.join("target", "release", exeName),
-    path.join("target", "cargo", "debug", exeName),
-    path.join("target", "debug", exeName),
-  ];
-
-  for (const root of candidateRoots) {
-    const found = newestExecutable(targetRelPaths.map((rel) => path.join(root, rel)));
-    if (found) return found;
-  }
-
-  // Check shared Luna dev build cache if present on Linux/macOS.
-  for (const sharedTarget of ["/tmp/luna-dev-002/target"]) {
-    for (const profile of ["release", "debug"]) {
-      const full = path.join(sharedTarget, profile, exeName);
-      if (isExecutableFile(full)) {
-        return full;
-      }
-    }
-  }
-
-  // Search system PATH.
-  const pathEnv = process.env.PATH || "";
-  for (const segment of pathEnv.split(path.delimiter)) {
-    if (!segment) {
-      continue;
-    }
-    const full = path.join(segment, exeName);
-    if (isExecutableFile(full)) {
-      return full;
-    }
-  }
-
-  return null;
+  return findExecutableInPath("luna", env.PATH || "");
 }
 
 /**
- * Discover the Flurry `library/` sysroot directory.
- * @param {string} extensionPath
- * @param {string} configuredSysroot
+ * Resolve an explicit Flurry sysroot directory if configured.
+ * Returns `null` when empty so standalone `luna` auto-discovers its sysroot relative to its binary.
+ *
+ * @param {string} [configuredSysroot]
+ * @param {{ workspaceFolder?: string, homeDir?: string }} [options]
  * @returns {string | null}
  */
-function resolveSysroot(extensionPath, configuredSysroot) {
-  if (configuredSysroot && configuredSysroot.trim().length > 0) {
-    return configuredSysroot.trim();
-  }
-
-  const roots = [];
-  for (const folder of vscode.workspace.workspaceFolders || []) {
-    roots.push(folder.uri.fsPath);
-  }
-  let dir = extensionPath;
-  for (let i = 0; i < 4; i++) {
-    roots.push(dir);
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      break;
-    }
-    dir = parent;
-  }
-
-  for (const root of roots) {
-    const candidate = path.join(root, "library");
-    if (isValidSysroot(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-function isValidSysroot(dirPath) {
-  try {
-    return (
-      fs.statSync(path.join(dirPath, "builtin")).isDirectory() &&
-      fs.statSync(path.join(dirPath, "meta")).isDirectory()
-    );
-  } catch (_) {
-    return false;
-  }
+function resolveSysroot(configuredSysroot = "", options = {}) {
+  const expanded = expandConfiguredPath(configuredSysroot, options);
+  return expanded.length > 0 ? expanded : null;
 }
 
 function executableMtimeMs(filePath) {
@@ -2168,6 +2127,7 @@ module.exports = {
   activate,
   deactivate,
   isLegacyAnarBinary,
+  expandConfiguredPath,
   resolveLunaBinary,
   probeCliInfo,
   serverArguments,

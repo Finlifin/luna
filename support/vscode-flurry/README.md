@@ -1,6 +1,6 @@
 # Flurry for Visual Studio Code (`vscode-flurry`)
 
-Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), with automatic discovery of the [Stage-1 compiler](../../compiler-neo).
+Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by the `luna` language server.
 
 ## Features
 
@@ -24,32 +24,28 @@ Official Visual Studio Code language extension for the **Flurry** programming la
 
 `vscode-flurry` uses a self-contained Node.js JSON-RPC 2.0 `Content-Length` client (`src/lsp_client.js`) and requires **no `npm install` step** to run or install.
 
-## Development & Local Installation
+## Installation & Server Discovery
 
-1. Open a Luna checkout with a Stage-1 build. Leave `flurry.anar.path` empty
-   to discover the newest executable in the first root with Stage-1 output.
-   The extension checks workspace folders in order, the parent of the
-   sysroot, then the extension directory and its ancestors. It compares
-   modification times across these locations within each root.
+1. Install `luna` on your `PATH`, or configure `flurry.anar.path` in VS Code
+   Settings. When starting the language server, the extension resolves `luna`
+   in the following order:
 
-   - `target/bootstrap-*/stage1`
-   - `target/stage1/luna`
-   - `target/release/luna-stage1`
+   1. Explicit `flurry.anar.path` setting (supports `~` and `${workspaceFolder}`).
+   2. Optional `LUNA_BIN` environment variable override.
+   3. `luna` (`luna.exe` on Windows) on `PATH`.
 
-   Stage-1 starts with `serve lsp --stdio`. If no Stage-1 build is available,
-   the extension checks ordinary Cargo builds, the shared dev cache and PATH.
-   The older Stage-0 CLI uses `lsp --stdio`. An explicit executable path takes
-   priority over discovery. To pin a build, set `flurry.anar.path` to its
-   absolute path and `flurry.anar.sysroot` to the matching `library` directory.
-   After rebuilding, run **Flurry: Restart Language Server** and check the
-   output channel for the executable and arguments.
+   Standalone `luna` auto-discovers its sysroot and cache relative to its own
+   binary; set `flurry.anar.sysroot` only when overriding the sysroot
+   explicitly. After updating `luna` or changing settings, run
+   **Flurry: Restart Language Server** and check the output channel for the
+   executable and arguments.
 2. Install locally into VS Code (copy or symlink into `~/.vscode/extensions/`):
    ```bash
-   ln -sfn /path/to/luna/eco/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.1
+   ln -sfn /path/to/luna/support/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.1
    ```
    Or launch an Extension Development Host directly:
    ```bash
-   code --extensionDevelopmentPath=/path/to/luna/eco/vscode-flurry /path/to/luna
+   code --extensionDevelopmentPath=/path/to/luna/support/vscode-flurry /path/to/luna
    ```
 
 ## Editing several files with Neo
@@ -68,8 +64,8 @@ document changes or reopens before the reply arrives.
 | Setting | Default | Description |
 |---|---|---|
 | `flurry.anar.enable` | `true` | Enable the Flurry language server. |
-| `flurry.anar.path` | `""` | Compiler executable. Empty selects Stage-1 first as described above. |
-| `flurry.anar.sysroot` | `""` | Explicit path to Flurry's `library/` directory (auto-discovered when empty). |
+| `flurry.anar.path` | `""` | Path to the `luna` executable (supports `~` and `${workspaceFolder}`). Empty resolves from `LUNA_BIN` or `PATH`. |
+| `flurry.anar.sysroot` | `""` | Optional explicit path to the Flurry sysroot directory. Empty lets `luna` auto-discover its sysroot. |
 | `flurry.anar.extraArgs` | `[]` | Additional CLI flags passed to the language server. |
 | `flurry.diagnostics.ignoreNameResolutionErrors` | `false` | Suppress name-resolution diagnostics (`E4xxx`, e.g. unresolved identifiers/imports) while keeping lexical, syntax, and HIR diagnostics. |
 | `flurry.format.enable` | `true` | Enable document formatting through the language server (or `luna fmt` when LSP is disabled). |
@@ -79,13 +75,13 @@ document changes or reopens before the reply arrives.
 ## Verification
 
 ```bash
-node eco/vscode-flurry/test/smoke_test.js
+node support/vscode-flurry/test/smoke_test.js
 ```
 
-Set `LUNA_BIN` to the executable built for the current checkout when validating
-the live protocol. An invalid explicit path fails rather than falling back to an
-older workspace binary. Without it, the smoke test discovers a binary and skips
-the live portion if none exists.
+Set `LUNA_BIN` to an explicit `luna` executable when validating the live
+protocol. An invalid explicit path fails rather than falling back to `PATH`.
+Without `LUNA_BIN`, the smoke test resolves `luna` from `PATH` and skips the
+live portion if none exists.
 
 The `flurry.anar.*` setting names are retained for compatibility. Stage-0
 provides syntax, early resolution and HIR diagnostics. Neo can also report
