@@ -498,16 +498,11 @@ fn arm_validate_single_shot(
             }
             true
         },
-        .break_op(leave) => {
-            has_non_resume_exit.* = true;
-            if leave.result is v? do {
-                return subtree_is_clonable(unit, v, false, fuel);
-            }
-            true
-        },
-        .continue_op(_) => {
-            has_non_resume_exit.* = true;
-            true
+        .break_op(_) or .continue_op(_) => {
+            -- Reject loop-targeted `break`/`continue` in fused arms: splicing an arm
+            -- inside a callee's `loop_op` or synthetic wrapper `loop_op` would capture
+            -- or mis-target the lexical loop boundary.
+            false
         },
         .block(seq) => {
             return false while seq.statements.is_empty();
@@ -571,7 +566,10 @@ fn arm_check_nested_resumes(
         return false while unit.env_of(val) != req_env;
         return subtree_is_clonable(unit, val, false, fuel);
     }
-    if op matches .return_op or .break_op or .continue_op {
+    if op matches .break_op or .continue_op {
+        return false;
+    }
+    if op == .return_op {
         has_non_resume_exit.* = true;
     }
     let packet? = unit.operands(root) else { return false; }

@@ -11,6 +11,7 @@ use flow_types.{
     FlowLlvmUnit,
     FlowRodataView,
     coerce_phi_values,
+    coerce_to_float,
     coerce_to_i64,
     coerce_to_ptr,
     coerce_to_type,
@@ -75,6 +76,7 @@ pub struct FlowFnState {
     pub sret_bytes: u32,
     pub ret_abi: u32,
     pub ret_bytes: u32,
+    pub ret_float_bits: u32,
     pub trap_bb: ?llvm_kit.BasicBlock,
 
     impl use flow_arith.arith;
@@ -1201,12 +1203,16 @@ impl FlowFnState {
                     let w0 = self.builder.load(base)! {
                         e => return error map_llvm_err(e),
                     }
-                    let idx1 = self.const_i64(1u64)!;
-                    let p1 = self.builder.gep_inbounds(base, idx1)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let w1 = self.builder.load(p1)! {
-                        e => return error map_llvm_err(e),
+                    let w1 = if byte_len > 0u32 and byte_len <= 8u32 {
+                        self.const_i64(0u64)!
+                    } else {
+                        let idx1 = self.const_i64(1u64)!;
+                        let p1 = self.builder.gep_inbounds(base, idx1)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        self.builder.load(p1)! {
+                            e => return error map_llvm_err(e),
+                        }
                     }
                     let agg = self.builder.aggregate(self.f.*, pair_ty, [w0, w1].as_slice())! {
                         e => return error map_llvm_err(e),
@@ -1337,13 +1343,31 @@ impl FlowFnState {
                 }
             },
             else => {
-                let rv = if ret_val is v? do {
-                    coerce_to_i64(self.ctx.*, self.builder.ref, v)!
+                if self.ret_float_bits.* != 0u32 {
+                    let f_ty = if self.ret_float_bits.* == 32u32 {
+                        self.ctx.*.floating(.single)
+                    } else {
+                        self.ctx.*.floating(.double)
+                    }
+                    let rv = if ret_val is v? do {
+                        coerce_to_float(self.ctx.*, self.builder.ref, v, self.ret_float_bits.*)!
+                    } else {
+                        self.f.*.zero(f_ty)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    self.builder.ret(rv)! {
+                        e => return error map_llvm_err(e),
+                    }
                 } else {
-                    self.const_i64(0u64)!
-                }
-                self.builder.ret(rv)! {
-                    e => return error map_llvm_err(e),
+                    let rv = if ret_val is v? do {
+                        coerce_to_i64(self.ctx.*, self.builder.ref, v)!
+                    } else {
+                        self.const_i64(0u64)!
+                    }
+                    self.builder.ret(rv)! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             },
         }
@@ -1542,6 +1566,7 @@ pub fn emit_flow_fn(
         sret_bytes: abi_info.sret_bytes,
         ret_abi: abi_info.ret_abi,
         ret_bytes: abi_info.ret_bytes,
+        ret_float_bits: abi_info.ret_float_bits,
         trap_bb: null,
     }
 

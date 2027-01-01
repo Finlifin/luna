@@ -69,6 +69,7 @@ pub struct FlowFnAbiInfo {
     pub ret_bytes: u32,
     pub has_sret: bool,
     pub sret_bytes: u32,
+    pub ret_float_bits: u32 = 0u32,
 }
 
 derive Clone, Copy for FlowFnAbiInfo;
@@ -131,6 +132,7 @@ pub fn flow_param_type(
     graph: *FlowGraph,
     param_idx: usize,
     pool: *SemanticPool,
+    .is_c_abi: bool = false,
 ) -> &ctx !LlvmBackendErr llvm_kit.Type {
     if graph.has_sret() and param_idx == 0usize {
         return ctx.pointer();
@@ -141,6 +143,15 @@ pub fn flow_param_type(
                 if graph.extra_word(row.args.start_usize() + param_idx) is raw? do {
                     if luna_flow_ir.FlowValId.new(raw) is fv? do {
                         if graph.value_type(fv) is ty? do {
+                            if is_c_abi {
+                                let t = ty.term();
+                                if t == TermId.ty_f32 {
+                                    return ctx.floating(.single);
+                                }
+                                if t == TermId.ty_f64 {
+                                    return ctx.floating(.double);
+                                }
+                            }
                             if is_pointer_like_term(pool, ty.term()) or is_int128_ty(ty) {
                                 return ctx.pointer();
                             }
@@ -253,16 +264,29 @@ pub fn flow_fn_type(
     ctx: *llvm_kit.Context,
     graph: *FlowGraph,
     pool: *SemanticPool,
+    .is_c_abi: bool = false,
+    .ret_term: ?TermId = null,
 ) -> &ctx !LlvmBackendErr Tuple<?llvm_kit.Type, Vec<llvm_kit.Type>, FlowFnAbiInfo> {
-    let info = analyze_fn_ret_abi(graph);
-    let ret_ty = flow_ret_type(ctx, info.ret_abi, info.ret_bytes)!;
+    var info = analyze_fn_ret_abi(graph);
+    var ret_ty = flow_ret_type(ctx, info.ret_abi, info.ret_bytes)!;
+    if is_c_abi and info.ret_abi == FLOW_RET_ABI_SCALAR {
+        if ret_term is rt? do {
+            if rt == TermId.ty_f32 {
+                ret_ty = ctx.floating(.single);
+                info.ret_float_bits = 32u32;
+            } else if rt == TermId.ty_f64 {
+                ret_ty = ctx.floating(.double);
+                info.ret_float_bits = 64u32;
+            }
+        }
+    }
     var param_tys = Vec<llvm_kit.Type>.new();
     if graph.root_region.* is root_rid? do {
         if graph.region_row(root_rid) is row? do {
             let n_params = row.args.len_usize();
             param_tys.reserve(n_params);
             for i in 0usize..n_params {
-                param_tys.push(flow_param_type(ctx, graph, i, pool)!);
+                param_tys.push(flow_param_type(ctx, graph, i, pool, .is_c_abi = is_c_abi)!);
             }
         }
     }

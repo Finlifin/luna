@@ -329,7 +329,15 @@ pub fn emit_flow_cgu(
     for i in 0usize..n_units {
         let u = cgu.units[i];
         let name = rodata_view.strings.*.get(u.sym.*).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let (ret_ty, param_tys, abi_info) = flow_fn_type(ctx, u.graph.*, rodata_view.pool.*)!;
+        let is_c_abi = if u.unit.* is iu? do { iu.link_attrs.call_conv.* == .c_abi } else { false }
+        let ret_term: ?luna_pool.TermId = if u.unit.* is iu? do { iu.return_ty.*.term() } else { null }
+        let (ret_ty, param_tys, abi_info) = flow_fn_type(
+            ctx,
+            u.graph.*,
+            rodata_view.pool.*,
+            .is_c_abi = is_c_abi,
+            .ret_term = ret_term,
+        )!;
         let cc: llvm_kit.CallingConvention = if u.is_cold.* or u.inline_hint.* == .cold { .cold } else { .c }
         let f = if ret_ty is rt? do {
             module.declare(name, rt, param_tys.as_slice(), .convention = cc, .reuse = true)! {

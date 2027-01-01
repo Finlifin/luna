@@ -245,7 +245,8 @@ impl:arith FlowFnState {
             let intr = if is_signed { llvm_kit.Intrinsic.ssub_overflow } else { llvm_kit.Intrinsic.usub_overflow }
             let neg_w = self.emit_checked_overflow_pair(intr, op_ty, zero_w, x_w)!;
             let res = if bits < 64u32 {
-                self.builder.cast(.zext, neg_w, i64_t)! {
+                let ext_op = if is_signed { llvm_kit.Cast.sext } else { llvm_kit.Cast.zext }
+                self.builder.cast(ext_op, neg_w, i64_t)! {
                     e => return error map_llvm_err(e),
                 }
             } else {
@@ -447,13 +448,7 @@ impl:arith FlowFnState {
     ) -> !LlvmBackendErr void {
         let a = self.load_i128_from_val(self.val(lhs_fv)!)!;
         let i128_t = self.i128_ty()!;
-        let rhs_is_128 =
-            (not rhs_fv.is_region_arg())
-                and FlowNodeId
-                    .from_index(rhs_fv.slot_index())
-                    .and_then(|rn| self.graph.*.result_ty_of(rn))
-                    .map(|t| is_int128_ty(t))
-                    .unwrap_or(false);
+        let rhs_is_128 = self.graph.*.value_type(rhs_fv).map(|t| is_int128_ty(t)).unwrap_or(false);
         let b = if rhs_is_128 or not (bin_op matches .bit_shl or .bit_shr or .bit_sar) {
             self.load_i128_from_val(self.val(rhs_fv)!)!
         } else {
@@ -788,7 +783,8 @@ impl:arith FlowFnState {
                 }
             }
             let final_v = if bits < 64u32 {
-                self.builder.cast(.zext, res_w, i64_t)! {
+                let ext_op = if is_signed { llvm_kit.Cast.sext } else { llvm_kit.Cast.zext }
+                self.builder.cast(ext_op, res_w, i64_t)! {
                     e => return error map_llvm_err(e),
                 }
             } else {
@@ -1189,7 +1185,6 @@ impl:arith FlowFnState {
     }
 
     fn emit_scalar_cmp(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
-        let _ = hot;
         let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
         let lhs_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
             return error LlvmBackendErr.VerificationFailed;
@@ -1201,30 +1196,31 @@ impl:arith FlowFnState {
         let aux_bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(0u32);
         let i64_t = self.i64_ty()!;
 
-        let lhs_is_128 =
-            (not lhs_fv.is_region_arg())
-                and FlowNodeId
-                    .from_index(lhs_fv.slot_index())
-                    .and_then(|n| self.graph.*.result_ty_of(n))
-                    .map(|t| is_int128_ty(t))
-                    .unwrap_or(false);
-        let rhs_is_128 =
-            (not rhs_fv.is_region_arg())
-                and FlowNodeId
-                    .from_index(rhs_fv.slot_index())
-                    .and_then(|n| self.graph.*.result_ty_of(n))
-                    .map(|t| is_int128_ty(t))
-                    .unwrap_or(false);
+        let lhs_is_128 = self.graph.*.value_type(lhs_fv).map(|t| is_int128_ty(t)).unwrap_or(false);
+        let rhs_is_128 = self.graph.*.value_type(rhs_fv).map(|t| is_int128_ty(t)).unwrap_or(false);
 
+        let float_bits = if hot.op == .bit_eq {
+            0u32
+        } else if aux_bits == 32u32 or aux_bits == 64u32 {
+            aux_bits
+        } else {
+            self
+                .graph
+                .*
+                .value_type(lhs_fv)
+                .and_then(|t| scalar_float_bit_width(t))
+                .or_else(|| self.graph.*.value_type(rhs_fv).and_then(|t| scalar_float_bit_width(t)))
+                .unwrap_or(0u32)
+        }
         let cmp_i1 = if aux_bits == 128u32 or lhs_is_128 or rhs_is_128 {
             let a = self.load_i128_from_val(self.val(lhs_fv)!)!;
             let b = self.load_i128_from_val(self.val(rhs_fv)!)!;
             self.builder.compare(map_int_pred(cmp_kind), a, b)! {
                 e => return error map_llvm_err(e),
             }
-        } else if aux_bits == 32u32 or aux_bits == 64u32 {
-            let a = coerce_to_float(self.ctx.*, self.builder.ref, self.val(lhs_fv)!, aux_bits)!;
-            let b = coerce_to_float(self.ctx.*, self.builder.ref, self.val(rhs_fv)!, aux_bits)!;
+        } else if float_bits == 32u32 or float_bits == 64u32 {
+            let a = coerce_to_float(self.ctx.*, self.builder.ref, self.val(lhs_fv)!, float_bits)!;
+            let b = coerce_to_float(self.ctx.*, self.builder.ref, self.val(rhs_fv)!, float_bits)!;
             self.builder.compare_real(map_real_pred(cmp_kind), a, b)! {
                 e => return error map_llvm_err(e),
             }
@@ -1250,28 +1246,25 @@ impl:arith FlowFnState {
                     e => return error map_llvm_err(e),
                 }
             } else {
-                let l_bw = if not lhs_fv.is_region_arg() {
-                    FlowNodeId.from_index(lhs_fv.slot_index()).and_then(|n| self.graph.*.result_ty_of(n)).and_then(|t| scalar_int_bit_width(t))
-                } else {
-                    null
-                }
-                let r_bw = if not rhs_fv.is_region_arg() {
-                    FlowNodeId.from_index(rhs_fv.slot_index()).and_then(|n| self.graph.*.result_ty_of(n)).and_then(|t| scalar_int_bit_width(t))
-                } else {
-                    null
-                }
-                let is_w32 = l_bw.or_else(|| r_bw).unwrap_or(64u32) == 32u32;
+                let l_bw = self.graph.*.value_type(lhs_fv).and_then(|t| scalar_int_bit_width(t));
+                let r_bw = self.graph.*.value_type(rhs_fv).and_then(|t| scalar_int_bit_width(t));
+                let first_w = l_bw.unwrap_or(r_bw.unwrap_or(64u32));
+                let second_w = r_bw.unwrap_or(first_w);
+                let unsigned_order = cmp_kind == .ult or cmp_kind == .uge or cmp_kind == .ule or cmp_kind == .ugt;
+                let cmp_w = if unsigned_order and second_w > first_w { second_w } else { first_w }
                 let a = coerce_to_i64(self.ctx.*, self.builder.ref, lv_raw)!;
                 let b = coerce_to_i64(self.ctx.*, self.builder.ref, rv_raw)!;
-                if is_w32 {
-                    let i32_t = self.i32_ty()!;
-                    let a32 = self.builder.cast(.trunc, a, i32_t)! {
+                if cmp_w < 64u32 and cmp_w > 0u32 {
+                    let wt = self.ctx.*.integer(cmp_w)! {
                         e => return error map_llvm_err(e),
                     }
-                    let b32 = self.builder.cast(.trunc, b, i32_t)! {
+                    let aw = self.builder.cast(.trunc, a, wt)! {
                         e => return error map_llvm_err(e),
                     }
-                    self.builder.compare(map_int_pred(cmp_kind), a32, b32)! {
+                    let bw = self.builder.cast(.trunc, b, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.compare(map_int_pred(cmp_kind), aw, bw)! {
                         e => return error map_llvm_err(e),
                     }
                 } else {
@@ -1325,7 +1318,15 @@ impl:arith FlowFnState {
         dst_bits: u32,
         max_f: f64,
     ) -> !LlvmBackendErr llvm_kit.Value {
-        let fv = coerce_to_float(self.ctx.*, self.builder.ref, src_val, src_bits)!;
+        let raw_fv = coerce_to_float(self.ctx.*, self.builder.ref, src_val, src_bits)!;
+        -- `u32.MAX` rounds up to `2^32` in `f32`, which would make `fptoui` poison; widen to `f64` first.
+        let fv = if src_bits == 32u32 and dst_bits == 32u32 {
+            self.builder.cast(.fpext, raw_fv, self.ctx.*.floating(.double))! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            raw_fv
+        }
         let f_ty = fv.ty();
         let zero_f = self.f.*.constant_real(f_ty, 0.0f64)! {
             e => return error map_llvm_err(e),
@@ -1535,14 +1536,14 @@ impl:arith FlowFnState {
             return;
         }
 
-        let shift_bits = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+        let shift_bits = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let width_bits = if hot.op == .bit_index {
             1u32
         } else {
             let end_bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(shift_bits + 8u32);
             if end_bits > shift_bits { end_bits - shift_bits } else { 0u32 }
         }
-        if width_bits == 0u32 {
+        if shift_bits >= 64u32 or width_bits == 0u32 {
             self.set_node(nid, self.const_i64(0u64)!);
             return;
         }
