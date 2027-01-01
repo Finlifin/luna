@@ -27,7 +27,7 @@ use mem2reg_promote.{
     try_remap_packet_inputs,
 }
 use mem2reg_scan.{collect_gamma_switch_arms, is_pad_safe_scalar_ty, resolve_val}
-use mem2reg_snapshot.{is_sroa_projection_op, lane_width_matches_ty, private_access, sroa_projection_step}
+use mem2reg_snapshot.{is_sroa_projection_node, is_sroa_projection_op, lane_width_matches_ty, private_access, sroa_projection_step}
 use ops.{FlowNodeFlags, FlowOpKind, SimdMemMode}
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -311,7 +311,7 @@ where use std.mem.alloc_binding
             if hot.region.index() < in_catch.len() and in_catch[hot.region.index()].* {
                 return (false, null);
             }
-            if k == 0usize and is_sroa_projection_op(hot.op) and derived[i].* {
+            if k == 0usize and derived[i].* and is_sroa_projection_node(graph, nid) {
                 continue;
             }
             if
@@ -838,7 +838,7 @@ where use std.mem.alloc_binding
                 or not graph.env_of(nid).unwrap().is_empty();
             return false while hot.region.index() < in_catch.len() and in_catch[hot.region.index()].*;
 
-            if is_sroa_projection_op(hot.op) and derived[i].* {
+            if derived[i].* and is_sroa_projection_node(graph, nid) {
                 dead_projs.try_push(nid)!;
                 continue;
             }

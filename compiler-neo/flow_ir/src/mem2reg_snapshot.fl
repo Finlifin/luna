@@ -96,12 +96,30 @@ where use std.mem.alloc_binding
             return null while step < 0i64 or step > u32.MAX.as(i64);
             (base, step.as(u32))
         },
+        .field_get => {
+            -- Wide address-backed `field_get` (`aux = [field_idx, byte_off, width, is_addr=1]`,
+            -- `width > 8`) produces a pure pointer view `base + byte_off` with no memory load.
+            return null while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 4usize;
+            return null while graph.packet_aux(pkt, 3usize) != 1u32;
+            let width = graph.packet_aux(pkt, 2usize)?;
+            return null while width <= 8u32;
+            let base = graph.packet_val_in(pkt, 0usize)?;
+            let delta = graph.packet_aux(pkt, 1usize)?;
+            (base, delta)
+        },
         _ => null,
     }
 }
 
 pure fn is_sroa_projection_op(op: FlowOpKind) -> bool =
     op.code() == FlowOpKind.ptr_field.code() or op.code() == FlowOpKind.ptr_elem.code();
+
+fn is_sroa_projection_node(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> bool
+where use std.mem.alloc_binding
+= sroa_projection_step(graph, nid).is_some();
 
 -- Index multi-level constant field and fixed-array element paths once. Keep
 -- the base slot on each object to distinguish whole-object transfers from
@@ -360,7 +378,7 @@ where use std.mem.alloc_binding
                 let wl = loads[i].*;
                 continue while not wl.valid;
                 if
-                    is_sroa_projection_op(hot.op)
+                    is_sroa_projection_node(graph, nid)
                         and k == 0usize
                         and owners[nid.index()].* == i
                         and offsets[nid.index()].* < wl.size
@@ -703,7 +721,7 @@ where use std.mem.alloc_binding
                     continue;
                 }
                 if
-                    is_sroa_projection_op(hot.op)
+                    is_sroa_projection_node(graph, nid)
                         and k == 0usize
                         and owners[nid.index()].* == i
                         and offsets[nid.index()].* < copy.size
@@ -1056,7 +1074,7 @@ where use std.mem.alloc_binding
         if not hot.flags.is_packet {
             continue;
         }
-        if is_sroa_projection_op(hot.op) and owners[id.index()].* == obj_idx {
+        if is_sroa_projection_node(graph, id) and owners[id.index()].* == obj_idx {
             dead_projs.try_push(id)!;
             accounted_refs += 1usize;
             continue;
@@ -1270,7 +1288,7 @@ where use std.mem.alloc_binding
                 continue;
             }
             if
-                is_sroa_projection_op(hot.op)
+                is_sroa_projection_node(graph, id)
                     and owners[id.index()].* == i
                     and offsets[id.index()].* < obj.size
             {

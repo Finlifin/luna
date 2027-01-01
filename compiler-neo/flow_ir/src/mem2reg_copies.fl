@@ -10,6 +10,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_pool.{TermId, TypeId}
 use mem2reg_snapshot.{
+    is_sroa_projection_node,
     is_sroa_projection_op,
     lane_width_matches_ty,
     private_access,
@@ -704,7 +705,7 @@ where use std.mem.alloc_binding
                 objs[i].valid.* = false;
                 continue;
             }
-            if is_sroa_projection_op(hot.op) and owners[ni].* == i and offsets[ni].* < obj.size {
+            if is_sroa_projection_node(graph, id) and owners[ni].* == i and offsets[ni].* < obj.size {
                 continue;
             }
             let (disp, width)? = private_access(graph, hot.op, pkt) else {
@@ -1376,7 +1377,7 @@ where use std.mem.alloc_binding
                 objs[i].valid.* = false;
                 continue;
             }
-            if is_sroa_projection_op(hot.op) and owners[ni].* == i and offsets[ni].* < obj.size {
+            if is_sroa_projection_node(graph, id) and owners[ni].* == i and offsets[ni].* < obj.size {
                 continue;
             }
             let (disp, width)? = private_access(graph, hot.op, pkt) else {
