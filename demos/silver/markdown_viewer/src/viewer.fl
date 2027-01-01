@@ -387,7 +387,24 @@ impl Animator for Viewer {
 }
 
 impl MountableView<Change, Command> for Viewer {
-    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = self.build_ui(scope)#;
+    fn compose(*self, _scope: *Scope) -> #[theme_ctx] UiNode = vbox {}
+
+    fn present_view(*self, scope: *Scope, app: *silver_gui.SilverApp, _slots: *void) -> !silver_gui.GuiErr ?silver_gui.FrameSubmission
+    where
+        requires separated(scope, self),
+        requires separated(scope, app),
+    {
+        let theme = app.theme();
+        let tree = self.build_ui(scope)# {
+            theme_ctx() => theme,
+        }
+        var root = tree;
+        scope.resolve(self, root.ref)# {
+            theme_ctx() => theme,
+        }
+        scope.set_root(root.ref);
+        scope.present_parts(app, root, Tuple<>.default())
+    }
 
     fn tick(*self, dt: f32) -> bool {
         let _ = self.md.scroll.tick(dt);

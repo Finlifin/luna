@@ -24,7 +24,10 @@ mod mobile;
 
 use model.{Gallery, Mounted}
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+where
+    outcomes io_effect() and silver_gui.mounting.projection_effect(),
+{
     let args = std.env.args()! {
         _ => return 1i32,
     }

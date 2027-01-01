@@ -17,49 +17,41 @@ derive Clone, Copy for KeySpec;
 
 impl KeySpec {
     fn all() -> Array<KeySpec, KEY_COUNT> {
-        let specs =
-            [
-                ("MC", Action.memory(Memory.clear)),
-                ("MR", Action.memory(Memory.recall)),
-                ("M+", Action.memory(Memory.add)),
-                ("M−", Action.memory(Memory.subtract)),
-                ("DEG", Action.angle),
-                ("sin", Action.unary(Unary.sin)),
-                ("cos", Action.unary(Unary.cos)),
-                ("√x", Action.unary(Unary.root)),
-                ("x²", Action.unary(Unary.square)),
-                ("1/x", Action.unary(Unary.inverse)),
-                ("AC", Action.clear),
-                ("±", Action.sign),
-                ("%", Action.percent),
-                ("⌫", Action.erase),
-                ("÷", Action.binary(Binary.divide)),
-                ("7", Action.digit('7')),
-                ("8", Action.digit('8')),
-                ("9", Action.digit('9')),
-                ("π", Action.pi),
-                ("×", Action.binary(Binary.multiply)),
-                ("4", Action.digit('4')),
-                ("5", Action.digit('5')),
-                ("6", Action.digit('6')),
-                ("xʸ", Action.binary(Binary.power)),
-                ("−", Action.binary(Binary.subtract)),
-                ("1", Action.digit('1')),
-                ("2", Action.digit('2')),
-                ("3", Action.digit('3')),
-                ("Ans", Action.history(0usize)),
-                ("+", Action.binary(Binary.add)),
-                ("0", Action.digit('0')),
-                (".", Action.decimal),
-                ("=", Action.equals),
-            ];
-        Array<KeySpec, KEY_COUNT>
-            .from_fn(
-                |i| {
-                    let (label, action) = specs[i].*;
-                    KeySpec { slot: i, label: label, action: action }
-                },
-            )
+        [
+            KeySpec { slot: 0usize, label: "MC", action: Action.memory(Memory.clear) },
+            KeySpec { slot: 1usize, label: "MR", action: Action.memory(Memory.recall) },
+            KeySpec { slot: 2usize, label: "M+", action: Action.memory(Memory.add) },
+            KeySpec { slot: 3usize, label: "M−", action: Action.memory(Memory.subtract) },
+            KeySpec { slot: 4usize, label: "DEG", action: Action.angle },
+            KeySpec { slot: 5usize, label: "sin", action: Action.unary(Unary.sin) },
+            KeySpec { slot: 6usize, label: "cos", action: Action.unary(Unary.cos) },
+            KeySpec { slot: 7usize, label: "√x", action: Action.unary(Unary.root) },
+            KeySpec { slot: 8usize, label: "x²", action: Action.unary(Unary.square) },
+            KeySpec { slot: 9usize, label: "1/x", action: Action.unary(Unary.inverse) },
+            KeySpec { slot: 10usize, label: "AC", action: Action.clear },
+            KeySpec { slot: 11usize, label: "±", action: Action.sign },
+            KeySpec { slot: 12usize, label: "%", action: Action.percent },
+            KeySpec { slot: 13usize, label: "⌫", action: Action.erase },
+            KeySpec { slot: 14usize, label: "÷", action: Action.binary(Binary.divide) },
+            KeySpec { slot: 15usize, label: "7", action: Action.digit('7') },
+            KeySpec { slot: 16usize, label: "8", action: Action.digit('8') },
+            KeySpec { slot: 17usize, label: "9", action: Action.digit('9') },
+            KeySpec { slot: 18usize, label: "π", action: Action.pi },
+            KeySpec { slot: 19usize, label: "×", action: Action.binary(Binary.multiply) },
+            KeySpec { slot: 20usize, label: "4", action: Action.digit('4') },
+            KeySpec { slot: 21usize, label: "5", action: Action.digit('5') },
+            KeySpec { slot: 22usize, label: "6", action: Action.digit('6') },
+            KeySpec { slot: 23usize, label: "xʸ", action: Action.binary(Binary.power) },
+            KeySpec { slot: 24usize, label: "−", action: Action.binary(Binary.subtract) },
+            KeySpec { slot: 25usize, label: "1", action: Action.digit('1') },
+            KeySpec { slot: 26usize, label: "2", action: Action.digit('2') },
+            KeySpec { slot: 27usize, label: "3", action: Action.digit('3') },
+            KeySpec { slot: 28usize, label: "Ans", action: Action.history(0usize) },
+            KeySpec { slot: 29usize, label: "+", action: Action.binary(Binary.add) },
+            KeySpec { slot: 30usize, label: "0", action: Action.digit('0') },
+            KeySpec { slot: 31usize, label: ".", action: Action.decimal },
+            KeySpec { slot: 32usize, label: "=", action: Action.equals },
+        ]
     }
 
     fn tag(self) -> u32 = self.slot.as(u32) + 1u32;

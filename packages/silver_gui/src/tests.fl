@@ -61,15 +61,18 @@ fn widget_with_raii_guard(dropped_flag: *bool, clicks: *u32) -> #widget_wait Cor
     CoroutineStep.done
 }
 
+typealias TestPool = BoundedStackPool<65536usize>;
+
 test silver_gui_layer1_drag_coroutine {
     check(Type.size_of(WidgetFlags) == 1usize);
     check(Type.size_of(?WidgetId) == 4usize);
 
-    var summary = DragSummary { drag_count: 0u32, last_delta: Vec2.zero(), active: false }
-    let step0 = drag_controller(summary.ref)# {
-        widget_wait(wake, k) => CoroutineStep.parked(wake, unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
+    var pool = unsafe { TestPool.new(2usize) }! {
+        _ => builtin.control.runtime_abort(),
     }
-    var drag_inst = StackInstance.from_step(WidgetId.from_index(0usize), step0);
+    var summary = DragSummary { drag_count: 0u32, last_delta: Vec2.zero(), active: false }
+    let summary_ref = summary.ref;
+    var drag_inst = StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(0usize), pool.ref, || drag_controller(summary_ref)#);
     check(drag_inst.is_alive());
     check(drag_inst.send(WidgetEvent.pointer_down(Vec2.new(10.0f32, 20.0f32))));
     check(summary.active);
@@ -86,13 +89,15 @@ test silver_gui_layer1_drag_coroutine {
 }
 
 test silver_gui_layer1_raii_unmount {
+    var pool = unsafe { TestPool.new(2usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
     var dropped = false;
     var clicks: u32 = 0u32;
     do {
-        let step0 = widget_with_raii_guard(dropped.ref, clicks.ref)# {
-            widget_wait(wake, k) => CoroutineStep.parked(wake, unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
-        }
-        var inst = StackInstance.from_step(WidgetId.from_index(1usize), step0);
+        let dropped_ref = dropped.ref;
+        let clicks_ref = clicks.ref;
+        var inst = StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(1usize), pool.ref, || widget_with_raii_guard(dropped_ref, clicks_ref)#);
         check(inst.send(WidgetEvent.click));
         check(inst.send(WidgetEvent.click));
         check(clicks == 2u32);
@@ -1142,11 +1147,14 @@ fn scheduled_probe(log: *u64, id: u64) -> #widget_wait CoroutineStep {
 }
 
 test scheduled_component_lanes {
+    var pool = unsafe { TestPool.new(4usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
     var log = 0u64;
     let trace = log.ref;
     var queue = scheduler.FrameScheduler.new();
-    let root = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || scheduled_probe(trace, 2u64)#), null);
-    let child = queue.mount(StackInstance.spawn(WidgetId.from_index(1usize), || scheduled_probe(trace, 3u64)#), root);
+    let root = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(0usize), pool.ref, || scheduled_probe(trace, 2u64)#), null);
+    let child = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(1usize), pool.ref, || scheduled_probe(trace, 3u64)#), root);
     queue.defer_idle(child);
     queue.defer_idle(child);
     for id in [child, root] {
@@ -1163,7 +1171,7 @@ test scheduled_component_lanes {
     queue.post(child, WidgetEvent.click);
     queue.unmount(root);
     assert(not queue.active(child));
-    let fresh = queue.mount(StackInstance.spawn(WidgetId.from_index(2usize), || scheduled_probe(trace, 2u64)#), null);
+    let fresh = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(2usize), pool.ref, || scheduled_probe(trace, 2u64)#), null);
     queue.post(fresh, WidgetEvent.click);
     queue.drain_input();
     assert(log == 12341u64);
@@ -1185,53 +1193,60 @@ fn row_entry() -> #widget_wait CoroutineStep {
     CoroutineStep.done
 }
 
-fn row_stack(key: u64) -> StackInstance {
-    StackInstance.spawn(WidgetId.from_index(key.as(usize)), || row_entry()#)
+fn row_stack(pool: *TestPool, key: u64) -> &pool StackInstance {
+    StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(key.as(usize)), pool, || row_entry()#)
 }
 
 test keyed_virtual_window_reuses_stacks {
+    var pool = unsafe { TestPool.new(32usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let pool_ref = pool.ref;
     var queue = scheduler.FrameScheduler.new();
     let list = queue.keyed_list(null);
     var keys = [1u64, 2u64, 3u64];
-    check(queue.reconcile(list, keys.as_slice(), row_stack));
+    check(queue.reconcile(list, keys.as_slice(), |key| row_stack(pool_ref, key)));
     let second? = queue.list(list).at(1usize) else { builtin.control.runtime_abort(); }
     queue.post(second, WidgetEvent.click);
     queue.drain_input();
     var swapped = [2u64, 3u64, 1u64];
-    check(queue.reconcile(list, swapped.as_slice(), row_stack));
+    check(queue.reconcile(list, swapped.as_slice(), |key| row_stack(pool_ref, key)));
     check(queue.list(list).at(0usize).contains(second));
     queue.post(second, WidgetEvent.action(1u32));
     queue.drain_input();
     var duplicate = [2u64, 2u64];
-    check(not queue.reconcile(list, duplicate.as_slice(), row_stack));
+    check(not queue.reconcile(list, duplicate.as_slice(), |key| row_stack(pool_ref, key)));
     check(queue.list(list).len() == 3usize);
     check(queue.list(list).at(0usize).contains(second));
     check(queue.list(list).at(1usize) == queue.list(list).slot(3u64));
     check(queue.list(list).at(2usize) == queue.list(list).slot(1u64));
     for first in [0usize, 50usize, 51usize, 25000usize, 49999usize, 0usize] {
         let window = scheduler.VirtualWindow.fit(50000usize, first, 20usize, 3usize);
-        check(queue.virtual_list(list, window, row_stack));
+        check(queue.virtual_list(list, window, |key| row_stack(pool_ref, key)));
         check(queue.list(list).len() == window.end - window.start);
         check(queue.allocated_slots() <= 26usize);
     }
     check(not queue.active(second));
     let hidden = scheduler.VirtualWindow.fit(50000usize, 50usize, 0usize, 3usize);
-    check(queue.virtual_list(list, hidden, row_stack));
+    check(queue.virtual_list(list, hidden, |key| row_stack(pool_ref, key)));
     check(queue.list(list).len() == 0usize);
     queue.clear_list(list);
     check(queue.list(list).len() == 0usize);
 }
 
 test scheduler_discards_retired_work_on_reuse {
+    var pool = unsafe { TestPool.new(4usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
     var log = 0u64;
     let trace = log.ref;
     var queue = scheduler.FrameScheduler.new();
-    let first = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || scheduled_probe(trace, 2u64)#), null);
+    let first = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(0usize), pool.ref, || scheduled_probe(trace, 2u64)#), null);
     queue.invalidate(first, 1u8);
     queue.post(first, WidgetEvent.click);
     queue.defer_idle(first);
     queue.unmount(first);
-    let second = queue.mount(StackInstance.spawn(WidgetId.from_index(1usize), || scheduled_probe(trace, 3u64)#), null);
+    let second = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(1usize), pool.ref, || scheduled_probe(trace, 3u64)#), null);
     check(queue.allocated_slots() == 1usize);
     check(first != second);
     queue.drain_input();
@@ -1442,10 +1457,13 @@ fn phase_probe(log: *u64) -> #widget_wait CoroutineStep {
 }
 
 test scoped_frame_and_idle_waiters {
+    var pool = unsafe { TestPool.new(2usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
     var log = 0u64;
     let trace = log.ref;
     var queue = scheduler.FrameScheduler.new();
-    let id = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || phase_probe(trace)#), null);
+    let id = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(0usize), pool.ref, || phase_probe(trace)#), null);
     check(queue.needs_frame());
     queue.set_visible(id, false);
     queue.pulse(control_chain.FrameTick.new(0.01f32, 1u64, 10u64));
@@ -1561,9 +1579,12 @@ fn result_probe(log: *u64) -> #widget_wait CoroutineStep {
 }
 
 test watch_task_cancellation {
+    var pool = unsafe { TestPool.new(4usize) }! {
+        _ => builtin.control.runtime_abort(),
+    }
     var result = 0u64;
     var queue = scheduler.FrameScheduler.new();
-    let old = queue.mount(row_stack(1u64), null);
+    let old = queue.mount(row_stack(pool.ref, 1u64), null);
     var events = SilverLoopDriver.new(8usize);
     let driver = events.ref;
     driver.owners[3usize].* = old;
@@ -1592,7 +1613,7 @@ test watch_task_cancellation {
     check(rt.active_tasks() == 0usize and rt.snapshot().timers_active() == 0usize);
     queue.unmount(old);
     let log = result.ref;
-    let fresh = queue.mount(StackInstance.spawn(WidgetId.from_index(2usize), || result_probe(log)#), null);
+    let fresh = queue.mount(StackInstance.spawn_on_pool<TestPool>(WidgetId.from_index(2usize), pool.ref, || result_probe(log)#), null);
     driver.owners[3usize].* = fresh;
     check(driver.post_completion(old, 1u64));
     check(driver.post_completion(fresh, 2u64));

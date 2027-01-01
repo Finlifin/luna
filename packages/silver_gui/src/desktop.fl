@@ -15,6 +15,7 @@ use silver_window.native.QueueChoice;
 use silver_window.{FramePacer, InputResampler, PointerSample}
 use std.collections.HashMap;
 use std.prelude.*;
+use std.runtime.BoundedStackPool;
 use std.thread;
 
 fn report(stage: str, err: GuiErr) -> i32 {
@@ -44,7 +45,10 @@ fn report(stage: str, err: GuiErr) -> i32 {
 pub trait DesktopController {
     -- Level-triggered. Producers signal the window wake fd after publishing.
     fn inputs_ready(*self) -> bool = false;
-    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool;
+    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool
+    where
+        requires separated(self, pending),
+        outcomes modify(self, win, pending) and mounting.projection_effect() and io_effect();
     fn tick(*self, dt: f32) -> bool;
 
     fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool
@@ -73,6 +77,7 @@ where
     T: Type,
     requires T :- DesktopController,
     requires separated(view, app),
+    requires separated(view, state),
 {
     while true {
         let ev = pull_event()#;
@@ -368,10 +373,20 @@ where
             err => return driver.finish_session(report("initial mount", err))#,
         }
 
+        var pool = unsafe { BoundedStackPool<65536usize>.new(128usize) }! {
+            _ => return driver.finish_session(4i32)#,
+        }
+        let pool_ref = pool.ref;
         var queue = FrameScheduler.new();
         let factories = self.factories;
-        let root = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || controller(view, app, win, state)#), null);
-        let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, app, state)#), root);
+        let root = queue.mount(
+            StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(0usize), pool_ref, || controller(view, app, win, state)#),
+            null,
+        );
+        let motion = queue.mount(
+            StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(WidgetId.from_index(65usize), pool_ref, || model_motion(view, app, state)#),
+            root,
+        );
         var routes = Routes { root: root, children: queue.keyed_list(root), bits: Vec<u64>.new(), targets: HashMap<u32, u64>.new() }
         var capture: ?u32 = null;
         var frame = window_frame.WindowFrame {}
@@ -408,9 +423,9 @@ where
                             |bit| {
                                 let id = WidgetId.from_index(bit.as(usize) + 1usize);
                                 if factories.get(bit) is build? do {
-                                    StackInstance.spawn(id, || build(view, app)#)
+                                    StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(id, pool_ref, || build(view, app)#)
                                 } else {
-                                    StackInstance.spawn(id, || controller(view, app, win, state)#)
+                                    StackInstance.spawn_on_pool<BoundedStackPool<65536usize>>(id, pool_ref, || controller(view, app, win, state)#)
                                 }
                             },
                         );

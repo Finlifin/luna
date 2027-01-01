@@ -164,6 +164,8 @@ impl DocumentTabs<T> where T: Type {
         DocumentTabs<T> { items: items }
     }
 
+    pub spec fn close_effect(*self) -> MemoryEffect = modify(self) and kill(self.items.storage_view()) and heap_effect();
+
     pub fn len(*self) -> usize = self.items.len();
     pub fn index(*self) -> usize = self.selected.*;
     pub fn at(*self, i: usize) -> &self.items.buffer() ?*T = self.items.get_ref(i);

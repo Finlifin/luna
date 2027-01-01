@@ -81,8 +81,14 @@ pub trait CanvasView {
     -- Called once before composing a dirty frame, including the first frame.
     fn prepare(*self, size: Size) -> void;
 
+    spec fn event_effect(*self) -> MemoryEffect {
+        modify(self) and io_effect()
+    }
+
     -- Return true to request a frame. Input is always in logical pixels.
-    fn canvas_event(*self, event: CanvasEvent) -> bool;
+    fn canvas_event(*self, event: CanvasEvent) -> bool
+    where
+        outcomes Self.as(CanvasView).event_effect(self);
 
     -- Return false to discard an incomplete paint and remount error UI.
     fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool
@@ -156,6 +162,8 @@ impl CanvasSurface {
     where
         T,
         requires T :- CanvasView,
+        requires separated(self, view),
+        outcomes modify(self) and T.as(CanvasView).event_effect(view) and io_effect(),
     {
         if view.canvas_event(event) {
             self.request_repaint();
@@ -166,6 +174,8 @@ impl CanvasSurface {
     where
         T,
         requires T :- CanvasView,
+        requires separated(self, view),
+        outcomes modify(self) and T.as(CanvasView).event_effect(view) and io_effect(),
     {
         self.dispatch(view, CanvasEvent.controls(self.hover.*, self.capture.*));
     }
@@ -174,6 +184,8 @@ impl CanvasSurface {
     where
         T,
         requires T :- CanvasView,
+        requires separated(self, view),
+        outcomes modify(self) and T.as(CanvasView).event_effect(view) and io_effect(),
     {
         self.pointer.* = null;
         self.grab.* = null;
@@ -187,6 +199,9 @@ impl CanvasSurface {
     where
         T,
         requires T :- CanvasView,
+        requires separated(self, view),
+        requires separated(view, event),
+        outcomes modify(self) and T.as(CanvasView).event_effect(view) and io_effect(),
     {
         let tag = self.config.tag.*;
         event match {
@@ -264,6 +279,8 @@ impl CanvasSurface {
         T,
         requires T :- CanvasView,
         requires T :- Component,
+        requires separated(win, view),
+        outcomes modify(win) and T.as(CanvasView).event_effect(view) and io_effect(),
     {
         let (w, h) = win.physical_size();
         var surface = Self.new(config, w, h, win.dpi_scale())!;

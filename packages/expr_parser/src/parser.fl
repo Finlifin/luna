@@ -315,10 +315,20 @@ where use std.mem.alloc_binding
 fn parse_to_parts_raw(
     source: str,
     table: RuleView,
-) -> !AllocErr Tuple<ExprTree<.A = A, .allocator = alloc>, Vec<Diagnostic, .A = A, .allocator = alloc>>
+) -> &empty_view() !AllocErr Tuple<ExprTree<.A = A, .allocator = alloc>, Vec<Diagnostic, .A = A, .allocator = alloc>>
 where use std.mem.alloc_binding
 {
-    var drv = PrattDriver<.A = A, .allocator = alloc>.new(source);
+    var cur = SourceCursor.new(source);
+    let first = next_token(cur.ref);
+    var drv = PrattDriver<.A = A, .allocator = alloc> {
+        cursor: cur,
+        lookahead: first,
+        nodes: Vec<ExprNode, .A = A, .allocator = alloc>.new(),
+        args: Vec<usize, .A = A, .allocator = alloc>.new(),
+        ident_buf: String<.A = A, .allocator = alloc>.new(),
+        ident_spans: Vec<IdentSpan, .A = A, .allocator = alloc>.new(),
+        diags: Vec<Diagnostic, .A = A, .allocator = alloc>.new(),
+    };
     let root = drv.ref.parse_bp(0u16, table)!;
     while true {
         let trailing = drv.ref.peek();

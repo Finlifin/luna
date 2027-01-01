@@ -816,7 +816,15 @@ pub fn parse_owned_yaml_slice_alloc(
 where use std.mem.alloc_params
 {
     let cursor = YamlCursor.from_slice(input)!;
-    var parser = YamlParser<.own_strings = true, .A = A, .allocator = allocator>.new(cursor, options);
+    var parser = YamlParser<.own_strings = true, .A = A, .allocator = allocator> {
+        cursor: cursor,
+        doc: YamlDoc<.A = A, .allocator = allocator>.new(),
+        options: options,
+        anchors: Vec<AnchorBinding, .A = A, .allocator = allocator>.new(),
+        active_anchors: Vec<YamlSpan, .A = A, .allocator = allocator>.new(),
+        weights: Vec<usize, .A = A, .allocator = allocator>.new(),
+        alias_expansions: 0usize,
+    };
     parser.parse_stream()!;
     parser.doc
 }

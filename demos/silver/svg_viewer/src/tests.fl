@@ -8,11 +8,19 @@ fn near(a: f32, b: f32) {
     assert((a - b).abs() < 0.001f32);
 }
 
-fn send(v: *Viewer, surface: *CanvasSurface, event: DesktopEvent) {
+fn send(v: *Viewer, surface: *CanvasSurface, event: DesktopEvent)
+where
+    requires separated(v, surface),
+    outcomes modify(v, surface) and v.tabs.close_effect() and io_effect(),
+{
     surface.input(v, event.ref);
 }
 
-fn click(v: *Viewer, surface: *CanvasSurface, tag: u32) {
+fn click(v: *Viewer, surface: *CanvasSurface, tag: u32)
+where
+    requires separated(v, surface),
+    outcomes modify(v, surface) and v.tabs.close_effect() and io_effect(),
+{
     let button? = surface.app.rect_of_tag(tag) else { builtin.control.runtime_abort(); }
     let x = (button.center().x * surface.scale.*).as(i32);
     let y = (button.center().y * surface.scale.*).as(i32);

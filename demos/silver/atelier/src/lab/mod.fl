@@ -170,8 +170,8 @@ impl Animator for Lab {
     fn sample(*self, slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
 }
 
-impl MountableView<usize, u32> for Lab {
-    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+impl Lab {
+    fn compose_tree(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         if self.portrait.* {
             return self.week.view(true)#;
         }
@@ -212,6 +212,27 @@ impl MountableView<usize, u32> for Lab {
         } else {
             root
         }
+    }
+}
+
+impl MountableView<usize, u32> for Lab {
+    fn compose(*self, _scope: *Scope) -> #[theme_ctx] UiNode = vbox {}
+
+    fn present_view(*self, scope: *Scope, app: *SilverApp, _slots: *void) -> !silver_gui.GuiErr ?silver_gui.FrameSubmission
+    where
+        requires separated(scope, self),
+        requires separated(scope, app),
+    {
+        let theme = app.theme();
+        let tree = self.compose_tree(scope)# {
+            theme_ctx() => theme,
+        }
+        var root = tree;
+        scope.resolve(self, root.ref)# {
+            theme_ctx() => theme,
+        }
+        scope.set_root(root.ref);
+        scope.present_parts(app, root, Tuple<>.default())
     }
 
     fn tick(*self, dt: f32) -> bool {

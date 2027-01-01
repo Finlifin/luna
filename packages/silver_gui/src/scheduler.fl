@@ -107,7 +107,7 @@ impl FrameScheduler {
             depth = self.slots[owner.index].depth.* + 1usize;
         }
         self.serial.* += 1u64;
-        let index = self.spare.pop().unwrap_or(self.slots.len());
+        let index = if self.spare.is_empty() { self.slots.len() } else { self.spare[self.spare.len() - 1usize].* }
         let id = SlotId { index: index, generation: self.serial.* }
         var sibling: ?SlotId = null;
         if parent is owner? do {
@@ -138,6 +138,7 @@ impl FrameScheduler {
             self.slots.push(slot);
         } else {
             let _ = self.slots.replace(index, slot);
+            let _ = self.spare.pop();
         }
         self.arm(id);
         id

@@ -19,7 +19,10 @@ fn report(name: str, elapsed: u64, units: usize, check: usize) {
     }
 }
 
-fn shape(atlas: *GlyphAtlas, shaper: *TextShaper, name: str, text: str, width: f32) {
+fn shape(atlas: *GlyphAtlas, shaper: *TextShaper, name: str, text: str, width: f32)
+where
+    requires separated(shaper, atlas),
+{
     for pass in 0usize..55usize {
         var total = 0usize;
         let start = std.time.Instant.now();
@@ -33,7 +36,10 @@ fn shape(atlas: *GlyphAtlas, shaper: *TextShaper, name: str, text: str, width: f
     }
 }
 
-fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phase: usize, .layer: bool = false) {
+fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phase: usize, .layer: bool = false)
+where
+    requires separated(shaper, atlas),
+{
     stream.clear_commands();
     stream.emit_clear(LinearColor.from_hex(demo_style.CANVAS, 1.0f32));
     let ink = LinearColor.from_hex(demo_style.INK, 1.0f32);
@@ -56,7 +62,10 @@ fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phas
     }
 }
 
-fn gpu_run(win: *DesktopWindow, choice: QueueChoice, atlas: *GlyphAtlas, shaper: *TextShaper) -> i32 {
+fn gpu_run(win: *DesktopWindow, choice: QueueChoice, atlas: *GlyphAtlas, shaper: *TextShaper) -> i32
+where
+    requires separated(shaper, atlas),
+{
     let _ = win.menu_key("Copy frame statistics", .char(99u8), .ctrl = true);
     let _ = win.menu_key("Stop benchmark", .escape);
     let device = win.gpu_queue(.choice = choice);

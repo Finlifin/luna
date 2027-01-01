@@ -16,6 +16,8 @@ use wgpu_kit.LinearColor;
 -- The low 32 bits of the name space belong to explicit legacy bindings.
 static next_projection: AtomicU64 = static_atomic_u64(4294967296u64);
 
+pub spec fn projection_effect() -> MemoryEffect = modify(next_projection'cell);
+
 fn fresh_token() -> u64 {
     next_projection
         .fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed, |id| id.checked_add(1u64))
@@ -32,10 +34,14 @@ where
         inline if H == void { () } else { meta.compilation.err("supply initial typed slots") }
     }
 
-    fn compose(*self, scope: *BindingSet<Self, S, A>) -> #[theme_ctx] UiNode;
+    fn compose(*self, scope: *BindingSet<Self, S, A>) -> #[theme_ctx] UiNode
+    where
+        outcomes modify(self, scope, next_projection'cell) and kill(scope.all_buffers()) and io_effect();
 
     fn present_view(*self, scope: *BindingSet<Self, S, A>, app: *SilverApp, slots: *H) -> !GuiErr ?silver_draw.FrameSubmission
     where
+        requires separated(scope, self),
+        requires separated(scope, app),
         outcomes modify(self, scope, app, slots, next_projection'cell) and kill(scope.all_buffers(), app, self) and io_effect(),
     {
         let theme = app.theme();
@@ -50,7 +56,9 @@ where
         scope.present_parts(app, root, Tuple<>.default())
     }
 
-    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool
+    where
+        outcomes modify(self, win, scope, next_projection'cell) and kill(scope.all_buffers(), self) and io_effect();
     fn tick(*self, dt: f32) -> bool;
 
     -- Keep this true until sample_inputs consumes the latest publication.
@@ -619,7 +627,10 @@ where
     requires S :- Copy + Eq,
     requires A :- Copy,
 {
-    fn present(*self, app: *SilverApp) -> !GuiErr silver_draw.FrameSubmission {
+    fn present(*self, app: *SilverApp) -> !GuiErr silver_draw.FrameSubmission
+    where
+        requires separated(self, app),
+    {
         self.scope.* = BindingSet<M, S, A>.new();
         let frame? = self.model.present_view(self.scope, app, self.slots)! else { return error GuiErr.NotMounted; }
         frame
@@ -646,7 +657,10 @@ where
     requires S :- Copy + Eq,
     requires A :- Copy,
 {
-    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
+    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool
+    where
+        requires separated(self, pending),
+    {
         let keep = self.model.receive(event, win, self.scope);
         if self.scope.pending.* or self.scope.rebuild.* {
             pending.mark(0u8);

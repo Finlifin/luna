@@ -85,7 +85,11 @@ impl VariadicCollector for Options {
                                 if o.sorts.is_empty() {
                                     o.sorts = item.items;
                                 } else {
-                                    o.sorts.extend_from_slice(item.items.as_slice());
+                                    for i in 0usize..item.items.len() {
+                                        if item.items.get(i) is ord? do {
+                                            o.sorts.push(ord);
+                                        }
+                                    }
                                 }
                             } else {
                                 meta.compilation.err("unsupported SQL clause")

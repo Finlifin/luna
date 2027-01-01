@@ -84,21 +84,29 @@ impl Sheet {
     }
 
     fn revert(*self, forward: bool) -> bool {
-        let source = if forward { self.redo } else { self.undo }
-        let dest = if forward { self.undo } else { self.redo }
-        return false while source.len() == 0usize;
-        let i = source.len() - 1usize;
-        let r = source[i].row.*;
-        let c = source[i].col.*;
+        let entry? = if forward { self.redo.pop() } else { self.undo.pop() } else { return false; }
+        let r = entry.row;
+        let c = entry.col;
+        let rev = entry.revision;
         let old = String.from_str(self.table.get(r, c).unwrap_or(""));
-        let ok = self.table.replace_cell(r, c, source[i].value.as_str())! {
-            _ => return false,
+        let ok = self.table.replace_cell(r, c, entry.value.as_str())! {
+            _ => {
+                if forward { self.redo.push(entry); } else { self.undo.push(entry); }
+                return false;
+            },
         }
-        return false while not ok;
+        if not ok {
+            if forward { self.redo.push(entry); } else { self.undo.push(entry); }
+            return false;
+        }
         self.viewport.invalidate(r, c);
-        dest.push(Change { row: r, col: c, value: old, revision: self.revision.* });
-        self.revision.* = source[i].revision.*;
-        let _ = source.pop();
+        let pushed = Change { row: r, col: c, value: old, revision: self.revision.* }
+        if forward {
+            self.undo.push(pushed);
+        } else {
+            self.redo.push(pushed);
+        }
+        self.revision.* = rev;
         self.select(r, c);
         true
     }

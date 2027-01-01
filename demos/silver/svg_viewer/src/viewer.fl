@@ -60,9 +60,31 @@ struct Sheet {
     grid: bool = true,
 }
 
+enum Status {
+    none,
+    invalid(SvgErr),
+    read_failed,
+    no_picker,
+}
+
+derive Clone, Copy for Status;
+
+impl Status {
+    fn is_empty(self) -> bool = self matches .none;
+
+    fn text(self) -> str {
+        self match {
+            .none => "",
+            .invalid(e) => svg_message(e),
+            .read_failed => "Unable to read the SVG file",
+            .no_picker => "Install kdialog or zenity, or pass a file path at launch",
+        }
+    }
+}
+
 struct Viewer {
     tabs: DocumentTabs<Sheet>,
-    status: str = "",
+    status: Status = Status.none,
     choose_pending: bool = false,
     render_failed: bool = false,
     feedback: demo_controls.Feedback = demo_controls.Feedback.new(),
@@ -95,11 +117,11 @@ impl Viewer {
         self.render_failed.* = false;
         let doc = Document.read(path)! {
             OpenErr.Invalid(e) => {
-                self.status.* = svg_message(e);
+                self.status.* = Status.invalid(e);
                 return;
             },
             _ => {
-                self.status.* = "Unable to read the SVG file";
+                self.status.* = Status.read_failed;
                 return;
             },
         }
@@ -114,7 +136,7 @@ impl Viewer {
         } else {
             self.tabs.open(page);
         }
-        self.status.* = "";
+        self.status.* = Status.none;
     }
 
     fn strip(*self, width: f32) -> #[theme_ctx] UiNode {
@@ -151,7 +173,7 @@ impl Viewer {
             _ =>
                 choose(false)! {
                     _ => {
-                        self.status.* = "Install kdialog or zenity, or pass a file path at launch";
+                        self.status.* = Status.no_picker;
                         return;
                     },
                 },
@@ -199,7 +221,7 @@ impl Component for Viewer {
         let dimensions =
             std.fmt.format("{} × {} px", self.tabs.current().doc.size.width.*.round().as(u32), self.tabs.current().doc.size.height.*.round().as(u32));
         let message = when {
-            not self.status.*.is_empty() => self.status.*,
+            not self.status.*.is_empty() => self.status.*.text(),
             self.tabs.current().doc.source.is_empty() => "Open an SVG to begin",
             w < 760.0f32 => "Scroll to zoom   /   Drag to pan",
             else => "Scroll to zoom     ·     Drag to pan     ·     F to fit     ·     Ctrl+O to open",
@@ -286,7 +308,7 @@ impl Viewer {
                     else => self.tabs.cycle(tag == PREV),
                 }
                 return false while not changed;
-                self.status.* = "";
+                self.status.* = Status.none;
             },
             tag == OPEN => {
                 self.choose_pending.* = true;
@@ -331,6 +353,8 @@ impl Viewer {
 }
 
 impl CanvasView for Viewer {
+    spec fn event_effect(*self) -> MemoryEffect = modify(self) and self.tabs.close_effect() and io_effect();
+
     fn drag_start(*self, tag: u32, win: *DesktopWindow) -> bool {
         if tag == FILE_NAME {
             return win.start_drag(self.tabs.current().doc.path.as_str(), .file = true);
@@ -360,7 +384,7 @@ impl CanvasView for Viewer {
 
     fn prepare(*self, size: Size) {
         if self.render_failed.* {
-            self.status.* = "";
+            self.status.* = Status.none;
             self.render_failed.* = false;
         }
         var area = stage(size);
@@ -371,7 +395,10 @@ impl CanvasView for Viewer {
         self.tabs.current().camera.resize(area);
     }
 
-    fn canvas_event(*self, event: CanvasEvent) -> bool {
+    fn canvas_event(*self, event: CanvasEvent) -> bool
+    where
+        outcomes modify(self) and self.tabs.close_effect() and io_effect(),
+    {
         event match {
             .controls(hover, pressed) => {
                 let changed = self.hover.* != hover or self.pressed.* != pressed;
@@ -402,7 +429,7 @@ impl CanvasView for Viewer {
         frame.backdrop(target, viewport, 0xffffffu32, .alternate = gray);
         render_in(self.tabs.current().doc.source.as_str(), target, viewport)! {
             e => {
-                self.status.* = svg_message(e);
+                self.status.* = Status.invalid(e);
                 self.render_failed.* = true;
                 return false;
             },
