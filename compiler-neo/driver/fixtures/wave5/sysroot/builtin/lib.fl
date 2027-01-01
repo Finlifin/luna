@@ -1,16 +1,34 @@
-pub struct List where T {}
+pub const List: pure comptime fn<T: Type> -> Type = .List'builtin;
 
 pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;
 
 pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin;
 
-pub mod prelude {
-    pub spec fn read(...views: MemoryView) -> MemoryEffect;
-    pub spec fn write(...views: MemoryView) -> MemoryEffect;
-    pub spec fn kill(...views: MemoryView) -> MemoryEffect;
-    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect;
-    pub spec fn system() -> MemoryEffect;
+pub fn tuple_concat(
+    left: Tuple<.Es = LeftEs>,
+    right: Tuple<.Es = RightEs>,
+) -> &left &right Tuple<.Es = LeftEs ++ RightEs> where LeftEs: List<Type>, RightEs: List<Type> {
+    .tuple_concat'builtin(left, right)
 }
+
+pub pure comptime fn comptime_tuple_concat(
+    left: Tuple<.Es = LeftEs>,
+    right: Tuple<.Es = RightEs>,
+) -> Tuple<.Es = LeftEs ++ RightEs> where LeftEs: List<Type>, RightEs: List<Type> {
+    .tuple_concat'builtin(left, right)
+}
+
+impl Tuple<.Es = Es> where Es: List<Type> {
+    pub fn append(self, elem: E) -> &self &elem Tuple<.Es = Es ++ [E]> where E: Type {
+        tuple_concat<Es, [E]>(self, (elem,))
+    }
+
+    pub pure comptime fn comptime_append(self, elem: E) -> Tuple<.Es = Es ++ [E]> where E: Type {
+        comptime_tuple_concat<Es, [E]>(self, (elem,))
+    }
+}
+
+pub mod prelude {}
 
 typealias AttrObject = .Object'builtin;
 const lang_option_case: AttrObject = .lang_option_case'builtin;

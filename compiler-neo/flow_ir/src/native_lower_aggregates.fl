@@ -2171,7 +2171,9 @@ impl:aggregates FlowLowerer {
                     let yes_rid = self.alloc_child_region(rid, .gamma);
                     let no_rid = self.alloc_child_region(rid, .gamma);
                     let cond_v = self.lower_inst(yes_rid, cond_inst)!;
-                    self.emit_mem_store(yes_rid, ms, cond_v, self.ty_u64.*, 0i32, false, span, cond_inst);
+                    let cond_u64 =
+                        self.emit_scalar_conv(yes_rid, FlowScalarConvKind.identity, self.ty_u64.*, cond_v, span, cond_inst);
+                    self.emit_mem_store(yes_rid, ms, cond_u64, self.ty_u64.*, 0i32, false, span, cond_inst);
                     let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
                 } else {
                     let cond_v = self.lower_inst(rid, cond_inst)!;

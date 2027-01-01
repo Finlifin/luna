@@ -6,8 +6,8 @@ struct Row {
 pub fn main() -> i32 {
     const code: < |- Any > = do {
         let previous: < |- Any > = '(());
-        let part: < |- Any > = '(meta.tuple_append(~<previous>, 42i32));
-        let fields: < |- Any > = '(meta.tuple_append(~<part>, true));
+        let part: < |- Any > = '(~<previous>.append(42i32));
+        let fields: < |- Any > = '(~<part>.append(true));
         '(meta.construct_struct(Row, ~<fields>))
     }
     let r: Row = ~<code>;

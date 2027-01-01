@@ -3,16 +3,16 @@ struct Row {
     pub y: bool,
 }
 
-fn pair() -> meta.TupleAppend(builtin.Tuple<i32>, bool) {
+fn pair() -> builtin.Tuple<i32, bool> {
     (20i32, true)
 }
 
 pub fn main() -> i32 {
     let (x, y) = pair();
-    const first = meta.comptime_tuple_append((), 10i32);
-    const both = meta.comptime_tuple_append(first, true);
+    const first = ().comptime_append(10i32);
+    const both = first.comptime_append(true);
     let (a, b) = both;
 
-    let row = meta.construct_struct(Row, meta.tuple_append(meta.tuple_append((), 12i32), true));
+    let row = meta.construct_struct(Row, ().append(12i32).append(true));
     if row.y and y and b { row.x + x + a } else { 1i32 }
 }

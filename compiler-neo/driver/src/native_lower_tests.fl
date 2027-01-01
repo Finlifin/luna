@@ -43,18 +43,11 @@ test wave26d_native_drop_flags_cleanup_order_and_match_e2e {
     var full_builtin = String.from_str(base_builtin.as_str());
     full_builtin
         .push_str(
-            "\npub trait Linear {}\n"
-            "pub trait Once :- Linear {}\n"
-            "impl Once for T where T {}\n"
-            "pub trait Clone :- Once {\n"
-            "    fn clone(*self) -> Self;\n"
-            "}\n"
-            "pub trait Copy :- Clone {}\n"
-            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
+            "\nimpl Clone for bool { fn clone(*self) -> &self.* Self { self.* } }\n"
             "impl Copy for bool {}\n"
-            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Clone for i32 { fn clone(*self) -> &self.* Self { self.* } }\n"
             "impl Copy for i32 {}\n"
-            "impl Clone for i64 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Clone for i64 { fn clone(*self) -> &self.* Self { self.* } }\n"
             "impl Copy for i64 {}\n",
         );
     let source =

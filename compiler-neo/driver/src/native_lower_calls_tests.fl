@@ -246,7 +246,8 @@ test native_partial_handler_installed {
         "    let total = source()# { setting() => { installed += 1i32; 12i32 }, };\n"
         "    if installed == 1i32 { total } else { 0i32 }\n"
         "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-installed", source, 42i32);
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("partial-installed", source, 42i32, .sysroot = "library");
 }
 
 test native_partial_handler_capture_resume {

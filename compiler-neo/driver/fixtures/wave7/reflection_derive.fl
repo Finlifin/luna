@@ -13,7 +13,7 @@ derive fn copy_field for Clone {
         const code: < src: *Self |- Any > = do {
             let prev: < src: *Self |- Any > = '(());
             let fields: < src: *Self |- Any > =
-                '(meta.tuple_append(~[src = src]<prev>, i32.as(Clone).clone(src.x)));
+                '(~[src = src]<prev>.append(i32.as(Clone).clone(src.x)));
             '(meta.construct_struct(Self, ~[src = src]<fields>))
         }
         let ptr = self;

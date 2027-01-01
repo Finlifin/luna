@@ -509,7 +509,7 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
             .unwrap();
     std.panic.assert_eq(mach.exit_code, 0i32);
     let mach_text = mach.payload.as_str();
-    let (_, after_kl) = mach_text.split_once("(mach-func (name \"kernel_loop\")").unwrap();
+    let (_, after_kl) = mach_text.split_once("(mach-func (name \"kernel_loop").unwrap();
     let kl_body = if after_kl.split_once("(mach-func ") is pair? do {
         let (head, _) = pair;
         head
@@ -959,7 +959,7 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
             .execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: src_path.as_str() })
             .unwrap();
     std.panic.assert_eq(mach.exit_code, 0i32);
-    let (_, after_ss_mach) = mach.payload.as_str().split_once("(mach-func (name \"sum_steps\")").unwrap();
+    let (_, after_ss_mach) = mach.payload.as_str().split_once("(mach-func (name \"sum_steps").unwrap();
     let ss_mach = if after_ss_mach.split_once("(mach-func ") is pair? do {
         let (head, _) = pair;
         head
@@ -2930,7 +2930,7 @@ test native_opt_latch_through_nested_exit_guards {
     let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
     let mach = engine.execute_semantic(.dump_cmd(.mach_ir), req).unwrap();
     std.panic.assert_eq(mach.exit_code, 0i32);
-    let (_, tail) = mach.payload.as_str().split_once("(mach-func (name \"scan\")").unwrap();
+    let (_, tail) = mach.payload.as_str().split_once("(mach-func (name \"scan").unwrap();
     let body = if tail.split_once("(mach-func ") is split? do {
         let (head, _) = split;
         head
@@ -5083,8 +5083,9 @@ fn write_intrinsic_attrs(attrs_dir: str) {
         .write_str(
             join_paths(attrs_dir, "lib.fl").as_str(),
             "pub mod prelude {}\n"
+            "const official_entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin;\n"
             "pub mod compilation {\n"
-            "    const official_entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin;\n"
+            "    use .official_entry;\n"
             "    pub const intrinsic_enum: Object = official_entry(bool, .__flurry_intrinsic_enum, true);\n"
             "    pub const inline_always: Object = official_entry(bool, .__flurry_inline_always, true);\n"
             "}\n",
@@ -5115,15 +5116,29 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
         .write_str(
             join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
             "pub mod prelude {}\n"
+            "typealias AttrObject = .Object'builtin;\n"
+            "const lang_linear: AttrObject = .lang_linear'builtin;\n"
+            "const lang_once: AttrObject = .lang_once'builtin;\n"
+            "const lang_drop: AttrObject = .lang_drop'builtin;\n"
+            "const lang_clone: AttrObject = .lang_clone'builtin;\n"
+            "const lang_copy: AttrObject = .lang_copy'builtin;\n"
+            "const host_cont: AttrObject = .host_intrinsic_continuation'builtin;\n"
+            "const host_ctrl: AttrObject = .host_intrinsic_control'builtin;\n"
+            "const host_mem: AttrObject = .host_intrinsic_memory'builtin;\n"
+            "^lang_linear\n"
             "pub trait Linear {}\n"
+            "^lang_once\n"
             "pub trait Once :- Linear {}\n"
             "impl Once for T where T {}\n"
+            "^lang_drop\n"
             "pub trait Drop {\n"
             "    fn drop(*self);\n"
             "}\n"
+            "^lang_clone\n"
             "pub trait Clone :- Once {\n"
             "    fn clone(*self) -> Self;\n"
             "}\n"
+            "^lang_copy\n"
             "pub trait Copy :- Clone {}\n"
             "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for i32 {}\n"
@@ -5134,9 +5149,9 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
             "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for bool {}\n"
             "pub mod target {\n"
-            "    const host_cont: Object = .host_intrinsic_continuation'builtin;\n"
-            "    const host_ctrl: Object = .host_intrinsic_control'builtin;\n"
-            "    const host_mem: Object = .host_intrinsic_memory'builtin;\n"
+            "    use .host_cont;\n"
+            "    use .host_ctrl;\n"
+            "    use .host_mem;\n"
             "    ^attrs.compilation.intrinsic_enum\n"
             "    ^host_cont\n"
             "    pub enum Continuation {\n"
@@ -5165,13 +5180,14 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
             "pub unsafe fn abort_raw(k: Continuation) {\n"
             "    target.Continuation.abort_raw'intrinsic(k);\n"
             "}\n"
-            "pub fn crosses_c_frame(k: *Continuation) -> bool {\n"
+            "pub fn crosses_c_frame(k: *Continuation) -> bool where outcomes read(k'refcell) {\n"
             "    unsafe { target.Continuation.crosses_c_frame'intrinsic(k).as(bool) }\n"
             "}\n"
-            "pub fn origin_thread_id(k: *Continuation) -> u64 {\n"
+            "pub fn origin_thread_id(k: *Continuation) -> u64 where outcomes read(k'refcell) {\n"
             "    unsafe { target.Continuation.origin_thread_id'intrinsic(k).as(u64) }\n"
             "}\n"
-            "pub unsafe fn ev_capture_slice(out_cont: *usize, out_head: *usize) {\n"
+            "pub unsafe fn ev_capture_slice(out_cont: *usize, out_head: *usize)\n"
+            "where outcomes write(out_cont'refcell) and write(out_head'refcell) {\n"
             "    target.Continuation.ev_capture_slice'intrinsic(out_cont, out_head);\n"
             "}\n"
             "pub unsafe fn ev_swap_ancestor(new_anc: usize) -> usize {\n"
@@ -5180,7 +5196,7 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
             "pub fn runtime_panic(msg: str) -> NoReturn {\n"
             "    unsafe { target.Control.panic'intrinsic(msg).as(NoReturn) }\n"
             "}\n"
-            "pub unsafe fn ptr_addr(ptr: *T) -> usize where T: Type {\n"
+            "pub unsafe fn ptr_addr(ptr: *T) -> usize where T: Type, outcomes empty_effect() {\n"
             "    target.Memory.ptr_addr'intrinsic(ptr).as(usize)\n"
             "}\n",
         )
@@ -5188,7 +5204,20 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
     std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
-    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(verif_dir.as_str(), "lib.fl").as_str(),
+            "pub const mem_read = .mem_read'builtin;\n"
+            "pub const mem_write = .mem_write'builtin;\n"
+            "pub const mem_empty_effect = .mem_empty_effect'builtin;\n"
+            "pub mod prelude {\n"
+            "    pub spec fn read(...views: MemoryView) -> MemoryEffect { mem_read(views) }\n"
+            "    pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }\n"
+            "    pub spec fn empty_effect() -> MemoryEffect { mem_empty_effect() }\n"
+            "}\n",
+        )
+        .unwrap();
 
     let src_path = join_paths(scratch.path.as_str(), "cont_e2e.fl");
     let source =
@@ -5422,12 +5451,22 @@ test wave36_bitops_and_scalar_f32_math_tpde_and_max_opt_zero_dep_e2e {
         .write_str(
             join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
             "pub mod prelude {}\n"
+            "typealias AttrObject = .Object'builtin;\n"
+            "const lang_linear: AttrObject = .lang_linear'builtin;\n"
+            "const lang_once: AttrObject = .lang_once'builtin;\n"
+            "const lang_clone: AttrObject = .lang_clone'builtin;\n"
+            "const lang_copy: AttrObject = .lang_copy'builtin;\n"
+            "const host_scalar: AttrObject = .host_intrinsic_scalar'builtin;\n"
+            "^lang_linear\n"
             "pub trait Linear {}\n"
+            "^lang_once\n"
             "pub trait Once :- Linear {}\n"
             "impl Once for T where T {}\n"
+            "^lang_clone\n"
             "pub trait Clone :- Once {\n"
             "    fn clone(*self) -> Self;\n"
             "}\n"
+            "^lang_copy\n"
             "pub trait Copy :- Clone {}\n"
             "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for bool {}\n"
@@ -5442,7 +5481,7 @@ test wave36_bitops_and_scalar_f32_math_tpde_and_max_opt_zero_dep_e2e {
             "impl Clone for f64 { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for f64 {}\n"
             "pub mod target {\n"
-            "    const host_scalar: Object = .host_intrinsic_scalar'builtin;\n"
+            "    use .host_scalar;\n"
             "    ^attrs.compilation.intrinsic_enum\n"
             "    ^host_scalar\n"
             "    pub enum Scalar {\n"
@@ -5475,7 +5514,20 @@ test wave36_bitops_and_scalar_f32_math_tpde_and_max_opt_zero_dep_e2e {
     std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
-    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(verif_dir.as_str(), "lib.fl").as_str(),
+            "pub const mem_read = .mem_read'builtin;\n"
+            "pub const mem_write = .mem_write'builtin;\n"
+            "pub const mem_empty_effect = .mem_empty_effect'builtin;\n"
+            "pub mod prelude {\n"
+            "    pub spec fn read(...views: MemoryView) -> MemoryEffect { mem_read(views) }\n"
+            "    pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }\n"
+            "    pub spec fn empty_effect() -> MemoryEffect { mem_empty_effect() }\n"
+            "}\n",
+        )
+        .unwrap();
 
     let src_path = join_paths(scratch.path.as_str(), "float_bitops_e2e.fl");
     let source =
@@ -5574,18 +5626,29 @@ test wave37_global_static_drop_delivery_and_runtime_global_tpde_e2e {
         .write_str(
             join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
             "pub mod prelude {}\n"
+            "typealias AttrObject = .Object'builtin;\n"
+            "const lang_linear: AttrObject = .lang_linear'builtin;\n"
+            "const lang_once: AttrObject = .lang_once'builtin;\n"
+            "const lang_drop: AttrObject = .lang_drop'builtin;\n"
+            "const lang_clone: AttrObject = .lang_clone'builtin;\n"
+            "const lang_copy: AttrObject = .lang_copy'builtin;\n"
+            "^lang_linear\n"
             "pub trait Linear {}\n"
+            "^lang_once\n"
             "pub trait Once :- Linear {}\n"
             "impl Once for T where T {}\n"
+            "^lang_drop\n"
             "pub trait Drop {\n"
             "    fn drop(*self);\n"
             "}\n"
+            "^lang_clone\n"
             "pub trait Clone :- Once {\n"
             "    spec fn clone_view(*self) -> MemoryView {\n"
             "        empty_view()\n"
             "    }\n"
             "    fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;\n"
             "}\n"
+            "^lang_copy\n"
             "pub trait Copy :- Clone {}\n"
             "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for i32 {}\n"

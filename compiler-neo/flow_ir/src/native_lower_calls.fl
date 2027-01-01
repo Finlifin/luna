@@ -993,8 +993,7 @@ impl:calls FlowLowerer {
     }
 
     fn error_return_term(*self) -> TermId {
-        return self.fn_ret_term.* while self.lexical_return_channel().is_none();
-        effective_return_term(self.fc.*.pool, self.unit.*)
+        self.fn_ret_term.*
     }
 
     fn emit_propagate_error_exit(
@@ -2052,7 +2051,9 @@ impl:calls FlowLowerer {
                 let g_rid = child.ref.alloc_child_region(crid, .gamma);
                 let g_skip = child.ref.alloc_child_region(crid, .gamma);
                 let gv = child.ref.lower_inst(g_rid, g_inst)!;
-                child.ref.emit_mem_store(g_rid, arm_ok_slot, gv, child.ty_u64, 0i32, false, span, g_inst);
+                let gv_u64 =
+                    child.ref.emit_scalar_conv(g_rid, FlowScalarConvKind.identity, child.ty_u64, gv, span, g_inst);
+                child.ref.emit_mem_store(g_rid, arm_ok_slot, gv_u64, child.ty_u64, 0i32, false, span, g_inst);
                 let _ = child.ref.emit_gamma_branch(crid, still_ok, g_rid, g_skip, true, span, g_inst)!;
             }
 
@@ -2928,7 +2929,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr void {
-        let term = effective_return_term(self.fc.*.pool, self.unit.*);
+        let term = self.fn_ret_term.*;
         let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(LoweringErr.InvalidLowering)!;
         -- The owner reads a private Flow result slot after the marker.
         -- Keep the full ABI tag and payload, just as for a propagated

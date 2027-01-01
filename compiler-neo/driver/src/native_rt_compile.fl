@@ -80,6 +80,18 @@ fn needs_any_sym_in(fc: *Fcu, rt_idx: *RtSymIndex, names: Slice<str>) -> bool {
     false
 }
 
+fn is_known_rt_sym(name: str) -> bool {
+    let arith = SOFT_ARITH_SYMS;
+    for i in 0usize..arith.len() {
+        return true while arith[i].* == name;
+    }
+    let math = SOFT_MATH_SYMS;
+    for i in 0usize..math.len() {
+        return true while math[i].* == name;
+    }
+    false
+}
+
 fn remap_rt_sym(
     dst_fc: *Fcu,
     src_fc: *Fcu,
@@ -94,6 +106,12 @@ fn remap_rt_sym(
     {
         let prefixed = std.fmt.format("{}{}", rodata_prefix, raw);
         return intern_rt_sym(dst_fc, prefixed.as_str());
+    }
+    if raw.split_once("__fl_") is pair? do {
+        let (base, _) = pair;
+        if is_known_rt_sym(base) {
+            return intern_rt_sym(dst_fc, base);
+        }
     }
     intern_rt_sym(dst_fc, raw)
 }

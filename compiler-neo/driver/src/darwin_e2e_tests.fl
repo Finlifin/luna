@@ -221,6 +221,7 @@ fn build_darwin_binary(
     drv.set_overlay(src_path.as_str(), source).unwrap();
     let req = SemanticRequest {
         path: src_path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
         output: out_path,
     }
     let reply = drv.execute_semantic(.build_cmd(.native_object), req) match {
@@ -357,7 +358,7 @@ test darwin_macho64_e2e_arm64_and_x86_64_tpde_and_max_opt {
 test darwin_macho64_e2e_pulls_darwin_rt_stubs_for_arm64_and_x86_64 {
     let source =
         "^attrs.abi(.c)\n"
-        "fn flurry_sys_write(fd: i32, ptr: *u8, len: usize) -> isize where outcomes read(ptr) and system();\n"
+        "fn flurry_sys_write(fd: i32, ptr: *u8, len: usize) -> isize where outcomes read(ptr'refcell) and system();\n"
         "^attrs.abi(.c)\n"
         "fn flurry_runtime_abort() -> NoReturn;\n"
         "pub fn main() -> i32 {\n"
