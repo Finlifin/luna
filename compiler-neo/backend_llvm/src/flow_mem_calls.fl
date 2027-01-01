@@ -1576,12 +1576,7 @@ impl:mem_calls FlowFnState {
                         } else if is_platform {
                             param_tys.push(self.platform_arg_type(arg_fvs[i].*, raw_args[i].*)!);
                         } else {
-                            let t = raw_args[i].*.ty();
-                            if t.is_pointer() {
-                                param_tys.push(self.ptr_ty());
-                            } else {
-                                param_tys.push(self.i64_ty()!);
-                            }
+                            param_tys.push(self.i64_ty()!);
                         }
                     }
                     if ret_ty is rt? do {
@@ -1611,12 +1606,7 @@ impl:mem_calls FlowFnState {
                     } else if is_platform {
                         self.platform_arg_type(arg_fvs[i].*, raw_args[i].*)!
                     } else {
-                        let t = raw_args[i].*.ty();
-                        if t.is_pointer() {
-                            self.ptr_ty()
-                        } else {
-                            self.i64_ty()!
-                        }
+                        self.i64_ty()!
                     }
                     let arg_v = raw_args[i].*;
                     let prepared = if arg_v.ty().is_vector() and not expected_ty.is_vector() {

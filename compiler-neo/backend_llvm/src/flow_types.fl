@@ -151,9 +151,9 @@ pub fn flow_param_type(
                                 if t == TermId.ty_f64 {
                                     return ctx.floating(.double);
                                 }
-                            }
-                            if is_pointer_like_term(pool, ty.term()) or is_int128_ty(ty) {
-                                return ctx.pointer();
+                                if is_pointer_like_term(pool, t) or is_int128_ty(ty) {
+                                    return ctx.pointer();
+                                }
                             }
                         }
                     }
