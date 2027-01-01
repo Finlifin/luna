@@ -154,11 +154,127 @@ fn format_static_decl_sym(fc: *Fcu, ordinal: usize, is_mutable: bool) -> !Loweri
     }
 }
 
+fn eval_rodata_const_term(
+    pool: *SemanticPool,
+    u: *IirUnit,
+    inst: IirInstId,
+    ty: TermId,
+    depth: u32,
+) -> ?TermId {
+    return null while depth > 64u32;
+    let view = IirInstView<.unit = u> { id: inst }
+    view match {
+        .unit_op => pool.alloc_term(RawTermTag.val_unit, 0u32),
+        .lit_bool(b) => pool.alloc_term(RawTermTag.val_bool, b.select(1u32, 0u32)),
+        .lit_char(c) => pool.alloc_term(RawTermTag.val_char, c),
+        .lit_f16(x) => pool.alloc_term(RawTermTag.val_f16, x.as(u32)),
+        .lit_bf16(x) => pool.alloc_term(RawTermTag.val_bf16, x.as(u32)),
+        .lit_f32(x) => pool.alloc_term(RawTermTag.val_f32, x.as(u32)),
+        .lit_f64(x) => {
+            let words = [x'bitvec[0..32].as(u32), x'bitvec[32..64].as(u32)];
+            pool.intern(RawTermTag.val_f64, 0u32, words.as_slice())
+        },
+        .lit_u64(x) =>
+            if x < 0x8000_0000u64 {
+                pool.alloc_term(RawTermTag.val_int, x.as(u32))
+            } else {
+                let words = [2u32, x'bitvec[0..32].as(u32), x'bitvec[32..64].as(u32)];
+                pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+            },
+        .lit_i64(x) =>
+            if x >= -2147483648i64 and x <= 2147483647i64 {
+                pool.alloc_term(RawTermTag.val_int, x'bitvec[0..32].as(u32))
+            } else if x >= 0i64 {
+                let uval = x'bitvec.as(u64);
+                let words = [2u32, uval'bitvec[0..32].as(u32), uval'bitvec[32..64].as(u32)];
+                pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+            } else {
+                let mag = 0u64.wrapping_sub(x'bitvec.as(u64));
+                let words = [0x8000_0002u32, mag'bitvec[0..32].as(u32), mag'bitvec[32..64].as(u32)];
+                pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+            },
+        .lit_str(s) => pool.alloc_term(RawTermTag.val_str, s.raw_u32()),
+        .lit_sym(s) => pool.alloc_term(RawTermTag.val_symbol, s.raw_u32()),
+        .lit_term(t) => t,
+        .return_op(v) =>
+            if v is expr? do {
+                eval_rodata_const_term(pool, u, expr, ty, depth + 1u32)
+            } else {
+                pool.alloc_term(RawTermTag.val_unit, 0u32)
+            },
+        .block(b) =>
+            if b.has_result and b.statements.len() == 1usize {
+                let only = u.input(b.statements, 0usize)?;
+                eval_rodata_const_term(pool, u, only, ty, depth + 1u32)
+            } else {
+                null
+            },
+        .unsafe_scope(inner) => eval_rodata_const_term(pool, u, inner, ty, depth + 1u32),
+        .unary_conv(c) =>
+            if c.kind == 0u32 or c.kind == 1u32 or c.kind == 3u32 {
+                let src_ty = u.ty_of(c.source)?;
+                eval_rodata_const_term(pool, u, c.source, src_ty.term(), depth + 1u32)
+            } else {
+                null
+            },
+        .optional_absent => pool.alloc_term(RawTermTag.val_opt_none, 0u32),
+        .optional_present(inner) => {
+            let child_ty = u.ty_of(inner)?;
+            let val = eval_rodata_const_term(pool, u, inner, child_ty.term(), depth + 1u32)?;
+            let words = [ty.raw_u32(), val.raw_u32()];
+            pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice())
+        },
+        .variant_unit(c) or .variant_value(c) => {
+            let code = u.extra_slice().get(c.shape.start_usize() + 1usize)?;
+            var words = Vec<u32>.with_capacity(3usize + c.fields.len());
+            words.push(ty.raw_u32());
+            words.push(code);
+            words.push(c.fields.len().as(u32));
+            for i in 0usize..c.fields.len() {
+                let child = u.input(c.fields, i)?;
+                let c_ty = u.ty_of(child)?;
+                let val = eval_rodata_const_term(pool, u, child, c_ty.term(), depth + 1u32)?;
+                words.push(val.raw_u32());
+            }
+            pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        },
+        .record_value(c) => {
+            var words = Vec<u32>.with_capacity(3usize + c.fields.len());
+            words.push(ty.raw_u32());
+            words.push(u32.MAX);
+            words.push(c.fields.len().as(u32));
+            for i in 0usize..c.fields.len() {
+                let child = u.input(c.fields, i)?;
+                let c_ty = u.ty_of(child)?;
+                let val = eval_rodata_const_term(pool, u, child, c_ty.term(), depth + 1u32)?;
+                words.push(val.raw_u32());
+            }
+            pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        },
+        .tuple_value(fields) or .array_value(fields) => {
+            var words = Vec<u32>.with_capacity(3usize + fields.len());
+            words.push(ty.raw_u32());
+            words.push(u32.MAX);
+            words.push(fields.len().as(u32));
+            for i in 0usize..fields.len() {
+                let child = u.input(fields, i)?;
+                let c_ty = u.ty_of(child)?;
+                let val = eval_rodata_const_term(pool, u, child, c_ty.term(), depth + 1u32)?;
+                words.push(val.raw_u32());
+            }
+            pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        },
+        _ => null,
+    }
+}
+
 struct FrozenCollector {
     table: RodataTable,
     fc: *Fcu,
+    units: Slice<IirUnit>,
     info: *CodegenInfo,
     layouts: *PoolLayoutWorld,
+    current_decl: ?DeclId = null,
 }
 
 struct FrozenImageEncoder {
@@ -234,6 +350,43 @@ impl RodataTable {
 }
 
 impl FrozenCollector {
+    fn fallback_decl(*self) -> DeclId {
+        if self.current_decl.* is d? do {
+            return d;
+        }
+        if self.units.*.len() > 0usize {
+            return self.units.*[0usize].key.decl.*;
+        }
+        DeclId.new(0u32).unwrap()
+    }
+
+    fn fail(*self, decl: ?DeclId, detail: str) -> LoweringErr {
+        let target = decl.unwrap_or(self.fallback_decl());
+        luna_fcu.report_codegen_failure(self.fc.*, target, "rodata collection", detail);
+        LoweringErr.InvalidLowering
+    }
+
+    fn resolve_custom_option_null(*self, inner: TermId) -> ?TermId {
+        let info = self.info.*;
+        for i in 0usize..info.option_cases.len() {
+            let row = info.option_cases.get(i).unwrap();
+            continue while row.subject != inner or row.caller.is_some() or row.env_count != 0u16;
+            if row.null_image is img? do {
+                return img;
+            }
+            for ui in 0usize..self.units.*.len() {
+                let u = self.units.*[ui];
+                continue while u.physical_key.* != row.make_null;
+                if u.root.* is root? do {
+                    if eval_rodata_const_term(self.fc.*.pool, u, root, inner, 0u32) is frozen? do {
+                        return frozen;
+                    }
+                }
+            }
+        }
+        null
+    }
+
     -- Build the bounded truth table before parallel lowering. Use the
     -- checked encoding itself, including non-contiguous masks and ranges.
     -- Missing codes retain the full u32 invalid discriminant.
@@ -250,8 +403,15 @@ impl FrozenCollector {
             for _ in 0usize..size {
                 words.push(u32.MAX);
             }
+            let decl_id: ?DeclId = if i < self.info.*.selected.len() {
+                self.info.*.selected.get(i)
+            } else {
+                DeclId.new(i.as(u32))
+            }
             for k in 0usize..count {
-                let leaf = repr.leaf(self.fc.*.pool, k).ok_or(LoweringErr.InvalidLowering)!;
+                let leaf? = repr.leaf(self.fc.*.pool, k) else {
+                    return error self.fail(decl_id, "missing enum encoding leaf while building tag table");
+                }
                 for raw in 0usize..size {
                     if leaf.accepts(raw.as(u128)) {
                         words.set(raw, k.as(u32));
@@ -296,13 +456,15 @@ impl FrozenCollector {
         *self,
         decl: DeclId,
         pointee_ty: TermId,
-        source_unit: ?*IirUnit,
+        source_unit_idx: ?usize,
         is_mutable: bool,
         source_inst: ?IirInstId,
     ) -> !LoweringErr SymId {
         if self.table.lookup_static_sym(decl) is existing? do {
             return existing;
         }
+        let prev_decl = self.current_decl.*;
+        self.current_decl.* = decl;
         let effective_ty = if self.info.*.declaration(decl) is row? do {
             row.signature.unwrap_or(pointee_ty)
         } else {
@@ -349,6 +511,7 @@ impl FrozenCollector {
                         is_mutable: true,
                     },
                 );
+            self.current_decl.* = prev_decl;
             return sym;
         }
 
@@ -362,8 +525,9 @@ impl FrozenCollector {
             }
         }
         if not encoded {
-            if source_unit is su? do {
+            if source_unit_idx is ui? do {
                 if source_inst is child? do {
+                    let su = enc.col.units.*[ui];
                     let view = IirInstView<.unit = su> { id: child }
                     let width_bits = raw_sz * 8u32;
                     view match {
@@ -401,6 +565,7 @@ impl FrozenCollector {
                 .table
                 .intern_ro_blob(self.fc.*, "__flurry_const_", out_bytes, out_relocs, raw_align.max(8u32))!;
         self.table.static_syms.push((decl, ro_sym));
+        self.current_decl.* = prev_decl;
         ro_sym
     }
 
@@ -514,7 +679,9 @@ impl FrozenImageEncoder {
         } else {
             false
         }
-        let stride = sequence_stride(self.col.*.layouts.*, self.col.*.fc.*, self.col.*.info.*, core)!;
+        let stride = sequence_stride(self.col.*.layouts.*, self.col.*.fc.*, self.col.*.info.*, core)! {
+            _ => return error self.col.*.fail(null, "failed to compute sequence stride for frozen aggregate"),
+        }
         let elem_layout: ?luna_pool.TypeLayout = self.col.*.layouts.*.layout_of(core) match {
             layout! => layout,
             error _ => null,
@@ -545,15 +712,19 @@ impl FrozenImageEncoder {
             }
             if packed {
                 let width = self.col.*.layouts.*.try_bit_width(field_ty)! {
-                    _ => return error LoweringErr.InvalidLowering,
+                    _ =>
+                        return error self.col.*.fail(null, "missing bit width for packed field in frozen image"),
                 }
                 continue while width == 0u32;
-                return error LoweringErr.InvalidLowering while offset + width.as(u64)
-                    > (u32.MAX - base).as(u64);
+                if offset + width.as(u64) > (u32.MAX - base).as(u64) {
+                    return error self.col.*.fail(null, "packed field bit offset overflow in frozen image");
+                }
                 self.encode_image(child, field_ty, base + offset.as(u32), depth + 1u32, .bits = width)!;
                 continue;
             }
-            return error LoweringErr.InvalidLowering while offset > (u32.MAX - base).as(u64) / 8u64;
+            if offset > (u32.MAX - base).as(u64) / 8u64 {
+                return error self.col.*.fail(null, "field byte offset overflow in frozen image");
+            }
             let shift_bits = offset.as(u32) * 8u32;
             self.encode_image(child, field_ty, base + shift_bits, depth + 1u32)!;
         }
@@ -567,8 +738,12 @@ impl FrozenImageEncoder {
         depth: u32,
         .bits: ?u32 = null,
     ) -> !LoweringErr void {
-        return error LoweringErr.InvalidLowering while depth > 256u32
-            or not self.col.*.fc.*.pool.contains(term);
+        if depth > 256u32 or not self.col.*.fc.*.pool.contains(term) {
+            return error self
+                .col
+                .*
+                .fail(null, "frozen image depth limit exceeded or invalid constant term");
+        }
         let tag = self.col.*.fc.*.pool.tag_of(term);
         let data = self.col.*.fc.*.pool.data_of(term);
         let (ty_bytes, _) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);
@@ -689,9 +864,19 @@ impl FrozenImageEncoder {
                             let sentinel = inner_layout.niche match {
                                 .bool_niche => 2u64,
                                 .u32_max => u32.MAX.as(u64),
-                                -- A custom constructor can choose any sentinel.
-                                -- An immutable image cannot call it at load time.
-                                .option_case_custom => return error LoweringErr.InvalidLowering,
+                                .option_case_custom => {
+                                    if self.col.*.resolve_custom_option_null(inner) is img? do {
+                                        self.encode_image(img, inner, bit_at, depth + 1u32)!;
+                                        return;
+                                    }
+                                    return error self
+                                        .col
+                                        .*
+                                        .fail(
+                                            null,
+                                            "non-constant custom OptionCase null representation cannot be encoded in rodata",
+                                        );
+                                },
                                 _ => 0u64,
                             }
                             write_le_bits(self.bytes, bit_at, width_bits.max(8u32), sentinel);
@@ -711,10 +896,24 @@ impl FrozenImageEncoder {
                 }
             },
             .runtime_global_val => {
-                let decl = DeclId.new(data).ok_or(LoweringErr.InvalidLowering)!;
-                let row = self.col.*.info.*.declaration(decl).ok_or(LoweringErr.InvalidLowering)!;
-                return error LoweringErr.InvalidLowering while row.signature != ty;
-                let value = row.value.ok_or(LoweringErr.InvalidLowering)!;
+                let decl? = DeclId.new(data) else {
+                    return error self.col.*.fail(null, "invalid global declaration id in frozen image");
+                }
+                let row? = self.col.*.info.*.declaration(decl) else {
+                    return error self
+                        .col
+                        .*
+                        .fail(decl, "missing declaration metadata for runtime global value");
+                }
+                if row.signature != ty {
+                    return error self
+                        .col
+                        .*
+                        .fail(decl, "type mismatch while encoding runtime global value");
+                }
+                let value? = row.value else {
+                    return error self.col.*.fail(decl, "missing initializer value for runtime global");
+                }
                 self.encode_image(value, ty, bit_at, depth + 1u32, .bits = bits)!;
             },
             .runtime_global_addr => {
@@ -844,12 +1043,19 @@ impl RodataTable {
     where
         requires separated(fc, union_view(info, layouts)) and separated(info, layouts),
     {
-        var col = FrozenCollector { table: Self.new(), fc: fc, info: info, layouts: layouts }
+        var col = FrozenCollector {
+            table: Self.new(),
+            fc: fc,
+            units: units,
+            info: info,
+            layouts: layouts,
+        }
         if tag_tables {
             col.ref.collect_tag_tables()!;
         }
         for ui in 0usize..units.len() {
             let u = units[ui];
+            col.current_decl = u.key.decl.*;
             for si in 0usize..u.statics.len() {
                 let sdecl = u.statics.get(si).unwrap();
                 let sty = if info.declaration(sdecl) is row? do {
@@ -876,10 +1082,19 @@ impl RodataTable {
             -- Match decisions consume pattern constants without a literal
             -- instruction. Freeze them before workers lower comparisons.
             for i in 0usize..u.pattern_count() {
-                let pat = PatId.from_index(i).ok_or(LoweringErr.InvalidLowering)!;
-                continue while u.pattern_op(pat).ok_or(LoweringErr.InvalidLowering)! != RawPatOp.lit_term;
-                let raw = u.pattern_data(pat).ok_or(LoweringErr.InvalidLowering)!;
-                let term = TermId.from_raw(raw'bitvec[0..32].as(u32)).ok_or(LoweringErr.InvalidLowering)!;
+                let pat? = PatId.from_index(i) else {
+                    return error col.ref.fail(u.key.decl.*, "invalid pattern index in IIR unit");
+                }
+                let pop? = u.pattern_op(pat) else {
+                    return error col.ref.fail(u.key.decl.*, "missing pattern opcode in IIR unit");
+                }
+                continue while pop != RawPatOp.lit_term;
+                let raw? = u.pattern_data(pat) else {
+                    return error col.ref.fail(u.key.decl.*, "missing pattern constant payload in IIR unit");
+                }
+                let term? = TermId.from_raw(raw'bitvec[0..32].as(u32)) else {
+                    return error col.ref.fail(u.key.decl.*, "invalid pattern constant term in IIR unit");
+                }
                 col.ref.intern_term_strings(term, 0u32)!;
             }
             for i in 0usize..u.inst_count() {
@@ -914,7 +1129,7 @@ impl RodataTable {
                         let view = IirInstView<.unit = u> { id: iid }
                         if view is .const_addr(ca) do {
                             let pointee = u.ty_of(ca.value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
-                            let _ = col.ref.intern_static_decl(ca.decl, pointee, u, false, ca.value)!;
+                            let _ = col.ref.intern_static_decl(ca.decl, pointee, ui, false, ca.value)!;
                         }
                     },
                     _ => {},

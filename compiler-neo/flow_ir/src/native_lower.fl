@@ -824,7 +824,7 @@ fn unit_uses_ctx_intrinsics(u: *IirUnit) -> bool {
 -- context-dependent continuation/evidence intrinsic (`resume_raw`, `abort_raw`,
 -- `ev_capture_slice`, `ev_swap_ancestor`).
 pub fn unit_takes_exec_ctx(pool: *SemanticPool, u: *IirUnit) -> bool {
-    return false while u.link_attrs.call_conv.* matches .c_abi or .sysv64;
+    return false while not (u.link_attrs.call_conv.* matches .flurry_fast or .cold_cc);
     return true while u.effect_row.*.term() != TermId.val_empty_effect_row;
     for p in 0usize..u.params.len() {
         return true while term_carries_continuation(pool, u.params[p].ty.*.term(), 0u32);

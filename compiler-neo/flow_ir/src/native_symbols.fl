@@ -77,7 +77,17 @@ impl SymSet {
     }
 }
 
-fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
+fn is_extern_c_abi(abi: ?SymId, abis: Slice<?SymId>) -> bool {
+    let sym? = abi else { return false; }
+    for i in 0usize..abis.len() {
+        if abis[i].* is candidate? do {
+            return true while candidate == sym;
+        }
+    }
+    false
+}
+
+fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abis: Slice<?SymId>) -> bool {
     if fc.decls.source(d) is src? do {
         return false while src.owner.item_tag != .fn_decl or src.owner.body.is_some();
     } else {
@@ -93,7 +103,7 @@ fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
     let meta = fc.metadata(d)! {
         _ => return false,
     }
-    return false while meta.abi != abi_c or meta.is_static or meta.is_module;
+    return false while not is_extern_c_abi(meta.abi, abis) or meta.is_static or meta.is_module;
     let sig = fc.signature(d)! {
         _ => return false,
     }
@@ -107,16 +117,31 @@ fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
 pub fn resolve_extern_c_imports(fc: *Fcu, names: *SymSet) -> SymSet {
     var found = SymSet.with_capacity(8usize);
     return found while names.len.* == 0usize;
-    let abi_c? = fc.strings.lookup("c") else { return found; }
+    let abis = [
+        fc.strings.lookup("c"),
+        fc.strings.lookup("C"),
+        fc.strings.lookup("system"),
+        fc.strings.lookup("sysv64"),
+        fc.strings.lookup("win64"),
+        fc.strings.lookup("stdcall"),
+    ];
+    var any_abi = false;
+    for i in 0usize..abis.len() {
+        if abis[i].*.is_some() {
+            any_abi = true;
+            break;
+        }
+    }
+    return found while not any_abi;
     let total = fc.decls.first_local().as(usize) + fc.decls.len();
     for raw in 0usize..total {
         let d? = DeclId.new(raw.as(u32)) else { continue; }
         let meta = fc.metadata(d)! {
             _ => continue,
         }
-        continue while meta.abi != abi_c or meta.is_static or meta.is_module;
+        continue while not is_extern_c_abi(meta.abi, abis.as_slice()) or meta.is_static or meta.is_module;
         continue while not names.contains(meta.name) or found.contains(meta.name);
-        if decl_is_bodyless_extern_c_fn(fc, d, abi_c) {
+        if decl_is_bodyless_extern_c_fn(fc, d, abis.as_slice()) {
             found.insert(meta.name);
             break while found.len == names.len.*;
         }

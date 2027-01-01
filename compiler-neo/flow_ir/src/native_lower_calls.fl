@@ -571,6 +571,35 @@ impl:calls FlowLowerer {
             let binding = self.bindings_in_scope.get(self.bindings_in_scope.len() - 1usize).unwrap();
             args.push(binding.frame);
         }
+        let is_c_variadic = self.fc.*.metadata(c.target) match {
+            meta! => meta.c_variadic,
+            error _ => false,
+        }
+        if is_c_variadic {
+            let fixed_opt: ?u32 = self.fc.*.signature(c.target) match {
+                sig_opt! => if sig_opt is sig? do {
+                    self.fc.*.pool.variadic_arity(unwrap_callable_term(self.fc.*.pool, sig.term()))
+                } else {
+                    null
+                },
+                error _ => null,
+            }
+            if fixed_opt is fixed_n? do {
+                if TypeId.from_term(self.fc.*.pool, TermId.ty_f64) is ty_f64? do {
+                    let fixed_count = fixed_n.as(usize);
+                    for ai in fixed_count..args.len() {
+                        let arg_val = args.get(ai).unwrap();
+                        if self.graph.value_type(arg_val) is aty? do {
+                            if aty.term() == TermId.ty_f32 {
+                                let promoted =
+                                    self.emit_scalar_conv(rid, .f32_to_f64, ty_f64, arg_val, span, inst);
+                                args.set(ai, promoted);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             args.push(ctx);
@@ -584,6 +613,7 @@ impl:calls FlowLowerer {
         }
         let val_ty =
             TypeId.from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, ty.term())).unwrap_or(ty);
+        let call_abi = if is_c_variadic { FlowCallAbi.platform } else { callee_abi(self.unit.*, inst) }
         self
             .emit_apply_direct(
                 rid,
@@ -592,7 +622,7 @@ impl:calls FlowLowerer {
                 args.as_slice(),
                 span,
                 inst,
-                .abi = callee_abi(self.unit.*, inst),
+                .abi = call_abi,
             )
     }
 
@@ -641,7 +671,7 @@ impl:calls FlowLowerer {
             (self.lower_inst(rid, ind.callee)!, null)
         }
 
-        let call_args = if self.unit.*.indirect_call(ind) is inv? do {
+        var call_args = if self.unit.*.indirect_call(ind) is inv? do {
             self.lower_invocation_args(rid, inv, span, inst)!
         } else {
             var flat = Vec<FlowValId>.with_capacity(ind.arguments.len());
@@ -651,6 +681,21 @@ impl:calls FlowLowerer {
                 self.clear_move_flag(rid, child, span, inst);
             }
             flat
+        }
+        if self.fc.*.pool.variadic_arity(callee_core) is fixed_n? do {
+            if TypeId.from_term(self.fc.*.pool, TermId.ty_f64) is ty_f64? do {
+                let fixed_count = fixed_n.as(usize);
+                for ai in fixed_count..call_args.len() {
+                    let arg_val = call_args.get(ai).unwrap();
+                    if self.graph.value_type(arg_val) is aty? do {
+                        if aty.term() == TermId.ty_f32 {
+                            let promoted =
+                                self.emit_scalar_conv(rid, .f32_to_f64, ty_f64, arg_val, span, inst);
+                            call_args.set(ai, promoted);
+                        }
+                    }
+                }
+            }
         }
         let val_term = unwrap_effect_term(self.fc.*.pool, ty.term());
         let val_ty = TypeId.from_term(self.fc.*.pool, val_term).unwrap_or(ty);
