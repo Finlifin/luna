@@ -3550,8 +3550,27 @@ impl:calls FlowLowerer {
         val: FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
-    ) {
+    ) -> !LoweringErr void {
         return while self.drop_cells.is_empty();
+        if self.active_loop_guard_slot_for(inst) is active_slot? do {
+            let active_v = self.emit_mem_load(rid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+            let do_rid = self.alloc_child_region(rid, .gamma);
+            let skip_rid = self.alloc_child_region(rid, .gamma);
+            self.track_drop_lifecycle_inner(do_rid, inst, val, ty, span);
+            let _ = self.emit_gamma_branch(rid, active_v, do_rid, skip_rid, true, span, inst)!;
+            return;
+        }
+        self.track_drop_lifecycle_inner(rid, inst, val, ty, span);
+    }
+
+    fn track_drop_lifecycle_inner(
+        *self,
+        rid: FlowRegionId,
+        inst: IirInstId,
+        val: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+    ) {
         var saved = false;
         var suppress_source_clear = false;
         var one_v: ?FlowValId = null;

@@ -1452,7 +1452,7 @@ impl:exprs FlowLowerer {
                 self.check_direct_return(rid, ctx, span, inst)!;
             }
         }
-        self.track_drop_lifecycle(rid, inst, res, ty, span);
+        self.track_drop_lifecycle(rid, inst, res, ty, span)!;
         res
     }
 }
