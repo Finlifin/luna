@@ -1,0 +1,421 @@
+{-
+    `luna_backend_llvm.flow_module` — Module-level `FlowLlvmCgu -> LLVM Module`
+    emission: 2-pass `RodataTable` with relocation-aware packed constant
+    initializers, continuation & evidence runtimes, function pre-declaration
+    with inline/cold/target attributes, function lowering, and C `main` wrapper.
+-}
+use backend.LlvmBackendErr;
+use flow_types.{
+    FlowFnAbiInfo,
+    FlowLlvmCgu,
+    FlowLlvmUnit,
+    FlowRodataView,
+    flow_fn_type,
+    has_theta_loop,
+    map_llvm_err,
+}
+use luna_flow_ir.InlineHint;
+use luna_flow_ir.native_rodata.{DataRelocEntry, RodataEntry}
+use luna_iir.CodegenConfig;
+use std.prelude.*;
+
+fn host_arch_matches_target(ctx: *llvm_kit.Context, target: luna_base.TargetSpec) -> bool {
+    let msg = ctx.default_triple();
+    let triple = msg.as_str() match {
+        s! => s,
+        error _ => return false,
+    }
+    target.arch match {
+        .x86_64 => triple.starts_with("x86_64") or triple.starts_with("amd64"),
+        .aarch64 => triple.starts_with("aarch64") or triple.starts_with("arm64"),
+        .riscv64 => triple.starts_with("riscv64"),
+        .x86 => triple.starts_with("i386") or triple.starts_with("i686"),
+        _ => false,
+    }
+}
+
+fn attach_target_attrs(ctx: *llvm_kit.Context, cfg: *CodegenConfig, f: llvm_kit.Function) -> !LlvmBackendErr void {
+    let cpu = cfg.target_cpu.*;
+    let features = cfg.target_features.*;
+    if cpu == "native" {
+        if host_arch_matches_target(ctx, cfg.target.*) {
+            let host_cpu = ctx.host_cpu_name();
+            let name = host_cpu.as_str()! {
+                e => return error map_llvm_err(e),
+            }
+            if not name.is_empty() {
+                f.string_attribute("target-cpu", name)! {
+                    e => return error map_llvm_err(e),
+                }
+            }
+            if features.is_empty() {
+                let host_features = ctx.host_cpu_features();
+                let text = host_features.as_str()! {
+                    e => return error map_llvm_err(e),
+                }
+                if not text.is_empty() {
+                    f.string_attribute("target-features", text)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            }
+        }
+    } else if not cpu.is_empty() {
+        f.string_attribute("target-cpu", cpu)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if not features.is_empty() {
+        f.string_attribute("target-features", features)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+}
+
+fn sort_relocs(relocs: Slice<DataRelocEntry>) -> Vec<DataRelocEntry> {
+    var out = Vec<DataRelocEntry>.with_capacity(relocs.len());
+    out.extend_from_slice(relocs);
+    for i in 1usize..out.len() {
+        var j = i;
+        while j > 0usize and out.get(j - 1usize).unwrap().byte_off > out.get(j).unwrap().byte_off {
+            let tmp = out.get(j - 1usize).unwrap();
+            out.set(j - 1usize, out.get(j).unwrap());
+            out.set(j, tmp);
+            j -= 1usize;
+        }
+    }
+    out
+}
+
+fn rodata_entry_type(
+    ctx: *llvm_kit.Context,
+    entry: *RodataEntry,
+    ptr_bytes: usize,
+) -> &ctx !LlvmBackendErr llvm_kit.Type {
+    let i8_t = ctx.integer(8u32)! {
+        e => return error map_llvm_err(e),
+    }
+    let bytes_len = entry.bytes.len();
+    if entry.relocs.is_empty() {
+        return ctx.array(i8_t, bytes_len.as(u64))! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    let sorted = sort_relocs(entry.relocs.as_slice());
+    let ptr_t = ctx.pointer();
+    var field_tys = Vec<llvm_kit.Type>.new();
+    var cursor = 0usize;
+    for ri in 0usize..sorted.len() {
+        let r = sorted.get(ri).unwrap();
+        let off = r.byte_off.as(usize);
+        continue while off < cursor or off + ptr_bytes > bytes_len;
+        if off > cursor {
+            field_tys.push(
+                ctx.array(i8_t, (off - cursor).as(u64))! {
+                    e => return error map_llvm_err(e),
+                },
+            );
+        }
+        field_tys.push(ptr_t);
+        cursor = off + ptr_bytes;
+    }
+    if cursor < bytes_len {
+        field_tys.push(
+            ctx.array(i8_t, (bytes_len - cursor).as(u64))! {
+                e => return error map_llvm_err(e),
+            },
+        );
+    }
+    ctx.packed_structure(field_tys.as_slice())! {
+        e => return error map_llvm_err(e),
+    }
+}
+
+fn resolve_module_reloc_ptr(
+    ctx: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    name: str,
+) -> &(ctx, module) !LlvmBackendErr llvm_kit.Value {
+    if module.find_function(name) is func? do {
+        return module.function_value(func)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if module.find_global(name) is glob? do {
+        return module.global_value(glob)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    let i8_t = ctx.integer(8u32)! {
+        e => return error map_llvm_err(e),
+    }
+    let ext = module.declare_global(i8_t, name)! {
+        e => return error map_llvm_err(e),
+    }
+    module.global_value(ext)! {
+        e => return error map_llvm_err(e),
+    }
+}
+
+fn emit_rodata_table(
+    ctx: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    rodata_view: *FlowRodataView,
+) -> !LlvmBackendErr void {
+    let table = rodata_view.rodata.*;
+    let strings = rodata_view.strings.*;
+    let ptr_bytes = (rodata_view.target.pointer_bits.* / 8u8).as(usize).max(8usize);
+    let n = table.entries.len();
+
+    -- Pass 1: declare all rodata globals with exact types so forward/mutual relocs resolve cleanly.
+    var globals = Vec<?llvm_kit.Global>.with_capacity(n);
+    for i in 0usize..n {
+        let entry = table.entries[i];
+        let name? = strings.get(entry.sym.*) else {
+            globals.push(null);
+            continue;
+        }
+        let ty = rodata_entry_type(ctx, entry, ptr_bytes)!;
+        let g = module.declare_global(ty, name, .readonly = not entry.is_mutable.*)! {
+            e => return error map_llvm_err(e),
+        }
+        var align = entry.align_bytes.*.max(1u32);
+        if rodata_view.placements.* is pmap? do {
+            if pmap.get(entry.sym.*) is pl? do {
+                if pl.alignment > align {
+                    align = pl.alignment;
+                }
+                if pl.section is sec_sym? do {
+                    if strings.get(sec_sym) is sec_name? do {
+                        if not sec_name.is_empty() {
+                            g.section(sec_name)! {
+                                e => return error map_llvm_err(e),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if not align.as(usize).is_power_of_two() {
+            var p2 = 1u32;
+            while p2 < align and p2 < 4096u32 {
+                p2 *= 2u32;
+            }
+            align = p2;
+        }
+        g.alignment(align)! {
+            e => return error map_llvm_err(e),
+        }
+        globals.push(g);
+    }
+
+    -- Pass 2: build constant initializers (including relocation pointers) and attach to each global.
+    for i in 0usize..n {
+        let g? = globals.get(i).unwrap() else { continue; }
+        let entry = table.entries[i];
+        let bytes = entry.bytes.as_slice();
+        if entry.relocs.is_empty() {
+            let init = module.constant_bytes(bytes);
+            g.set_initializer(init)! {
+                e => return error map_llvm_err(e),
+            }
+            continue;
+        }
+        let sorted = sort_relocs(entry.relocs.as_slice());
+        var pieces = Vec<llvm_kit.Value>.new();
+        var cursor = 0usize;
+        for ri in 0usize..sorted.len() {
+            let r = sorted.get(ri).unwrap();
+            let off = r.byte_off.as(usize);
+            continue while off < cursor or off + ptr_bytes > bytes.len();
+            if off > cursor {
+                pieces.push(module.constant_bytes(bytes.slice(cursor, off).unwrap()));
+            }
+            let target_name = strings.get(r.target_sym).unwrap_or("");
+            let ptr_val = if target_name.is_empty() {
+                module.zero(ctx.pointer())! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                resolve_module_reloc_ptr(ctx, module, target_name)!
+            }
+            pieces.push(ptr_val);
+            cursor = off + ptr_bytes;
+        }
+        if cursor < bytes.len() {
+            pieces.push(module.constant_bytes(bytes.slice(cursor, bytes.len()).unwrap()));
+        }
+        let init = module.constant_struct(pieces.as_slice(), .packed = true)! {
+            e => return error map_llvm_err(e),
+        }
+        g.set_initializer(init)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+}
+
+fn emit_entry_main_wrapper(
+    ctx: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    entry_name: str,
+    entry_returns_i32: bool,
+    cfg: *CodegenConfig,
+) -> !LlvmBackendErr void {
+    return while entry_name == "main";
+    let target_fn? = module.find_function(entry_name) else {
+        return error LlvmBackendErr.VerificationFailed;
+    }
+    let i32_t = ctx.integer(32u32)! {
+        e => return error map_llvm_err(e),
+    }
+    let ptr_t = ctx.pointer();
+    let main_fn = module.declare("main", i32_t, [i32_t, ptr_t].as_slice(), .convention = .c, .reuse = true)! {
+        e => return error map_llvm_err(e),
+    }
+    main_fn.attribute(.nounwind)! {
+        e => return error map_llvm_err(e),
+    }
+    attach_target_attrs(ctx, cfg, main_fn)!;
+
+    let entry_bb = main_fn.entry();
+    let b = entry_bb.builder();
+    let site = b.call_site(target_fn, Slice<llvm_kit.Value>.empty())! {
+        e => return error map_llvm_err(e),
+    }
+    if entry_returns_i32 {
+        let res = site.result()! {
+            e => return error map_llvm_err(e),
+        }
+        let code = flow_types.coerce_to_type(ctx, b.ref, res, i32_t)!;
+        b.ret(code)! {
+            e => return error map_llvm_err(e),
+        }
+    } else {
+        let zero = main_fn.constant_of(i32_t, 0u64)! {
+            e => return error map_llvm_err(e),
+        }
+        b.ret(zero)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+}
+
+pub fn emit_flow_cgu(
+    ctx: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    cgu: *FlowLlvmCgu,
+    rodata_view: *FlowRodataView,
+    cfg: *CodegenConfig,
+) -> !LlvmBackendErr void {
+    if cgu.emit_cont_rt.* {
+        cont_rt.runtime(ctx, module, cfg.target.*)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if cgu.emit_evidence_lookup.* {
+        let ev_fn = rt_evidence.lookup(ctx, module)! {
+            e => return error map_llvm_err(e),
+        }
+        ev_fn.symbol(.external_linkage)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    -- Pre-declare all functions defined in `cgu.units` so direct calls and rodata relocs resolve.
+    let n_units = cgu.units.len();
+    var fn_handles = Vec<llvm_kit.Function>.with_capacity(n_units);
+    var fn_abis = Vec<FlowFnAbiInfo>.with_capacity(n_units);
+
+    for i in 0usize..n_units {
+        let u = cgu.units[i];
+        let name = rodata_view.strings.*.get(u.sym.*).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let (ret_ty, param_tys, abi_info) = flow_fn_type(ctx, u.graph.*, rodata_view.pool.*)!;
+        let cc: llvm_kit.CallingConvention = if u.is_cold.* or u.inline_hint.* == .cold { .cold } else { .c }
+        let f = if ret_ty is rt? do {
+            module.declare(name, rt, param_tys.as_slice(), .convention = cc, .reuse = true)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            module.procedure(name, param_tys.as_slice(), .convention = cc, .reuse = true)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+
+        if u.is_weak.* {
+            f.symbol(.weak_odr)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        f.attribute(.nounwind)! {
+            e => return error map_llvm_err(e),
+        }
+        u.inline_hint.* match {
+            .always => {
+                if u.graph.*.node_count() <= 128usize and not has_theta_loop(u.graph.*) {
+                    f.attribute(.alwaysinline)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    f.attribute(.inlinehint)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            },
+            .never => {
+                f.attribute(.noinline)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .cold => {
+                f.attribute(.cold)! {
+                    e => return error map_llvm_err(e),
+                }
+                if cfg.target.object_format.* == .elf {
+                    f.section(".text.unlikely")! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            },
+            .normal => {},
+        }
+        if u.is_cold.* and u.inline_hint.* != .cold {
+            f.attribute(.cold)! {
+                e => return error map_llvm_err(e),
+            }
+            if cfg.target.object_format.* == .elf {
+                f.section(".text.unlikely")! {
+                    e => return error map_llvm_err(e),
+                }
+            }
+        }
+        attach_target_attrs(ctx, cfg, f)!;
+
+        fn_handles.push(f);
+        fn_abis.push(abi_info);
+    }
+
+    -- Emit RodataTable definitions when owned by this CGU.
+    if cgu.emit_rodata.* {
+        emit_rodata_table(ctx, module, rodata_view)!;
+    }
+
+    -- Lower every FlowGraph body.
+    for i in 0usize..n_units {
+        let u = cgu.units[i];
+        let f = fn_handles.get(i).unwrap();
+        let abi_info = fn_abis.get(i).unwrap();
+        flow_lower.emit_flow_fn(ctx, module, f, u, abi_info, rodata_view, cfg)! {
+            e => {
+                let fname = rodata_view.strings.*.get(u.sym.*).unwrap_or("?");
+                eprintln("[flow-llvm] emit_flow_fn failed in `{}`", fname);
+                return error e;
+            },
+        }
+    }
+
+    -- Emit C `main(i32, ptr) -> i32` wrapper when requested.
+    if cgu.entry_sym.* is esym? do {
+        let entry_name = rodata_view.strings.*.get(esym).ok_or(LlvmBackendErr.VerificationFailed)!;
+        emit_entry_main_wrapper(ctx, module, entry_name, cgu.entry_returns_i32.*, cfg)!;
+    }
+}

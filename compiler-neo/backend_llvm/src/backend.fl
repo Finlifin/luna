@@ -147,6 +147,50 @@ impl LlvmBackend {
         api.version()
     }
 
+    pub fn compile_flow_cgu(
+        *self,
+        cgu: *flow_types.FlowLlvmCgu,
+        rodata_view: *flow_types.FlowRodataView,
+        cfg: *CodegenConfig,
+    ) -> !LlvmBackendErr Vec<u8> {
+        let api = self.api()!;
+        let (major, _, _) = api.version();
+        return error LlvmBackendErr
+            .LlvmInitFailed(
+                .Unsupported,
+            ) while self.llvm_major_version.* != 0u32 and self.llvm_major_version.* != major;
+
+        var total_nodes = 0usize;
+        for i in 0usize..cgu.units.len() {
+            total_nodes += cgu.units[i].graph.*.node_count();
+        }
+        let _heavy_permit: ?SemaphorePermit = if total_nodes >= 4096usize {
+            self.heavy_slots.acquire()
+        } else {
+            null
+        }
+        let context = llvm_kit.Context.new(api.ref);
+        let mod_name = if cgu.name.is_empty() { "luna_flow" } else { cgu.name.as_str() }
+        let module = context.module(mod_name)! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+        let machine = session.create_machine(api.ref, cfg)! {
+            .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+        machine.configure(module.ref)! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+
+        flow_module.emit_flow_cgu(context.ref, module.ref, cgu, rodata_view, cfg)!;
+
+        session.finish(api.ref, machine.ref, module, cfg)! {
+            .Malformed => return error LlvmBackendErr.VerificationFailed,
+            .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+    }
+
     fn compile(
         *self,
         cfg: *CodegenConfig,

@@ -1,0 +1,1577 @@
+{-
+    `luna_backend_llvm.flow_lower` — Function-level `FlowGraph -> LLVM IR`
+    lowering: SSA value table, entry-block `alloca` hoisting, structured
+    regions (`seq_node`, `handle_scope`, `gamma_branch`, `gamma_switch`,
+    `theta_loop`, `region_out`, `early_exit`, `runtime_trap`), and dispatch
+    to `flow_arith`, `flow_mem_calls`, and `flow_simd`.
+-}
+use backend.LlvmBackendErr;
+use flow_types.{
+    FlowFnAbiInfo,
+    FlowLlvmUnit,
+    FlowRodataView,
+    coerce_phi_values,
+    coerce_to_i64,
+    coerce_to_ptr,
+    coerce_to_type,
+    is_pointer_like_term,
+    map_llvm_err,
+}
+use luna_base.SymId;
+use luna_flow_ir.{
+    EarlyExitKind,
+    FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowGraph,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowOpKind,
+    FlowPacket,
+    FlowRegionId,
+    FlowValId,
+    SimdMemMode,
+    SimdSubOp,
+}
+use luna_iir.CodegenConfig;
+use std.collections.HashSet;
+use std.prelude.*;
+
+pub struct LoopIncoming {
+    pub loop_id: usize,
+    pub is_break: bool,
+    pub block: llvm_kit.BasicBlock,
+    pub vals: Vec<llvm_kit.Value>,
+}
+
+pub struct LoopTarget {
+    pub loop_id: usize,
+    pub header_bb: llvm_kit.BasicBlock,
+    pub exit_bb: llvm_kit.BasicBlock,
+    pub carried_phis: Vec<llvm_kit.Value>,
+}
+
+pub struct FlowFnState {
+    pub ctx: *llvm_kit.Context,
+    pub module: *llvm_kit.Module,
+    pub f: llvm_kit.Function,
+    pub builder: llvm_kit.Builder,
+    pub graph: *FlowGraph,
+    pub import_syms: Slice<SymId>,
+    pub rodata_view: *FlowRodataView,
+    pub cfg: *CodegenConfig,
+    pub arg_vals: Vec<?llvm_kit.Value>,
+    pub node_vals: Vec<?llvm_kit.Value>,
+    pub region_extra: Vec<?Tuple<usize, usize, llvm_kit.Value>>,
+    pub region_extra_len: usize,
+    pub loop_stack: Vec<?LoopTarget>,
+    pub loop_depth: usize,
+    pub next_loop_id: usize,
+    pub loop_incomings: Vec<?LoopIncoming>,
+    pub loop_inc_len: usize,
+    pub sret_param: ?llvm_kit.Value,
+    pub sret_bytes: u32,
+    pub ret_abi: u32,
+    pub ret_bytes: u32,
+    pub trap_bb: ?llvm_kit.BasicBlock,
+
+    impl use flow_arith.arith;
+    impl use flow_mem_calls.mem_calls;
+}
+
+impl FlowFnState {
+    pub fn i1_ty(*self) -> &self.ctx.* !LlvmBackendErr llvm_kit.Type {
+        self.ctx.*.integer(1u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn i8_ty(*self) -> &self.ctx.* !LlvmBackendErr llvm_kit.Type {
+        self.ctx.*.integer(8u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn i16_ty(*self) -> &self.ctx.* !LlvmBackendErr llvm_kit.Type {
+        self.ctx.*.integer(16u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn i32_ty(*self) -> &self.ctx.* !LlvmBackendErr llvm_kit.Type {
+        self.ctx.*.integer(32u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn i64_ty(*self) -> &self.ctx.* !LlvmBackendErr llvm_kit.Type {
+        self.ctx.*.integer(64u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn i128_ty(*self) -> &self.ctx.* !LlvmBackendErr llvm_kit.Type {
+        self.ctx.*.integer(128u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn ptr_ty(*self) -> &self.ctx.* llvm_kit.Type = self.ctx.*.pointer();
+
+    pub fn const_i64(*self, v: u64) -> &self.f.* !LlvmBackendErr llvm_kit.Value {
+        let t = self.i64_ty()!;
+        self.f.*.constant_of(t, v)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn const_i32(*self, v: u64) -> &self.f.* !LlvmBackendErr llvm_kit.Value {
+        let t = self.i32_ty()!;
+        self.f.*.constant_of(t, v)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn const_i8(*self, v: u64) -> &self.f.* !LlvmBackendErr llvm_kit.Value {
+        let t = self.i8_ty()!;
+        self.f.*.constant_of(t, v)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn const_int_of(*self, bits: u32, v: u64) -> &self.f.* !LlvmBackendErr llvm_kit.Value {
+        let t = self.ctx.*.integer(bits)! {
+            e => return error map_llvm_err(e),
+        }
+        self.f.*.constant_of(t, v)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn entry_alloca(*self, byte_size: u32, align: u32) -> &self.f.* !LlvmBackendErr llvm_kit.StackSlot {
+        let sz = byte_size.max(1u32).as(u64);
+        let al = align.max(1u32);
+        let i8_t = self.i8_ty()!;
+        let arr_t = self.ctx.*.array(i8_t, sz)! {
+            e => return error map_llvm_err(e),
+        }
+        self.f.*.aligned_slot(arr_t, al)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    pub fn entry_alloca_ty(*self, ty: llvm_kit.Type, align: u32) -> &self.f.* !LlvmBackendErr llvm_kit.StackSlot {
+        let al = align.max(1u32);
+        self.f.*.aligned_slot(ty, al)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn set_arg(*self, fv: FlowValId, v: llvm_kit.Value)
+    where
+        outcomes
+            read(self, v'cell)
+                and write(self.arg_vals.buffer())
+                and connect(v'cell, self.arg_vals.buffer()),
+    {
+        let idx = fv.slot_index();
+        if idx < self.arg_vals.len() {
+            self.arg_vals[idx].* = v;
+        }
+    }
+
+    fn set_node(*self, nid: FlowNodeId, v: llvm_kit.Value)
+    where
+        outcomes
+            read(self, v'cell)
+                and write(self.node_vals.buffer())
+                and connect(v'cell, self.node_vals.buffer()),
+    {
+        let idx = nid.index();
+        if idx < self.node_vals.len() {
+            self.node_vals[idx].* = v;
+        }
+    }
+
+    fn set_region_extra(*self, owner_idx: usize, out_idx: usize, v: llvm_kit.Value)
+    where
+        outcomes
+            read(self, v'cell)
+                and write(self.region_extra.buffer(), self.region_extra_len)
+                and connect(v'cell, self.region_extra.buffer())
+                and system(),
+    {
+        let n = self.region_extra_len.*;
+        for i in 0usize..n {
+            if self.region_extra.get(i).unwrap() is entry? do {
+                let (o, idx, _) = entry;
+                if o == owner_idx and idx == out_idx {
+                    self.region_extra[i].* = (owner_idx, out_idx, v);
+                    return;
+                }
+            }
+        }
+        if n < self.region_extra.len() {
+            self.region_extra[n].* = (owner_idx, out_idx, v);
+            self.region_extra_len.* = n + 1usize;
+        }
+    }
+
+    fn push_loop_target(*self, target: LoopTarget)
+    where
+        outcomes
+            read(self, target'reach)
+                and write(self.loop_stack.buffer(), self.loop_depth)
+                and connect(target'cell, self.loop_stack.buffer())
+                and std.mem.alloc_effect(std.mem.DefaultAllocator.default)
+                and system(),
+    {
+        let d = self.loop_depth.*;
+        if d < self.loop_stack.len() {
+            self.loop_stack[d].* = target;
+        }
+        self.loop_depth.* = d + 1usize;
+    }
+
+    fn record_loop_incoming(*self, inc: LoopIncoming)
+    where
+        outcomes
+            read(self, inc'reach)
+                and write(self.loop_incomings.buffer(), self.loop_inc_len)
+                and connect(inc'cell, self.loop_incomings.buffer())
+                and std.mem.alloc_effect(std.mem.DefaultAllocator.default)
+                and system(),
+    {
+        let k = self.loop_inc_len.*;
+        if k < self.loop_incomings.len() {
+            self.loop_incomings[k].* = inc;
+            self.loop_inc_len.* = k + 1usize;
+        }
+    }
+
+    fn get_region_extra(*self, owner_idx: usize, out_idx: usize) -> ?llvm_kit.Value {
+        for i in 0usize..self.region_extra_len.* {
+            if self.region_extra.get(i).unwrap() is entry? do {
+                let (o, idx, val) = entry;
+                if o == owner_idx and idx == out_idx {
+                    return val;
+                }
+            }
+        }
+        null
+    }
+
+    fn val(*self, fv: FlowValId) -> !LlvmBackendErr llvm_kit.Value {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            if idx < self.arg_vals.len() {
+                if self.arg_vals.get(idx).unwrap() is v? do {
+                    return v;
+                }
+            }
+        } else {
+            if idx < self.node_vals.len() {
+                if self.node_vals.get(idx).unwrap() is v? do {
+                    return v;
+                }
+            }
+        }
+        self.const_i64(0u64)
+    }
+
+    fn import_sym_name(*self, idx: u32) -> !LlvmBackendErr str {
+        let i = idx.as(usize);
+        return error LlvmBackendErr.VerificationFailed while i >= self.import_syms.len();
+        let sym = self.import_syms[i].*;
+        self.rodata_view.*.strings.*.get(sym).ok_or(LlvmBackendErr.VerificationFailed)
+    }
+
+    fn resolve_import_global(*self, name: str) -> !LlvmBackendErr llvm_kit.Value {
+        if self.module.*.find_function(name) is func? do {
+            return self.f.*.function_address(func)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        if self.module.*.find_global(name) is glob? do {
+            return self.f.*.global_address(glob)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        let i8_t = self.i8_ty()!;
+        let ext = self.module.*.declare_global(i8_t, name)! {
+            e => return error map_llvm_err(e),
+        }
+        self.f.*.global_address(ext)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn declare_trap_fn(*self) -> !LlvmBackendErr llvm_kit.Function {
+        cont_rt.declare(self.module.*, "llvm.trap", null, Slice<llvm_kit.Type>.empty(), .cold = true, .noreturn = true)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn emit_trap_and_unreachable(*self) -> !LlvmBackendErr void {
+        return while self.builder.is_terminated();
+        let trap_fn = self.declare_trap_fn()!;
+        self.builder.call_void(trap_fn, Slice<llvm_kit.Value>.empty())! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.unreachable()! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn get_or_create_trap_bb(*self) -> !LlvmBackendErr llvm_kit.BasicBlock {
+        if self.trap_bb.* is bb? do {
+            return bb;
+        }
+        let saved = self.builder.current_block();
+        let bb = self.f.*.block();
+        self.builder.position_at_end(bb)! {
+            e => return error map_llvm_err(e),
+        }
+        self.emit_trap_and_unreachable()!;
+        self.builder.position_at_end(saved)! {
+            e => return error map_llvm_err(e),
+        }
+        self.trap_bb.* = bb;
+        bb
+    }
+
+    fn emit_expect_i1(*self, cond_i1: llvm_kit.Value, expected: bool) -> !LlvmBackendErr llvm_kit.Value {
+        let i1_t = self.i1_ty()!;
+        let expect_fn = self.module.*.declare("llvm.expect.i1", i1_t, [i1_t, i1_t].as_slice(), .reuse = true)! {
+            e => return error map_llvm_err(e),
+        }
+        let exp_val = self.f.*.boolean(expected);
+        self.builder.call(expect_fn, [cond_i1, exp_val].as_slice())! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn emit_cond_i1(*self, v: llvm_kit.Value) -> !LlvmBackendErr llvm_kit.Value {
+        let ty = v.ty();
+        if ty.is_integer() and ty.int_width() == 1u32 {
+            return v;
+        }
+        if ty.is_pointer() {
+            let null_p = self.f.*.zero(ty)! {
+                e => return error map_llvm_err(e),
+            }
+            return self.builder.compare(.ne, v, null_p)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        let as_i64 = coerce_to_i64(self.ctx.*, self.builder.ref, v)!;
+        let zero = self.const_i64(0u64)!;
+        self.builder.compare(.ne, as_i64, zero)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn collect_region_results(*self, rid: FlowRegionId) -> !LlvmBackendErr Vec<llvm_kit.Value> {
+        var out = Vec<llvm_kit.Value>.new();
+        let row? = self.graph.*.region_row(rid) else { return out; }
+        let n = row.results.len_usize();
+        out.reserve(n);
+        for ri in 0usize..n {
+            if self.graph.*.extra_word(row.results.start_usize() + ri) is w? do {
+                if FlowValId.new(w) is fv? do {
+                    out.push(self.val(fv)!);
+                    continue;
+                }
+            }
+            out.push(self.const_i64(0u64)!);
+        }
+        out
+    }
+
+    fn bind_region_outputs(*self, nid: FlowNodeId, vals: Vec<llvm_kit.Value>) {
+        for ri in 0usize..vals.len() {
+            let v = vals.get(ri).unwrap();
+            if ri == 0usize {
+                self.set_node(nid, v);
+            } else {
+                self.set_region_extra(nid.index(), ri, v);
+            }
+        }
+    }
+
+    fn emit_region(*self, rid: FlowRegionId) -> !LlvmBackendErr void {
+        let row? = self.graph.*.region_row(rid) else { return error LlvmBackendErr.VerificationFailed; }
+        let n_nodes = row.nodes.len_usize();
+        for ni in 0usize..n_nodes {
+            break while self.builder.is_terminated();
+            let raw_nid? = self.graph.*.extra_word(row.nodes.start_usize() + ni) else { continue; }
+            let nid? = FlowNodeId.new(raw_nid) else { continue; }
+            let hot? = self.graph.*.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            self.emit_node(nid, hot)! {
+                e => {
+                    let fname = self.rodata_view.*.strings.*.get(self.graph.*.symbol.*).unwrap_or("?");
+                    eprintln("[flow-llvm] node n{} (op={}) failed in `{}`", nid.index(), hot.op.name(), fname);
+                    return error e;
+                },
+            }
+        }
+    }
+
+    fn emit_node(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        hot.op match {
+            -- Structural & control ops
+            .seq_node or .handle_scope => self.emit_seq_node(nid)!,
+            .gamma_branch => self.emit_gamma_branch(nid)!,
+            .gamma_switch => self.emit_gamma_switch(nid)!,
+            .theta_loop => self.emit_theta_loop(nid)!,
+            .lambda_fn => self.set_node(nid, self.const_i64(0u64)!),
+            .region_out => self.emit_region_out(nid)!,
+            .early_exit => self.emit_early_exit(nid)!,
+            .runtime_trap => self.emit_trap_and_unreachable()!,
+
+            -- Constants & addresses (flow_arith.fl)
+            .const_unit => self.set_node(nid, self.const_i64(0u64)!),
+            .const_int => self.emit_const_int(nid, hot)!,
+            .const_float => self.emit_const_float(nid, hot)!,
+            .const_str => self.emit_const_str(nid, hot)!,
+            .const_sym or .const_term => self.set_node(nid, self.const_i64(hot.data)!),
+            .fn_addr or .static_addr or .const_addr => self.emit_sym_addr(nid, hot)!,
+
+            -- Arithmetic, logic, comparisons, conversions & bit ops (flow_arith.fl)
+            .int_unary => self.emit_int_unary(nid, hot)!,
+            .int_binary => self.emit_int_binary(nid, hot)!,
+            .float_unary => self.emit_float_unary(nid, hot)!,
+            .float_binary => self.emit_float_binary(nid, hot)!,
+            .scalar_cmp or .bit_eq => self.emit_scalar_cmp(nid, hot)!,
+            .bool_logic => self.emit_bool_logic(nid)!,
+            .scalar_conv => self.emit_scalar_conv(nid, hot)!,
+            .bit_index or .bit_slice or .bit_window => self.emit_bit_extract(nid, hot)!,
+            .bit_concat or .bit_update => self.emit_bit_combine(nid, hot)!,
+
+            -- Portable SIMD & byte scan (sibling F2b `flow_simd.fl`)
+            .simd_op => self.emit_simd_op_node(nid)!,
+            .simd_mem => self.emit_simd_mem_node(nid)!,
+            .byte_scan_vec => self.emit_byte_scan_vec_node(nid)!,
+
+            -- Memory, aggregates, optional/error, atomics, CPU hints, calls (flow_mem_calls.fl)
+            .stack_slot => self.emit_stack_slot(nid, hot)!,
+            .osdc_drop_node => self.emit_osdc_drop_node(nid)!,
+            .ptr_field => self.emit_ptr_field(nid)!,
+            .ptr_elem => self.emit_ptr_elem(nid)!,
+            .mem_load => self.emit_mem_load(nid, hot)!,
+            .mem_store or .bit_mem_write => self.emit_mem_store(nid, hot)!,
+            .tuple_make
+            or .array_make
+            or .record_make
+            or .variant_make
+            or .union_make => self.emit_agg_make(nid, hot)!,
+            .field_get or .enum_tag_get => self.emit_field_get(nid, hot)!,
+            .dyn_cast => self.emit_dyn_cast(nid)!,
+            .opt_some => self.emit_opt_some(nid)!,
+            .opt_none => self.set_node(nid, self.const_i64(hot.data)!),
+            .err_wrap => self.emit_err_wrap(nid)!,
+            .err_elim => self.emit_err_elim(nid)!,
+            .atomic_op => self.emit_atomic_op(nid)!,
+            .cpu_hint => self.emit_cpu_hint(nid)!,
+            .read_cycle_counter => self.emit_read_cycle_counter(nid)!,
+            .apply_direct
+            or .osdc_drop_call
+            or .eff_request
+            or .eff_resume
+            or .eff_stack_pool
+            or .intrinsic_call => self.emit_apply_direct(nid, hot)!,
+            .apply_indirect or .apply_dyn => self.emit_apply_indirect(nid, hot)!,
+            .dialect_ext => self.set_node(nid, self.const_i64(0u64)!),
+        }
+    }
+
+    fn emit_simd_op_node(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let sub_raw = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let sub? = SimdSubOp.decode(sub_raw) else { return error LlvmBackendErr.UnsupportedIirOp; }
+        let lane_bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let lanes = self.graph.*.packet_aux(pkt, 2usize).unwrap_or(16u32);
+        let imm = self.graph.*.packet_aux(pkt, 3usize).unwrap_or(0u32);
+        let res = do {
+            var args = Vec<llvm_kit.Value>.with_capacity(pkt.val_in.len_usize());
+            for i in 0usize..pkt.val_in.len_usize() {
+                if self.graph.*.packet_val_in(pkt, i) is fv? do {
+                    args.push(self.val(fv)!);
+                }
+            }
+            flow_simd.emit_simd_op(
+                self.ctx.*,
+                self.module.*,
+                self.f.*,
+                self.builder.ref,
+                self.cfg.*.target.*,
+                sub,
+                lane_bits,
+                lanes,
+                imm,
+                args.as_slice(),
+            )!
+        };
+        self.set_node(nid, res);
+    }
+
+    fn emit_simd_mem_node(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let mode_raw = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let mode? = SimdMemMode.decode(mode_raw) else { return error LlvmBackendErr.UnsupportedIirOp; }
+        let width_bytes = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(16u32);
+        let disp = self.graph.*.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
+        let lane_bits = self.graph.*.packet_aux(pkt, 3usize).unwrap_or(8u32);
+        let ptr_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let ptr_val = self.val(ptr_fv)!;
+        let val_or_mask: ?llvm_kit.Value = if self.graph.*.packet_val_in(pkt, 1usize) is fv1? do {
+            self.val(fv1)!
+        } else {
+            null
+        }
+        let third: ?llvm_kit.Value = if self.graph.*.packet_val_in(pkt, 2usize) is fv2? do {
+            self.val(fv2)!
+        } else {
+            null
+        }
+        let res = flow_simd.emit_simd_mem(
+            self.ctx.*,
+            self.module.*,
+            self.f.*,
+            self.builder.ref,
+            mode,
+            width_bytes,
+            disp,
+            lane_bits,
+            ptr_val,
+            val_or_mask,
+            third,
+        )!;
+        if res is v? do {
+            self.set_node(nid, v);
+        }
+    }
+
+    fn emit_byte_scan_vec_node(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let mode = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let a0_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let a0 = self.val(a0_fv)!;
+        let a1 = if self.graph.*.packet_val_in(pkt, 1usize) is fv1? do {
+            self.val(fv1)!
+        } else {
+            self.const_i64(0u64)!
+        }
+        let res = flow_simd.emit_byte_scan_vec(
+            self.ctx.*,
+            self.module.*,
+            self.f.*,
+            self.builder.ref,
+            self.cfg.*.target.*,
+            mode,
+            a0,
+            a1,
+        )!;
+        self.set_node(nid, res);
+    }
+
+    fn emit_seq_node(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return; }
+        let child_raw? = self.graph.*.packet_aux(pkt, 0usize) else { return; }
+        let child_rid? = FlowRegionId.new(child_raw) else { return; }
+        self.emit_region(child_rid)!;
+        if not self.builder.is_terminated() {
+            let res = self.collect_region_results(child_rid)!;
+            self.bind_region_outputs(nid, res);
+        }
+    }
+
+    fn emit_region_out(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let owner_v? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let out_idx = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        if out_idx == 0usize {
+            let v = self.val(owner_v)!;
+            self.set_node(nid, v);
+        } else if self.get_region_extra(owner_v.slot_index(), out_idx) is v? do {
+            self.set_node(nid, v);
+        } else {
+            self.set_node(nid, self.const_i64(0u64)!);
+        }
+    }
+
+    fn emit_gamma_branch(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let cond_v = if self.graph.*.packet_val_in(pkt, 0usize) is cv? do {
+            self.val(cv)!
+        } else {
+            self.const_i64(1u64)!
+        }
+        let cond_i1 = self.emit_cond_i1(cond_v)!;
+        let then_rid = self.graph.*.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r));
+        let else_rid = self.graph.*.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+
+        let then_bb = self.f.*.block();
+        let else_bb = self.f.*.block();
+        let join_bb = self.f.*.block();
+
+        self.builder.cond_branch(cond_i1, then_bb, else_bb)! {
+            e => return error map_llvm_err(e),
+        }
+
+        -- Lower `then` arm (leave open so PHI coercion can emit casts before `br join_bb`).
+        self.builder.position_at_end(then_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        var then_res = Vec<llvm_kit.Value>.new();
+        if then_rid is tr? do {
+            self.emit_region(tr)!;
+            if not self.builder.is_terminated() {
+                then_res = self.collect_region_results(tr)!;
+            }
+        }
+        let then_open = not self.builder.is_terminated();
+        let then_end = self.builder.current_block();
+
+        -- Lower `else` arm.
+        self.builder.position_at_end(else_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        var else_res = Vec<llvm_kit.Value>.new();
+        if else_rid is er? do {
+            self.emit_region(er)!;
+            if not self.builder.is_terminated() {
+                else_res = self.collect_region_results(er)!;
+            }
+        }
+        let else_open = not self.builder.is_terminated();
+        let else_end = self.builder.current_block();
+
+        if not then_open and not else_open {
+            self.builder.position_at_end(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.unreachable()! {
+                e => return error map_llvm_err(e),
+            }
+            return;
+        }
+
+        if then_open and not else_open {
+            self.builder.position_at_end(then_end)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.branch(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.position_at_end(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.bind_region_outputs(nid, then_res);
+            return;
+        }
+
+        if not then_open and else_open {
+            self.builder.position_at_end(else_end)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.branch(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.position_at_end(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.bind_region_outputs(nid, else_res);
+            return;
+        }
+
+        -- Both arms reach `join_bb`: unify types across open predecessor blocks, then branch + PHI.
+        let phis = do {
+            let n_out = then_res.len().max(else_res.len());
+            var coerced_then = Vec<llvm_kit.Value>.with_capacity(n_out);
+            var coerced_else = Vec<llvm_kit.Value>.with_capacity(n_out);
+            let z64 = self.const_i64(0u64)!;
+            for ri in 0usize..n_out {
+                let tv = if ri < then_res.len() { then_res.get(ri).unwrap() } else { z64 }
+                let ev = if ri < else_res.len() { else_res.get(ri).unwrap() } else { z64 }
+                let (ct, ce) = flow_types.coerce_phi_pair(self.ctx.*, self.f.*, tv, ev, then_end, else_end)!;
+                coerced_then.push(ct);
+                coerced_else.push(ce);
+            }
+
+            self.builder.position_at_end(then_end)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.branch(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.position_at_end(else_end)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.branch(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+
+            self.builder.position_at_end(join_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            var out_p = Vec<llvm_kit.Value>.with_capacity(n_out);
+            for ri in 0usize..n_out {
+                let p = self.builder.phi_pair(
+                    then_end,
+                    coerced_then.get(ri).unwrap(),
+                    else_end,
+                    coerced_else.get(ri).unwrap(),
+                )! {
+                    e => return error map_llvm_err(e),
+                }
+                out_p.push(p);
+            }
+            out_p
+        };
+        self.bind_region_outputs(nid, phis);
+    }
+
+    fn emit_gamma_switch(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let scrut_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let raw_num_cases = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let def_raw = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        return error LlvmBackendErr.VerificationFailed while pkt.aux.len_usize() < 2usize + 2usize * raw_num_cases;
+
+        let scrut_raw = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(scrut_fv)!)!;
+        let domain = self.graph.*.switch_tag_domain(scrut_fv);
+        let scrut_key = when {
+            domain.width == 1u32 => {
+                let m = self.const_i64(1u64)!;
+                self.builder.arithmetic(.bit_and, scrut_raw, m)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            domain.width == 8u32 and domain.signed => {
+                let t8 = self.builder.cast(.trunc, scrut_raw, self.i8_ty()!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let s32 = self.builder.cast(.sext, t8, self.i32_ty()!)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.cast(.zext, s32, self.i64_ty()!)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            domain.width == 16u32 and domain.signed => {
+                let t16 = self.builder.cast(.trunc, scrut_raw, self.i16_ty()!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let s32 = self.builder.cast(.sext, t16, self.i32_ty()!)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.cast(.zext, s32, self.i64_ty()!)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            domain.width == 8u32 => {
+                let m = self.const_i64(0xFFu64)!;
+                self.builder.arithmetic(.bit_and, scrut_raw, m)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            domain.width == 16u32 => {
+                let m = self.const_i64(0xFFFFu64)!;
+                self.builder.arithmetic(.bit_and, scrut_raw, m)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            domain.width == 32u32 => {
+                let m = self.const_i64(0xFFFF_FFFFu64)!;
+                self.builder.arithmetic(.bit_and, scrut_raw, m)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            else => scrut_raw,
+        }
+
+        let out_vals: ?Vec<llvm_kit.Value> = do {
+            var seen = HashSet<u32>.with_capacity(raw_num_cases);
+            var case_vals = Vec<llvm_kit.Value>.with_capacity(raw_num_cases);
+            var arm_rids = Vec<FlowRegionId>.with_capacity(raw_num_cases);
+            var arm_bbs = Vec<llvm_kit.BasicBlock>.with_capacity(raw_num_cases);
+            for ci in 0usize..raw_num_cases {
+                let tag_i = domain.case_word(self.graph.*.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32));
+                let arm_raw = self.graph.*.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
+                let arm_rid? = FlowRegionId.new(arm_raw) else { return error LlvmBackendErr.VerificationFailed; }
+                continue while not seen.insert(tag_i);
+                case_vals.push(self.const_i64(tag_i.as(u64))!);
+                arm_rids.push(arm_rid);
+                arm_bbs.push(self.f.*.block());
+            }
+
+            let def_bb = self.f.*.block();
+            let join_bb = self.f.*.block();
+            self.builder.switch(scrut_key, def_bb, case_vals.as_slice(), arm_bbs.as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+
+            var open_preds = Vec<llvm_kit.BasicBlock>.new();
+            var open_res = Vec<Vec<llvm_kit.Value>>.new();
+            var max_out = 0usize;
+
+            for ci in 0usize..arm_rids.len() {
+                self.builder.position_at_end(arm_bbs.get(ci).unwrap())! {
+                    e => return error map_llvm_err(e),
+                }
+                let arm_rid = arm_rids.get(ci).unwrap();
+                self.emit_region(arm_rid)!;
+                if not self.builder.is_terminated() {
+                    let res = self.collect_region_results(arm_rid)!;
+                    if res.len() > max_out {
+                        max_out = res.len();
+                    }
+                    open_preds.push(self.builder.current_block());
+                    open_res.push(res);
+                }
+            }
+
+            self.builder.position_at_end(def_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            if def_raw != 0u32 {
+                let drid? = FlowRegionId.new(def_raw) else { return error LlvmBackendErr.VerificationFailed; }
+                self.emit_region(drid)!;
+                if not self.builder.is_terminated() {
+                    let res = self.collect_region_results(drid)!;
+                    if res.len() > max_out {
+                        max_out = res.len();
+                    }
+                    open_preds.push(self.builder.current_block());
+                    open_res.push(res);
+                }
+            } else {
+                self.emit_trap_and_unreachable()!;
+            }
+
+            if open_preds.is_empty() {
+                self.builder.position_at_end(join_bb)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.unreachable()! {
+                    e => return error map_llvm_err(e),
+                }
+                let none_v: ?Vec<llvm_kit.Value> = null;
+                none_v
+            } else if open_preds.len() == 1usize {
+                self.builder.position_at_end(open_preds.get(0usize).unwrap())! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.branch(join_bb)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.position_at_end(join_bb)! {
+                    e => return error map_llvm_err(e),
+                }
+                var single = Vec<llvm_kit.Value>.new();
+                single.extend_from_slice(open_res[0usize].as_slice());
+                let some_v: ?Vec<llvm_kit.Value> = single;
+                some_v
+            } else {
+                let z64 = self.const_i64(0u64)!;
+                var phi_cols = Vec<Vec<llvm_kit.Value>>.with_capacity(max_out);
+                for ri in 0usize..max_out {
+                    var col = Vec<llvm_kit.Value>.with_capacity(open_preds.len());
+                    for pi in 0usize..open_preds.len() {
+                        let v = if ri < open_res[pi].len() { open_res[pi].get(ri).unwrap() } else { z64 }
+                        col.push(v);
+                    }
+                    let unified = coerce_phi_values(self.ctx.*, self.f.*, col.as_slice(), open_preds.as_slice())!;
+                    phi_cols.push(unified);
+                }
+
+                for pi in 0usize..open_preds.len() {
+                    self.builder.position_at_end(open_preds.get(pi).unwrap())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.branch(join_bb)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+
+                self.builder.position_at_end(join_bb)! {
+                    e => return error map_llvm_err(e),
+                }
+                var out_p = Vec<llvm_kit.Value>.with_capacity(max_out);
+                for ri in 0usize..max_out {
+                    let p = self.builder.phi(phi_cols[ri].as_slice(), open_preds.as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    out_p.push(p);
+                }
+                let some_v: ?Vec<llvm_kit.Value> = out_p;
+                some_v
+            }
+        };
+        if out_vals is vals? do {
+            self.bind_region_outputs(nid, vals);
+        }
+    }
+
+    fn emit_theta_loop(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let body_raw? = self.graph.*.packet_aux(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let body_rid? = FlowRegionId.new(body_raw) else { return error LlvmBackendErr.VerificationFailed; }
+        let body_row? = self.graph.*.region_row(body_rid) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+
+        let n_args = body_row.args.len_usize();
+        let preheader_bb = self.builder.current_block();
+        let header_bb = self.f.*.block();
+        let exit_bb = self.f.*.block();
+
+        let carried_phis = do {
+            var init_vals = Vec<llvm_kit.Value>.with_capacity(n_args);
+            for ai in 0usize..n_args {
+                let raw_init = if self.graph.*.packet_val_in(pkt, ai) is fv? do {
+                    self.val(fv)!
+                } else {
+                    self.const_i64(0u64)!
+                }
+                var init_v = raw_init;
+                if self.graph.*.extra_word(body_row.args.start_usize() + ai) is aw? do {
+                    if FlowValId.new(aw) is arg_fv? do {
+                        if self.graph.*.value_type(arg_fv) is arg_ty? do {
+                            if is_pointer_like_term(self.rodata_view.*.pool, arg_ty.term()) and not init_v.ty().is_pointer() {
+                                init_v = if init_v.is_const_zero() {
+                                    self.f.*.zero(self.ptr_ty())! {
+                                        e => return error map_llvm_err(e),
+                                    }
+                                } else {
+                                    coerce_to_ptr(self.ctx.*, self.builder.ref, init_v)!
+                                }
+                            }
+                        }
+                    }
+                }
+                init_vals.push(init_v);
+            }
+
+            self.builder.branch(header_bb)! {
+                e => return error map_llvm_err(e),
+            }
+
+            self.builder.position_at_end(header_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            var phis = Vec<llvm_kit.Value>.with_capacity(n_args);
+            for ai in 0usize..n_args {
+                let phi = self.builder.phi([init_vals.get(ai).unwrap()].as_slice(), [preheader_bb].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                phis.push(phi);
+                if self.graph.*.extra_word(body_row.args.start_usize() + ai) is aw? do {
+                    if FlowValId.new(aw) is arg_fv? do {
+                        self.set_arg(arg_fv, phi);
+                    }
+                }
+            }
+            phis
+        };
+
+        let my_loop_id = self.next_loop_id.*;
+        self.next_loop_id.* = my_loop_id + 1usize;
+        self.push_loop_target(
+            LoopTarget {
+                loop_id: my_loop_id,
+                header_bb: header_bb,
+                exit_bb: exit_bb,
+                carried_phis: carried_phis,
+            },
+        );
+
+        self.emit_region(body_rid)!;
+
+        let res_len = body_row.results.len_usize();
+        let n_out = if res_len > 1usize { (res_len - 1usize).max(n_args) } else { n_args }
+
+        if not self.builder.is_terminated() {
+            let latch_bb = self.builder.current_block();
+            let pred_v = if res_len > 0usize {
+                if self.graph.*.extra_word(body_row.results.start_usize()) is pw? do {
+                    if FlowValId.new(pw) is pfv? do { self.val(pfv)! } else { self.const_i64(0u64)! }
+                } else {
+                    self.const_i64(0u64)!
+                }
+            } else {
+                self.const_i64(0u64)!
+            }
+            let pred_i1 = self.emit_cond_i1(pred_v)!;
+
+            let top_idx = self.loop_depth.* - 1usize;
+            let (hdr_bb, ex_bb, carried) = do {
+                let lt? = self.loop_stack[top_idx] else { return error LlvmBackendErr.VerificationFailed; }
+                var phis = Vec<llvm_kit.Value>.new();
+                phis.extend_from_slice(lt.carried_phis.as_slice());
+                (lt.header_bb.*, lt.exit_bb.*, phis)
+            };
+            var exit_vals = Vec<llvm_kit.Value>.with_capacity(n_out);
+            for ri in 0usize..n_out {
+                let raw_v = if 1usize + ri < res_len {
+                    if self.graph.*.extra_word(body_row.results.start_usize() + 1usize + ri) is rw? do {
+                        if FlowValId.new(rw) is rfv? do { self.val(rfv)! } else { self.const_i64(0u64)! }
+                    } else {
+                        self.const_i64(0u64)!
+                    }
+                } else if ri < n_args {
+                    carried.get(ri).unwrap()
+                } else {
+                    self.const_i64(0u64)!
+                }
+                if ri < n_args {
+                    let phi = carried.get(ri).unwrap();
+                    let coerced = coerce_to_type(self.ctx.*, self.builder.ref, raw_v, phi.ty())!;
+                    self.builder.incoming(phi, latch_bb, coerced)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    exit_vals.push(coerced);
+                } else {
+                    let coerced = coerce_to_i64(self.ctx.*, self.builder.ref, raw_v)!;
+                    exit_vals.push(coerced);
+                }
+            }
+
+            self.builder.cond_branch(pred_i1, hdr_bb, ex_bb)! {
+                e => return error map_llvm_err(e),
+            }
+            self.record_loop_incoming(
+                LoopIncoming { loop_id: my_loop_id, is_break: false, block: latch_bb, vals: exit_vals },
+            );
+        }
+
+        let top_idx = self.loop_depth.* - 1usize;
+        self.loop_depth.* = top_idx;
+
+        let loop_out: ?Vec<llvm_kit.Value> = do {
+            let (ex_bb, carried_tys) = do {
+                let lt? = self.loop_stack[top_idx] else { return error LlvmBackendErr.VerificationFailed; }
+                var tys = Vec<llvm_kit.Type>.with_capacity(lt.carried_phis.len());
+                for ci in 0usize..lt.carried_phis.len() {
+                    tys.push(lt.carried_phis.get(ci).unwrap().ty());
+                }
+                (lt.exit_bb.*, tys)
+            };
+            self.builder.position_at_end(ex_bb)! {
+                e => return error map_llvm_err(e),
+            }
+
+            var all_preds = Vec<llvm_kit.BasicBlock>.new();
+            var all_vals = Vec<Vec<llvm_kit.Value>>.new();
+            for i in 0usize..self.loop_inc_len.* {
+                if self.loop_incomings[i] is inc? do {
+                    if inc.loop_id.* == my_loop_id {
+                        all_preds.push(inc.block.*);
+                        var row_v = Vec<llvm_kit.Value>.new();
+                        row_v.extend_from_slice(inc.vals.as_slice());
+                        all_vals.push(row_v);
+                    }
+                }
+            }
+
+            let total_in = all_preds.len();
+            if total_in == 0usize {
+                self.builder.unreachable()! {
+                    e => return error map_llvm_err(e),
+                }
+                let none_v: ?Vec<llvm_kit.Value> = null;
+                none_v
+            } else if total_in == 1usize {
+                var single = Vec<llvm_kit.Value>.new();
+                single.extend_from_slice(all_vals[0usize].as_slice());
+                let some_v: ?Vec<llvm_kit.Value> = single;
+                some_v
+            } else {
+                var out_phis = Vec<llvm_kit.Value>.with_capacity(n_out);
+                for ri in 0usize..n_out {
+                    let expected_ty = if ri < carried_tys.len() {
+                        carried_tys.get(ri).unwrap()
+                    } else {
+                        self.i64_ty()!
+                    }
+                    var col = Vec<llvm_kit.Value>.with_capacity(total_in);
+                    for pi in 0usize..total_in {
+                        let v = if ri < all_vals[pi].len() {
+                            all_vals[pi].get(ri).unwrap()
+                        } else {
+                            self.f.*.zero(expected_ty)! {
+                                e => return error map_llvm_err(e),
+                            }
+                        }
+                        col.push(v);
+                    }
+                    let p = self.builder.phi(col.as_slice(), all_preds.as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    out_phis.push(p);
+                }
+                let some_v: ?Vec<llvm_kit.Value> = out_phis;
+                some_v
+            }
+        };
+        if loop_out is vals? do {
+            self.bind_region_outputs(nid, vals);
+        }
+    }
+
+    fn emit_return_value(
+        *self,
+        ret_abi: u32,
+        ret_val: ?llvm_kit.Value,
+        sret_val: ?llvm_kit.Value,
+        byte_len: u32,
+        total_bytes: u32,
+    ) -> !LlvmBackendErr void {
+        let i64_t = self.i64_ty()!;
+        let i8_t = self.i8_ty()!;
+        when {
+            ret_abi == FLOW_RET_ABI_SRET => {
+                let dst_ptr = if sret_val is sv? do {
+                    coerce_to_ptr(self.ctx.*, self.builder.ref, sv)!
+                } else if self.sret_param.* is sp? do {
+                    sp
+                } else {
+                    return error LlvmBackendErr.VerificationFailed;
+                }
+                if ret_val is rv? do {
+                    if rv.ty().is_vector() {
+                        let dst_slot = unsafe { self.builder.indirect(dst_ptr, rv.ty()) }! {
+                            e => return error map_llvm_err(e),
+                        }
+                        self.builder.store_with(dst_slot, rv, llvm_kit.Access { alignment: 1u32 })! {
+                            e => return error map_llvm_err(e),
+                        }
+                    } else {
+                        let src_ptr = coerce_to_ptr(self.ctx.*, self.builder.ref, rv)!;
+                        let sz = if byte_len > 0u32 { byte_len } else { self.sret_bytes.* }
+                        if sz > 0u32 {
+                            let dst_slot = unsafe { self.builder.indirect(dst_ptr, i8_t) }! {
+                                e => return error map_llvm_err(e),
+                            }
+                            let src_slot = unsafe { self.builder.indirect(src_ptr, i8_t) }! {
+                                e => return error map_llvm_err(e),
+                            }
+                            let len_v = self.const_i64(sz.as(u64))!;
+                            self.builder.copy_bytes(dst_slot, src_slot, len_v, .dst_align = 8u32, .src_align = 1u32)! {
+                                e => return error map_llvm_err(e),
+                            }
+                        }
+                    }
+                }
+                self.builder.ret_void()! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            ret_abi == FLOW_RET_ABI_PAIR16 => {
+                let pair_ty = self.ctx.*.structure([i64_t, i64_t].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                if ret_val is rv? do {
+                    let src_ptr = if rv.ty().is_vector() {
+                        let tmp = self.entry_alloca_ty(rv.ty(), 16u32)!;
+                        self.builder.store_with(tmp, rv, llvm_kit.Access { alignment: 16u32 })! {
+                            e => return error map_llvm_err(e),
+                        }
+                        tmp.address()
+                    } else {
+                        coerce_to_ptr(self.ctx.*, self.builder.ref, rv)!
+                    }
+                    let base = unsafe { self.builder.indirect(src_ptr, i64_t) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let w0 = self.builder.load(base)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let idx1 = self.const_i64(1u64)!;
+                    let p1 = self.builder.gep_inbounds(base, idx1)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let w1 = self.builder.load(p1)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let agg = self.builder.aggregate(self.f.*, pair_ty, [w0, w1].as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.ret(agg)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let z = self.f.*.zero(pair_ty)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.ret(z)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            },
+            ret_abi == FLOW_RET_ABI_GPRS => {
+                let tot = self.ret_bytes.*;
+                let n_words = ((tot + 7u32) / 8u32).max(1u32).min(4u32).as(usize);
+                var field_tys = Vec<llvm_kit.Type>.with_capacity(n_words);
+                for _ in 0usize..n_words {
+                    field_tys.push(i64_t);
+                }
+                let ret_ty = self.ctx.*.structure(field_tys.as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                if ret_val is rv? do {
+                    let src_ptr = if rv.ty().is_vector() {
+                        let tmp = self.entry_alloca_ty(rv.ty(), 16u32)!;
+                        self.builder.store_with(tmp, rv, llvm_kit.Access { alignment: 16u32 })! {
+                            e => return error map_llvm_err(e),
+                        }
+                        tmp.address()
+                    } else {
+                        coerce_to_ptr(self.ctx.*, self.builder.ref, rv)!
+                    }
+                    let readable = if byte_len > 0u32 { byte_len } else { tot }
+                    let staging = self.entry_alloca((n_words * 8usize).as(u32), 8u32)!;
+                    let z8 = self.const_i8(0u64)!;
+                    let total_v = self.const_i64((n_words * 8usize).as(u64))!;
+                    self.builder.fill_bytes(staging, z8, total_v, .alignment = 8u32)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let copy_n = readable.min((n_words * 8usize).as(u32));
+                    if copy_n > 0u32 {
+                        let src_slot = unsafe { self.builder.indirect(src_ptr, i8_t) }! {
+                            e => return error map_llvm_err(e),
+                        }
+                        self.builder.copy_bytes(staging, src_slot, self.const_i64(copy_n.as(u64))!, .dst_align = 8u32, .src_align = 1u32)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    let st_i64 = unsafe { self.builder.indirect(staging.address(), i64_t) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    var words = Vec<llvm_kit.Value>.with_capacity(n_words);
+                    for wi in 0usize..n_words {
+                        let wp = self.builder.gep_inbounds(st_i64, self.const_i64(wi.as(u64))!)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let wv = self.builder.load(wp)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        words.push(wv);
+                    }
+                    let agg = self.builder.aggregate(self.f.*, ret_ty, words.as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.ret(agg)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let z = self.f.*.zero(ret_ty)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.ret(z)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            },
+            ret_abi == FLOW_RET_ABI_HFA => {
+                let tot = self.ret_bytes.*;
+                let lanes = (tot / 8u32).max(1u32).min(4u32).as(usize);
+                let f64_t = self.ctx.*.floating(.double);
+                var field_tys = Vec<llvm_kit.Type>.with_capacity(lanes);
+                for _ in 0usize..lanes {
+                    field_tys.push(f64_t);
+                }
+                let ret_ty = self.ctx.*.structure(field_tys.as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                if ret_val is rv? do {
+                    let src_ptr = if rv.ty().is_vector() {
+                        let tmp = self.entry_alloca_ty(rv.ty(), 16u32)!;
+                        self.builder.store_with(tmp, rv, llvm_kit.Access { alignment: 16u32 })! {
+                            e => return error map_llvm_err(e),
+                        }
+                        tmp.address()
+                    } else {
+                        coerce_to_ptr(self.ctx.*, self.builder.ref, rv)!
+                    }
+                    let base = unsafe { self.builder.indirect(src_ptr, f64_t) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    var vals = Vec<llvm_kit.Value>.with_capacity(lanes);
+                    for li in 0usize..lanes {
+                        let lp = self.builder.gep_inbounds(base, self.const_i64(li.as(u64))!)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let lv = self.builder.load(lp)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        vals.push(lv);
+                    }
+                    let agg = self.builder.aggregate(self.f.*, ret_ty, vals.as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.ret(agg)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let z = self.f.*.zero(ret_ty)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.ret(z)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            },
+            else => {
+                let rv = if ret_val is v? do {
+                    coerce_to_i64(self.ctx.*, self.builder.ref, v)!
+                } else {
+                    self.const_i64(0u64)!
+                }
+                self.builder.ret(rv)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+        }
+    }
+
+    fn emit_early_exit(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else {
+            self.emit_return_value(self.ret_abi.*, null, null, 0u32, 0u32)!;
+            return;
+        }
+        let kind = self.graph.*.early_exit_kind(pkt).unwrap_or(EarlyExitKind.ret_val);
+        kind match {
+            .break_loop => {
+                return error LlvmBackendErr.VerificationFailed while self.loop_depth.* == 0usize;
+                let top_idx = self.loop_depth.* - 1usize;
+                let (lid, exit_bb, carried) = do {
+                    let lt? = self.loop_stack[top_idx] else { return error LlvmBackendErr.VerificationFailed; }
+                    var phis = Vec<llvm_kit.Value>.new();
+                    phis.extend_from_slice(lt.carried_phis.as_slice());
+                    (lt.loop_id.*, lt.exit_bb.*, phis)
+                };
+                let cur_bb = self.builder.current_block();
+                let n_carried = carried.len();
+                let n_in = pkt.val_in.len_usize();
+                let n_vals = n_in.max(n_carried);
+                var vals = Vec<llvm_kit.Value>.with_capacity(n_vals);
+                for i in 0usize..n_vals {
+                    let raw = if i < n_in {
+                        if self.graph.*.packet_val_in(pkt, i) is fv? do { self.val(fv)! } else { self.const_i64(0u64)! }
+                    } else {
+                        carried.get(i).unwrap()
+                    }
+                    if i < n_carried {
+                        let expected_ty = carried.get(i).unwrap().ty();
+                        vals.push(coerce_to_type(self.ctx.*, self.builder.ref, raw, expected_ty)!);
+                    } else {
+                        vals.push(coerce_to_i64(self.ctx.*, self.builder.ref, raw)!);
+                    }
+                }
+                self.builder.branch(exit_bb)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.record_loop_incoming(
+                    LoopIncoming { loop_id: lid, is_break: true, block: cur_bb, vals: vals },
+                );
+            },
+            .continue_loop => {
+                return error LlvmBackendErr.VerificationFailed while self.loop_depth.* == 0usize;
+                let top_idx = self.loop_depth.* - 1usize;
+                let (header_bb, carried) = do {
+                    let lt? = self.loop_stack[top_idx] else { return error LlvmBackendErr.VerificationFailed; }
+                    var phis = Vec<llvm_kit.Value>.new();
+                    phis.extend_from_slice(lt.carried_phis.as_slice());
+                    (lt.header_bb.*, phis)
+                };
+                let cur_bb = self.builder.current_block();
+                let n_carried = carried.len();
+                let n_in = pkt.val_in.len_usize();
+                for i in 0usize..n_carried {
+                    let phi = carried.get(i).unwrap();
+                    let raw = if i < n_in {
+                        if self.graph.*.packet_val_in(pkt, i) is fv? do { self.val(fv)! } else { phi }
+                    } else {
+                        phi
+                    }
+                    let coerced = coerce_to_type(self.ctx.*, self.builder.ref, raw, phi.ty())!;
+                    self.builder.incoming(phi, cur_bb, coerced)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+                self.builder.branch(header_bb)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .ret_val or .err_propagate => {
+                let ret_abi = self.ret_abi.*;
+                let byte_len = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                let total_bytes = self.graph.*.packet_aux(pkt, 2usize).unwrap_or(byte_len);
+                let rv: ?llvm_kit.Value = if self.graph.*.packet_val_in(pkt, 0usize) is fv0? do {
+                    self.val(fv0)!
+                } else {
+                    null
+                }
+                let sv: ?llvm_kit.Value = if ret_abi == FLOW_RET_ABI_SRET {
+                    if self.graph.*.packet_val_in(pkt, 1usize) is fv1? do { self.val(fv1)! } else { null }
+                } else {
+                    null
+                }
+                self.emit_return_value(ret_abi, rv, sv, byte_len, total_bytes)!;
+            },
+        }
+    }
+}
+
+pub fn emit_flow_fn(
+    ctx: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    f: llvm_kit.Function,
+    unit: *FlowLlvmUnit,
+    abi_info: FlowFnAbiInfo,
+    rodata_view: *FlowRodataView,
+    cfg: *CodegenConfig,
+) -> !LlvmBackendErr void {
+    let graph = unit.graph.*;
+    let root_rid? = graph.root_region.* else { return error LlvmBackendErr.VerificationFailed; }
+    let entry_bb = f.entry();
+    let builder = entry_bb.builder();
+
+    let sret_p: ?llvm_kit.Value = if abi_info.has_sret {
+        f.parameter(0u32)! {
+            e => return error map_llvm_err(e),
+        }
+    } else {
+        null
+    }
+
+    var max_arg_slot = 0usize;
+    var max_extra_outs = 0usize;
+    for r in 0usize..graph.region_count() {
+        if FlowRegionId.from_index(r) is rid? do {
+            if graph.region_row(rid) is rrow? do {
+                let n_res = rrow.results.len_usize();
+                let n_rargs = rrow.args.len_usize();
+                max_extra_outs += n_res.max(n_rargs);
+                for ai in 0usize..n_rargs {
+                    if graph.extra_word(rrow.args.start_usize() + ai) is aw? do {
+                        if FlowValId.new(aw) is afv? do {
+                            let s = afv.slot_index() + 1usize;
+                            if s > max_arg_slot {
+                                max_arg_slot = s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var init_extra = Vec<?Tuple<usize, usize, llvm_kit.Value>>.with_capacity(max_extra_outs);
+    for _ in 0usize..max_extra_outs {
+        init_extra.push(null);
+    }
+    var init_args = Vec<?llvm_kit.Value>.with_capacity(max_arg_slot);
+    for _ in 0usize..max_arg_slot {
+        init_args.push(null);
+    }
+    let n_nodes = graph.node_count();
+    var init_nodes = Vec<?llvm_kit.Value>.with_capacity(n_nodes);
+    for _ in 0usize..n_nodes {
+        init_nodes.push(null);
+    }
+
+    var n_loops = 0usize;
+    var n_incomings = 0usize;
+    for i in 0usize..n_nodes {
+        if FlowNodeId.from_index(i) is nid? do {
+            if graph.hot_row(nid) is h? do {
+                if not h.flags.is_dead {
+                    if h.op == .theta_loop {
+                        n_loops += 1usize;
+                        n_incomings += 1usize;
+                    } else if h.op == .early_exit {
+                        n_incomings += 1usize;
+                    }
+                }
+            }
+        }
+    }
+    var init_loops = Vec<?LoopTarget>.with_capacity(n_loops);
+    for _ in 0usize..n_loops {
+        init_loops.push(null);
+    }
+    var init_incs = Vec<?LoopIncoming>.with_capacity(n_incomings);
+    for _ in 0usize..n_incomings {
+        init_incs.push(null);
+    }
+
+    var state = FlowFnState {
+        ctx: ctx,
+        module: module,
+        f: f,
+        builder: builder,
+        graph: graph,
+        import_syms: unit.import_syms.*,
+        rodata_view: rodata_view,
+        cfg: cfg,
+        arg_vals: init_args,
+        node_vals: init_nodes,
+        region_extra: init_extra,
+        region_extra_len: 0usize,
+        loop_stack: init_loops,
+        loop_depth: 0usize,
+        next_loop_id: 0usize,
+        loop_incomings: init_incs,
+        loop_inc_len: 0usize,
+        sret_param: sret_p,
+        sret_bytes: abi_info.sret_bytes,
+        ret_abi: abi_info.ret_abi,
+        ret_bytes: abi_info.ret_bytes,
+        trap_bb: null,
+    }
+
+    if graph.region_row(root_rid) is root_row? do {
+        let n_params = root_row.args.len_usize();
+        for pi in 0usize..n_params {
+            if graph.extra_word(root_row.args.start_usize() + pi) is raw? do {
+                if FlowValId.new(raw) is fv? do {
+                    let p = f.parameter(pi.as(u32))! {
+                        e => return error map_llvm_err(e),
+                    }
+                    state.set_arg(fv, p);
+                }
+            }
+        }
+    }
+
+    state.emit_region(root_rid)!;
+
+    if not state.builder.is_terminated() {
+        var fallback_ret: ?llvm_kit.Value = null;
+        if graph.region_row(root_rid) is root_row? do {
+            if root_row.results.len_usize() > 0usize {
+                if graph.extra_word(root_row.results.start_usize()) is rw? do {
+                    if FlowValId.new(rw) is rfv? do {
+                        fallback_ret = state.val(rfv)!;
+                    }
+                }
+            }
+        }
+        state.emit_return_value(state.ret_abi, fallback_ret, state.sret_param, state.ret_bytes, state.ret_bytes)!;
+    }
+}

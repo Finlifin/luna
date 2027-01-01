@@ -1,0 +1,1311 @@
+{-
+    `luna_backend_llvm.flow_simd` — Complete FlowIR SIMD -> LLVM IR lowerer.
+
+    Lowers all 55 `luna_flow_ir.SimdSubOp` vector ALU/shuffle/mask/reduction ops,
+    all 6 `luna_flow_ir.SimdMemMode` memory ops (including LLVM 23 opaque-pointer
+    page-fault-safe masked loads/stores), `byte_scan_vec` (modes 0/1/2), and
+    `"__flurry_simd_*"` compiler-rt intrinsic calls directly through `llvm_kit`.
+-}
+use backend.LlvmBackendErr;
+use llvm_kit.{
+    Access,
+    Arithmetic,
+    Builder,
+    Cast,
+    Context,
+    FloatKind,
+    Function,
+    IntPredicate,
+    Intrinsic,
+    Module,
+    ParameterAttribute,
+    Type as LlvmType,
+    Value,
+}
+use luna_base.{TargetSpec, str_as_bytes}
+use luna_flow_ir.{SimdMemMode, SimdSubOp}
+use std.prelude.*;
+
+fn float_kind_for_bits(bits: u32) -> !LlvmBackendErr FloatKind {
+    bits match {
+        16u32 => .half,
+        32u32 => .single,
+        64u32 => .double,
+        _ => error LlvmBackendErr.UnsupportedIirOp,
+    }
+}
+
+fn coerce_vec(ctx: *Context, builder: *Builder, val: Value, target_ty: LlvmType) -> &val !LlvmBackendErr Value {
+    let cur = val.ty();
+    if cur.is_same(target_ty) {
+        return val;
+    }
+    if cur.is_pointer() {
+        let slot = unsafe { builder.indirect(val, target_ty) }! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        return builder.load_with(slot, Access { alignment: 1u32 })! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+    if builder.cast(.bitcast, val, target_ty) is cast_ok! do {
+        return cast_ok;
+    }
+    -- In FlowIR, >8B SIMD vectors crossing untyped `i64` params carry a stack-slot address.
+    if cur.is_integer() and cur.int_width() == 64u32 {
+        let ptr_val = builder.cast(.inttoptr, val, ctx.pointer())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let slot = unsafe { builder.indirect(ptr_val, target_ty) }! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        return builder.load_with(slot, Access { alignment: 1u32 })! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+    error LlvmBackendErr.VerificationFailed
+}
+
+fn coerce_ptr(ctx: *Context, builder: *Builder, val: Value) -> &val Value {
+    if val.ty().is_pointer() {
+        return val;
+    }
+    builder.cast(.inttoptr, val, ctx.pointer())! {
+        _ => val,
+    }
+}
+
+fn coerce_scalar_to_int(ctx: *Context, builder: *Builder, val: Value, target_ty: LlvmType) -> &val !LlvmBackendErr Value {
+    let cur = val.ty();
+    if cur.is_same(target_ty) {
+        return val;
+    }
+    if cur.is_pointer() {
+        let i64_ty = ctx.integer(64u32)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let as_int = builder.cast(.ptrtoint, val, i64_ty)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        if target_ty.is_same(i64_ty) {
+            return as_int;
+        }
+        return builder.integer_cast(as_int, target_ty, false)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+    if cur.is_integer() {
+        return builder.integer_cast(val, target_ty, false)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+    builder.cast(.bitcast, val, target_ty)! {
+        _ => builder.integer_cast(val, target_ty, false)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        },
+    }
+}
+
+fn splat_scalar(
+    ctx: *Context,
+    func: Function,
+    builder: *Builder,
+    lane_ty: LlvmType,
+    lanes: u32,
+    scalar: Value,
+) -> &(func, scalar) !LlvmBackendErr Value {
+    let vec_ty = ctx.vector(lane_ty, lanes)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i32_ty = ctx.integer(32u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let zero_vec = func.zero(vec_ty)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let zero_idx = func.constant_of(i32_ty, 0u64)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let elem = coerce_scalar_to_int(ctx, builder, scalar, lane_ty)!;
+    let seed = builder.insert_lane(zero_vec, elem, zero_idx)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    var indices = Vec<u32>.with_capacity(lanes.as(usize));
+    for i in 0u32..lanes {
+        indices.push(0u32);
+    }
+    builder.shuffle(seed, seed, indices.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+fn splat_const(
+    ctx: *Context,
+    func: Function,
+    builder: *Builder,
+    lane_ty: LlvmType,
+    lanes: u32,
+    bits: u64,
+) -> &func !LlvmBackendErr Value {
+    let c = func.constant_of(lane_ty, bits)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    splat_scalar(ctx, func, builder, lane_ty, lanes, c)
+}
+
+fn icmp_to_bitmask_i64(
+    ctx: *Context,
+    builder: *Builder,
+    lanes: u32,
+    i1_vec: Value,
+) -> &i1_vec !LlvmBackendErr Value {
+    let mask_ty = ctx.integer(lanes)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i64_ty = ctx.integer(64u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let bits = builder.cast(.bitcast, i1_vec, mask_ty)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    return bits while lanes == 64u32;
+    builder.integer_cast(bits, i64_ty, false)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+-- `llvm_kit.Builder.select` validates a scalar `i1` condition. Lower vector
+-- selection via `sext <N x i1> to <N x iB>` + bitwise blend so LLVM folds it
+-- back to native vector select / `vpblendvb` / `bsl`.
+fn blend_from_i1_vec(
+    builder: *Builder,
+    vec_ty: LlvmType,
+    cond_i1_vec: Value,
+    true_vec: Value,
+    false_vec: Value,
+) -> &(cond_i1_vec, true_vec, false_vec) !LlvmBackendErr Value {
+    let expanded = builder.cast(.sext, cond_i1_vec, vec_ty)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let delta = builder.arithmetic(.bit_xor, true_vec, false_vec)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let masked = builder.arithmetic(.bit_and, expanded, delta)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    builder.arithmetic(.bit_xor, false_vec, masked)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+fn call_vector_intrinsic(
+    module: *Module,
+    builder: *Builder,
+    which: Intrinsic,
+    ty: LlvmType,
+    args: Slice<Value>,
+) -> &(module, args) !LlvmBackendErr Value {
+    let intr = module.intrinsic(which, ty)! {
+        _ => return error LlvmBackendErr.UnsupportedIirOp,
+    }
+    builder.call(intr, args)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+-- 16-byte lane-local `pshufb`-compatible LUT lookup:
+-- bit 7 set (`idx <s 0`) zeroes the lane; otherwise selects `table[idx & 0x0F]`.
+fn emit_shuf_lut_16b(
+    ctx: *Context,
+    module: *Module,
+    func: Function,
+    builder: *Builder,
+    target: TargetSpec,
+    table: Value,
+    idx: Value,
+) -> &(ctx, module, func, table, idx) !LlvmBackendErr Value {
+    let i8_ty = ctx.integer(8u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let v16i8 = ctx.vector(i8_ty, 16u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    if target.arch == .aarch64 {
+        -- NEON `tbl1` zeroes for `idx >= 16`. Masking with `0x8F` maps `0..127 -> 0..15`
+        -- and preserves bit 7 (`>= 128 >= 16 -> 0`), matching `pshufb` exactly.
+        let mask_8f = splat_const(ctx, func, builder, i8_ty, 16u32, 0x8Fu64)!;
+        let ctrl = builder.arithmetic(.bit_and, idx, mask_8f)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let sig = [v16i8, v16i8];
+        let f = module.declare("llvm.aarch64.neon.tbl1.v16i8", v16i8, sig.as_slice(), .reuse = true)! {
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        return builder.call(f, [table, ctrl].as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+
+    let i32_ty = ctx.integer(32u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let zero_i8 = func.constant_of(i8_ty, 0u64)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let mask_0f = func.constant_of(i8_ty, 0x0Fu64)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    var out = func.zero(v16i8)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    for i in 0u32..16u32 {
+        let at = func.constant_of(i32_ty, i.as(u64))! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let raw_idx = builder.extract_lane(idx, at)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let is_neg = builder.compare(.slt, raw_idx, zero_i8)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let slot = builder.arithmetic(.bit_and, raw_idx, mask_0f)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let picked = builder.extract_lane(table, slot)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let lane = builder.select(is_neg, zero_i8, picked)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        out = builder.insert_lane(out, lane, at)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+    }
+    out
+}
+
+fn emit_shuf_lut_32b(
+    ctx: *Context,
+    module: *Module,
+    func: Function,
+    builder: *Builder,
+    target: TargetSpec,
+    table: Value,
+    idx: Value,
+) -> &(ctx, module, func, table, idx) !LlvmBackendErr Value {
+    var lo_mask = Vec<u32>.with_capacity(16usize);
+    var hi_mask = Vec<u32>.with_capacity(16usize);
+    var join_mask = Vec<u32>.with_capacity(32usize);
+    for i in 0u32..16u32 {
+        lo_mask.push(i);
+        hi_mask.push(i + 16u32);
+    }
+    for i in 0u32..32u32 {
+        join_mask.push(i);
+    }
+    let tbl_lo = builder.shuffle(table, table, lo_mask.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let tbl_hi = builder.shuffle(table, table, hi_mask.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let idx_lo = builder.shuffle(idx, idx, lo_mask.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let idx_hi = builder.shuffle(idx, idx, hi_mask.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let res_lo = emit_shuf_lut_16b(ctx, module, func, builder, target, tbl_lo, idx_lo)!;
+    let res_hi = emit_shuf_lut_16b(ctx, module, func, builder, target, tbl_hi, idx_hi)!;
+    builder.shuffle(res_lo, res_hi, join_mask.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+fn emit_shuf_lut_generic(
+    ctx: *Context,
+    func: Function,
+    builder: *Builder,
+    lane_ty: LlvmType,
+    vec_ty: LlvmType,
+    lanes: u32,
+    table: Value,
+    idx: Value,
+) -> &(func, table, idx) !LlvmBackendErr Value {
+    let i32_ty = ctx.integer(32u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let zero_lane = func.constant_of(lane_ty, 0u64)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let zero_i32 = func.constant_of(i32_ty, 0u64)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let limit_i32 = func.constant_of(i32_ty, lanes.as(u64))! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    var out = func.zero(vec_ty)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    for i in 0u32..lanes {
+        let at = func.constant_of(i32_ty, i.as(u64))! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let raw_idx = builder.extract_lane(idx, at)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let idx_i32 = builder.integer_cast(raw_idx, i32_ty, false)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let valid = builder.compare(.ult, idx_i32, limit_i32)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let safe_idx = builder.select(valid, idx_i32, zero_i32)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let picked = builder.extract_lane(table, safe_idx)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let lane = builder.select(valid, picked, zero_lane)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        out = builder.insert_lane(out, lane, at)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+    }
+    out
+}
+
+pub fn emit_simd_op(
+    ctx: *Context,
+    module: *Module,
+    func: Function,
+    builder: *Builder,
+    target: TargetSpec,
+    sub: SimdSubOp,
+    lane_bits: u32,
+    lanes: u32,
+    imm: u32,
+    args: Slice<Value>,
+) -> &(ctx, module, func, args) !LlvmBackendErr Value {
+    let lb = if lane_bits == 0u32 { 8u32 } else { lane_bits }
+    let ln = if lanes == 0u32 { (128u32 / lb).max(1u32) } else { lanes }
+    let lane_ty = ctx.integer(lb)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let vec_ty = ctx.vector(lane_ty, ln)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i32_ty = ctx.integer(32u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i64_ty = ctx.integer(64u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+
+    sub match {
+        .splat => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            splat_scalar(ctx, func, builder, lane_ty, ln, args[0usize].*)
+        },
+        .cmpeq or .cmpgt_s or .cmplt_u => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let pred: IntPredicate = sub match {
+                .cmpeq => .eq,
+                .cmpgt_s => .sgt,
+                _ => .ult,
+            }
+            let cmp = builder.compare(pred, va, vb)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            builder.cast(.sext, cmp, vec_ty)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .bit_and or .bit_or or .bit_xor or .add or .sub or .mul => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let op: Arithmetic = sub match {
+                .bit_and => .bit_and,
+                .bit_or => .bit_or,
+                .bit_xor => .bit_xor,
+                .add => .add,
+                .sub => .sub,
+                _ => .mul,
+            }
+            builder.arithmetic(op, va, vb)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .bit_andnot => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let ones = splat_const(ctx, func, builder, lane_ty, ln, u64.MAX)!;
+            let inv_a = builder.arithmetic(.bit_xor, va, ones)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            builder.arithmetic(.bit_and, inv_a, vb)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .bit_not => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let ones = splat_const(ctx, func, builder, lane_ty, ln, u64.MAX)!;
+            builder.arithmetic(.bit_xor, va, ones)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .mul_u32_to_u64 => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let total_bits = lb * ln;
+            let lanes64 = (total_bits / 64u32).max(1u32);
+            let vec64_ty = ctx.vector(i64_ty, lanes64)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let va64 = coerce_vec(ctx, builder, args[0usize].*, vec64_ty)!;
+            let vb64 = coerce_vec(ctx, builder, args[1usize].*, vec64_ty)!;
+            let mask32 = splat_const(ctx, func, builder, i64_ty, lanes64, 0xFFFF_FFFFu64)!;
+            let lo_a = builder.arithmetic(.bit_and, va64, mask32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let lo_b = builder.arithmetic(.bit_and, vb64, mask32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let prod = builder.arithmetic(.mul, lo_a, lo_b)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            coerce_vec(ctx, builder, prod, vec_ty)
+        },
+        .min_u or .max_u or .min_s or .max_s => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let intr: Intrinsic = sub match {
+                .min_u => .umin,
+                .max_u => .umax,
+                .min_s => .smin,
+                _ => .smax,
+            }
+            call_vector_intrinsic(module, builder, intr, vec_ty, [va, vb].as_slice())
+        },
+        .shuf_lut => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            if lb == 8u32 and ln == 16u32 {
+                return emit_shuf_lut_16b(ctx, module, func, builder, target, va, vb);
+            }
+            if lb == 8u32 and ln == 32u32 {
+                return emit_shuf_lut_32b(ctx, module, func, builder, target, va, vb);
+            }
+            emit_shuf_lut_generic(ctx, func, builder, lane_ty, vec_ty, ln, va, vb)
+        },
+        .msb_mask => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let zero = func.zero(vec_ty)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let cmp = builder.compare(.slt, va, zero)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            icmp_to_bitmask_i64(ctx, builder, ln, cmp)
+        },
+        .srl_nibble => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let total_bytes = ((lb * ln) / 8u32).max(1u32);
+            let i8_ty = ctx.integer(8u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let v8_ty = ctx.vector(i8_ty, total_bytes)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let va = coerce_vec(ctx, builder, args[0usize].*, v8_ty)!;
+            let shift_amt = if imm != 0u32 and imm < 8u32 { imm.as(u64) } else { 4u64 }
+            let shift_v = splat_const(ctx, func, builder, i8_ty, total_bytes, shift_amt)!;
+            let res = builder.arithmetic(.lshr, va, shift_v)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            coerce_vec(ctx, builder, res, vec_ty)
+        },
+        .select => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 3usize;
+            let vm = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vt = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let vf = coerce_vec(ctx, builder, args[2usize].*, vec_ty)!;
+            let zero = func.zero(vec_ty)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let cond = builder.compare(.ne, vm, zero)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            blend_from_i1_vec(builder, vec_ty, cond, vt, vf)
+        },
+        .select_bitmask => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 3usize;
+            let vt = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let vf = coerce_vec(ctx, builder, args[2usize].*, vec_ty)!;
+            let mask_int_ty = ctx.integer(ln)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let mask_bits = builder.integer_cast(args[0usize].*, mask_int_ty, false)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let i1_ty = ctx.integer(1u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let i1_vec_ty = ctx.vector(i1_ty, ln)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let cond = builder.cast(.bitcast, mask_bits, i1_vec_ty)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            blend_from_i1_vec(builder, vec_ty, cond, vt, vf)
+        },
+        .extract_lane => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let idx_val = if imm < ln or args.len() < 2usize {
+                func.constant_of(i32_ty, (imm % ln).as(u64))! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            } else {
+                let dyn_i32 = builder.integer_cast(args[1usize].*, i32_ty, false)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                let bound = func.constant_of(i32_ty, ln.as(u64))! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                let zero_i32 = func.constant_of(i32_ty, 0u64)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                let ok = builder.compare(.ult, dyn_i32, bound)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                builder.select(ok, dyn_i32, zero_i32)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            }
+            let lane = builder.extract_lane(va, idx_val)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            builder.integer_cast(lane, i64_ty, false)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .cmpeq_mask
+        or .cmpne_mask
+        or .cmplt_u_mask
+        or .cmple_u_mask
+        or .cmpgt_u_mask
+        or .cmpge_u_mask
+        or .cmplt_s_mask
+        or .cmple_s_mask
+        or .cmpgt_s_mask
+        or .cmpge_s_mask => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let pred: IntPredicate = sub match {
+                .cmpeq_mask => .eq,
+                .cmpne_mask => .ne,
+                .cmplt_u_mask => .ult,
+                .cmple_u_mask => .ule,
+                .cmpgt_u_mask => .ugt,
+                .cmpge_u_mask => .uge,
+                .cmplt_s_mask => .slt,
+                .cmple_s_mask => .sle,
+                .cmpgt_s_mask => .sgt,
+                _ => .sge,
+            }
+            let cmp = builder.compare(pred, va, vb)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            icmp_to_bitmask_i64(ctx, builder, ln, cmp)
+        },
+        .reduce_add
+        or .reduce_xor
+        or .reduce_min_s
+        or .reduce_max_s
+        or .reduce_min_u
+        or .reduce_max_u => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let idx0 = func.constant_of(i32_ty, 0u64)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            var acc = builder.extract_lane(va, idx0)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            for i in 1u32..ln {
+                let at = func.constant_of(i32_ty, i.as(u64))! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                let elem = builder.extract_lane(va, at)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                acc = sub match {
+                    .reduce_add => builder.arithmetic(.add, acc, elem)! {
+                        _ => return error LlvmBackendErr.VerificationFailed,
+                    },
+                    .reduce_xor => builder.arithmetic(.bit_xor, acc, elem)! {
+                        _ => return error LlvmBackendErr.VerificationFailed,
+                    },
+                    .reduce_min_s => call_vector_intrinsic(module, builder, .smin, lane_ty, [acc, elem].as_slice())!,
+                    .reduce_max_s => call_vector_intrinsic(module, builder, .smax, lane_ty, [acc, elem].as_slice())!,
+                    .reduce_min_u => call_vector_intrinsic(module, builder, .umin, lane_ty, [acc, elem].as_slice())!,
+                    _ => call_vector_intrinsic(module, builder, .umax, lane_ty, [acc, elem].as_slice())!,
+                }
+            }
+            let signed = sub matches .reduce_min_s or .reduce_max_s;
+            builder.integer_cast(acc, i64_ty, signed)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .shl_imm or .shr_u_imm or .sar_s_imm => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let k = imm % lb;
+            return va while k == 0u32;
+            let shift_v = splat_const(ctx, func, builder, lane_ty, ln, k.as(u64))!;
+            let op: Arithmetic = sub match {
+                .shl_imm => .shl,
+                .shr_u_imm => .lshr,
+                _ => .ashr,
+            }
+            builder.arithmetic(op, va, shift_v)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .rotr_imm => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let k = imm % lb;
+            return va while k == 0u32;
+            let shift_v = splat_const(ctx, func, builder, lane_ty, ln, k.as(u64))!;
+            call_vector_intrinsic(module, builder, .fshr, vec_ty, [va, va, shift_v].as_slice())
+        },
+        .shl_vec or .shr_u_vec or .sar_s_vec => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let mask_v = splat_const(ctx, func, builder, lane_ty, ln, (lb - 1u32).as(u64))!;
+            let bounded = builder.arithmetic(.bit_and, vb, mask_v)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let op: Arithmetic = sub match {
+                .shl_vec => .shl,
+                .shr_u_vec => .lshr,
+                _ => .ashr,
+            }
+            builder.arithmetic(op, va, bounded)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .shl_scalar or .shr_u_scalar or .sar_s_scalar => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let shift_raw = splat_scalar(ctx, func, builder, lane_ty, ln, args[1usize].*)!;
+            let mask_v = splat_const(ctx, func, builder, lane_ty, ln, (lb - 1u32).as(u64))!;
+            let bounded = builder.arithmetic(.bit_and, shift_raw, mask_v)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let op: Arithmetic = sub match {
+                .shl_scalar => .shl,
+                .shr_u_scalar => .lshr,
+                _ => .ashr,
+            }
+            builder.arithmetic(op, va, bounded)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .interleave_lo or .interleave_hi => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+            let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+            let start = if sub == .interleave_hi { ln / 2u32 } else { 0u32 }
+            var indices = Vec<u32>.with_capacity(ln.as(usize));
+            for i in 0u32..ln {
+                indices.push(start + i / 2u32 + (i % 2u32) * ln);
+            }
+            builder.shuffle(va, vb, indices.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .float_add or .float_sub or .float_mul or .float_div => {
+            return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+            let fk = float_kind_for_bits(lb)!;
+            let fp_vec_ty = ctx.vector(ctx.floating(fk), ln)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let fa = coerce_vec(ctx, builder, args[0usize].*, fp_vec_ty)!;
+            let fb = coerce_vec(ctx, builder, args[1usize].*, fp_vec_ty)!;
+            let op: Arithmetic = sub match {
+                .float_add => .fadd,
+                .float_sub => .fsub,
+                .float_mul => .fmul,
+                _ => .fdiv,
+            }
+            let res_fp = builder.arithmetic(op, fa, fb)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            coerce_vec(ctx, builder, res_fp, vec_ty)
+        },
+    }
+}
+
+pub fn emit_simd_mem(
+    ctx: *Context,
+    module: *Module,
+    func: Function,
+    builder: *Builder,
+    mode: SimdMemMode,
+    width_bytes: u32,
+    disp: i32,
+    lane_bits: u32,
+    ptr_val: Value,
+    val_or_mask: ?Value,
+    third: ?Value,
+) -> &(ctx, module, func, ptr_val, val_or_mask, third) !LlvmBackendErr ?Value {
+    let lb = if lane_bits == 0u32 { 8u32 } else { lane_bits }
+    let lane_bytes = (lb / 8u32).max(1u32);
+    let w_bytes = if width_bytes == 0u32 { 16u32 } else { width_bytes }
+    let lanes = (w_bytes / lane_bytes).max(1u32);
+
+    let lane_ty = ctx.integer(lb)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let vec_ty = ctx.vector(lane_ty, lanes)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i8_ty = ctx.integer(8u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i64_ty = ctx.integer(64u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let ptr_ty = ctx.pointer();
+
+    let base_ptr = coerce_ptr(ctx, builder, ptr_val);
+    let effective_ptr = if disp != 0i32 {
+        let byte_slot = unsafe { builder.indirect(base_ptr, i8_ty) }! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let off_val = func.constant_of(i64_ty, disp.as(i64)'bitvec.as(u64))! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let shifted = builder.gep_inbounds(byte_slot, off_val)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        shifted.address()
+    } else {
+        base_ptr
+    }
+
+    let aligned_width = if w_bytes.as(usize).is_power_of_two() { w_bytes } else { 1u32 }
+
+    mode match {
+        .loadu or .loada => {
+            let align = if mode == .loada { aligned_width } else { 1u32 }
+            let slot = unsafe { builder.indirect(effective_ptr, vec_ty) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let loaded = builder.load_with(slot, Access { alignment: align })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            loaded
+        },
+        .storeu or .storea => {
+            let raw_val? = val_or_mask else { return error LlvmBackendErr.VerificationFailed; }
+            let align = if mode == .storea { aligned_width } else { 1u32 }
+            let coerced = coerce_vec(ctx, builder, raw_val, vec_ty)!;
+            let slot = unsafe { builder.indirect(effective_ptr, vec_ty) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            builder.store_with(slot, coerced, Access { alignment: align })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            null
+        },
+        .masked_load => {
+            let mask_u64? = val_or_mask else { return error LlvmBackendErr.VerificationFailed; }
+            let passthru = third match {
+                v? => coerce_vec(ctx, builder, v, vec_ty)!,
+                null => func.zero(vec_ty)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                },
+            }
+            let mask_int_ty = ctx.integer(lanes)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let mask_trunc = coerce_scalar_to_int(ctx, builder, mask_u64, mask_int_ty)!;
+            let i1_ty = ctx.integer(1u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let i1_vec_ty = ctx.vector(i1_ty, lanes)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let mask_vec = builder.cast(.bitcast, mask_trunc, i1_vec_ty)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let intr_name = std.fmt.format("llvm.masked.load.v{}i{}.p0", lanes, lb);
+            let params = [ptr_ty, i1_vec_ty, vec_ty];
+            let f = module.declare(intr_name.as_str(), vec_ty, params.as_slice(), .reuse = true)! {
+                _ => return error LlvmBackendErr.UnsupportedIirOp,
+            }
+            let site = builder.call_site(f, [effective_ptr, mask_vec, passthru].as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            site.parameter_attribute(0u32, ParameterAttribute.align(1u32))! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            site.result()! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        .masked_store => {
+            let mask_u64? = val_or_mask else { return error LlvmBackendErr.VerificationFailed; }
+            let raw_val? = third else { return error LlvmBackendErr.VerificationFailed; }
+            let coerced = coerce_vec(ctx, builder, raw_val, vec_ty)!;
+            let mask_int_ty = ctx.integer(lanes)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let mask_trunc = coerce_scalar_to_int(ctx, builder, mask_u64, mask_int_ty)!;
+            let i1_ty = ctx.integer(1u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let i1_vec_ty = ctx.vector(i1_ty, lanes)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let mask_vec = builder.cast(.bitcast, mask_trunc, i1_vec_ty)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let intr_name = std.fmt.format("llvm.masked.store.v{}i{}.p0", lanes, lb);
+            let params = [vec_ty, ptr_ty, i1_vec_ty];
+            let f = module.procedure(intr_name.as_str(), params.as_slice(), .reuse = true)! {
+                _ => return error LlvmBackendErr.UnsupportedIirOp,
+            }
+            let site = builder.call_site(f, [coerced, effective_ptr, mask_vec].as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            site.parameter_attribute(1u32, ParameterAttribute.align(1u32))! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            null
+        },
+    }
+}
+
+pub fn emit_byte_scan_vec(
+    ctx: *Context,
+    module: *Module,
+    func: Function,
+    builder: *Builder,
+    target: TargetSpec,
+    mode: u32,
+    arg0: Value,
+    arg1: Value,
+) -> &(ctx, module, func, arg0, arg1) !LlvmBackendErr Value {
+    let i8_ty = ctx.integer(8u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let i64_ty = ctx.integer(64u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let ptr0 = coerce_ptr(ctx, builder, arg0);
+
+    mode match {
+        0u32 => {
+            let v16i8 = ctx.vector(i8_ty, 16u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let slot = unsafe { builder.indirect(ptr0, v16i8) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let chunk = builder.load_with(slot, Access { alignment: 1u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let needle_vec = splat_scalar(ctx, func, builder, i8_ty, 16u32, arg1)!;
+            let cmp = builder.compare(.eq, chunk, needle_vec)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            icmp_to_bitmask_i64(ctx, builder, 16u32, cmp)
+        },
+        1u32 => {
+            let v32i8 = ctx.vector(i8_ty, 32u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let ptr1 = coerce_ptr(ctx, builder, arg1);
+            let chunk_slot = unsafe { builder.indirect(ptr0, v32i8) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let lut_slot = unsafe { builder.indirect(ptr1, v32i8) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let chunk = builder.load_with(chunk_slot, Access { alignment: 1u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let lut = builder.load_with(lut_slot, Access { alignment: 1u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let shuf = emit_shuf_lut_32b(ctx, module, func, builder, target, lut, chunk)!;
+            let maxed = call_vector_intrinsic(module, builder, .umax, v32i8, [shuf, chunk].as_slice())!;
+            let zero = func.zero(v32i8)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let cmp = builder.compare(.slt, maxed, zero)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            icmp_to_bitmask_i64(ctx, builder, 32u32, cmp)
+        },
+        2u32 => {
+            let v32i8 = ctx.vector(i8_ty, 32u32)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let ptr1 = coerce_ptr(ctx, builder, arg1);
+            let src_slot = unsafe { builder.indirect(ptr0, v32i8) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let dst_slot = unsafe { builder.indirect(ptr1, v32i8) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let chunk = builder.load_with(src_slot, Access { alignment: 1u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            builder.store_with(dst_slot, chunk, Access { alignment: 1u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            func.constant_of(i64_ty, 32u64)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        },
+        _ => error LlvmBackendErr.UnsupportedIirOp,
+    }
+}
+
+struct RtSimdShape {
+    bits: u32,
+    lanes: u32,
+    signed: bool,
+    is_float: bool,
+}
+
+derive Clone, Copy, Eq for RtSimdShape;
+
+fn parse_u32_ascii(bytes: Slice<u8>, start: usize, end: usize) -> ?u32 {
+    return null while start >= end;
+    var acc = 0u32;
+    for i in start..end {
+        let b = bytes[i].*;
+        return null while b < 48u8 or b > 57u8;
+        acc = acc * 10u32 + (b - 48u8).as(u32);
+    }
+    acc
+}
+
+-- Parses a trailing `_<i|u|f><bits>x<lanes>` suffix (e.g. `f32x4`, `i16x8`, `u8x16`).
+fn parse_shape_token(token: str) -> ?RtSimdShape {
+    let bytes = str_as_bytes(token);
+    return null while bytes.len() < 4usize;
+    let lead = bytes[0usize].*;
+    let (is_float, signed) = lead match {
+        102u8 => (true, true), -- 'f'
+        105u8 => (false, true), -- 'i'
+        117u8 => (false, false), -- 'u'
+        _ => return null,
+    }
+    var x_pos = bytes.len();
+    for i in 1usize..bytes.len() {
+        if bytes[i].* == 120u8 { -- 'x'
+            x_pos = i;
+            break;
+        }
+    }
+    return null while x_pos >= bytes.len() or x_pos <= 1usize;
+    let bits? = parse_u32_ascii(bytes, 1usize, x_pos) else { return null; }
+    let lanes? = parse_u32_ascii(bytes, x_pos + 1usize, bytes.len()) else { return null; }
+    return null while bits == 0u32 or lanes == 0u32;
+    RtSimdShape { bits: bits, lanes: lanes, signed: signed, is_float: is_float }
+}
+
+fn find_last_underscore(s: str) -> ?usize {
+    let bytes = str_as_bytes(s);
+    var i = bytes.len();
+    while i > 0usize {
+        i -= 1usize;
+        if bytes[i].* == 95u8 { -- '_'
+            return i;
+        }
+    }
+    null
+}
+
+fn shape_elem_ty(ctx: *Context, s: RtSimdShape) -> &ctx !LlvmBackendErr LlvmType {
+    if s.is_float {
+        let fk = float_kind_for_bits(s.bits)!;
+        return ctx.floating(fk);
+    }
+    ctx.integer(s.bits)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+fn shape_vec_ty(ctx: *Context, s: RtSimdShape) -> &ctx !LlvmBackendErr LlvmType {
+    let elem = shape_elem_ty(ctx, s)!;
+    ctx.vector(elem, s.lanes)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+pub fn emit_compiler_rt_simd(
+    ctx: *Context,
+    module: *Module,
+    func: Function,
+    builder: *Builder,
+    name: str,
+    args: Slice<Value>,
+) -> &(ctx, module, func, args) !LlvmBackendErr ?Value {
+    let prefix = "__flurry_simd_";
+    return null while not name.starts_with(prefix);
+    let rest? = name.slice(prefix.len().as(u64), name.len().as(u64)) else { return null; }
+
+    -- Split optional trailing `_<dst_shape>` and optional second `_<src_shape>` (for `cast`).
+    var op_name = rest;
+    var primary_shape: ?RtSimdShape = null;
+    var secondary_shape: ?RtSimdShape = null;
+    if find_last_underscore(op_name) is idx1? do {
+        if op_name.slice((idx1 + 1usize).as(u64), op_name.len().as(u64)) is tok1? do {
+            if parse_shape_token(tok1) is s1? do {
+                primary_shape = s1;
+                op_name = op_name.slice(0u64, idx1.as(u64)).unwrap_or(op_name);
+                if find_last_underscore(op_name) is idx2? do {
+                    if op_name.slice((idx2 + 1usize).as(u64), op_name.len().as(u64)) is tok2? do {
+                        if parse_shape_token(tok2) is s2? do {
+                            secondary_shape = s1;
+                            primary_shape = s2;
+                            op_name = op_name.slice(0u64, idx2.as(u64)).unwrap_or(op_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_fp_default = op_name == "sqrt"
+        or op_name == "floor"
+        or op_name == "ceil"
+        or op_name == "trunc"
+        or op_name == "round"
+        or op_name == "fabs"
+        or op_name == "fma";
+    let shape = primary_shape.unwrap_or(
+        RtSimdShape {
+            bits: 32u32,
+            lanes: 4u32,
+            signed: is_fp_default,
+            is_float: is_fp_default,
+        },
+    );
+    let vec_ty = shape_vec_ty(ctx, shape)!;
+    let elem_ty = shape_elem_ty(ctx, shape)!;
+    let i32_ty = ctx.integer(32u32)! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+
+    -- Unary floating-point intrinsics
+    if
+        op_name == "sqrt"
+            or op_name == "floor"
+            or op_name == "ceil"
+            or op_name == "trunc"
+            or op_name == "round"
+            or op_name == "fabs"
+    {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let intr: Intrinsic = when {
+            op_name == "sqrt" => .sqrt,
+            op_name == "floor" => .floor,
+            op_name == "ceil" => .ceil,
+            op_name == "trunc" => .trunc,
+            op_name == "round" => .roundeven,
+            else => .fabs,
+        }
+        return call_vector_intrinsic(module, builder, intr, vec_ty, [va].as_slice())!;
+    }
+
+    -- Ternary FMA
+    if op_name == "fma" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 3usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+        let vc = coerce_vec(ctx, builder, args[2usize].*, vec_ty)!;
+        return call_vector_intrinsic(module, builder, .fma, vec_ty, [va, vb, vc].as_slice())!;
+    }
+
+    -- Bit-manipulation intrinsics
+    if op_name == "ctpop" or op_name == "bswap" or op_name == "bitreverse" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        if op_name == "bswap" and shape.bits == 8u32 {
+            return va;
+        }
+        let intr: Intrinsic = when {
+            op_name == "ctpop" => .ctpop,
+            op_name == "bswap" => .bswap,
+            else => .bitreverse,
+        }
+        return call_vector_intrinsic(module, builder, intr, vec_ty, [va].as_slice())!;
+    }
+
+    if op_name == "ctlz" or op_name == "cttz" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let intr: Intrinsic = if op_name == "ctlz" { .ctlz } else { .cttz }
+        let zero_undef = func.boolean(false);
+        return call_vector_intrinsic(module, builder, intr, vec_ty, [va, zero_undef].as_slice())!;
+    }
+
+    -- Saturating arithmetic
+    if
+        op_name == "sat_add"
+            or op_name == "sat_sub"
+            or op_name == "sadd_sat"
+            or op_name == "uadd_sat"
+            or op_name == "ssub_sat"
+            or op_name == "usub_sat"
+    {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+        let intr: Intrinsic = when {
+            op_name == "sadd_sat" => .sadd_sat,
+            op_name == "uadd_sat" => .uadd_sat,
+            op_name == "ssub_sat" => .ssub_sat,
+            op_name == "usub_sat" => .usub_sat,
+            op_name == "sat_add" => if shape.signed { .sadd_sat } else { .uadd_sat },
+            else => if shape.signed { .ssub_sat } else { .usub_sat },
+        }
+        return call_vector_intrinsic(module, builder, intr, vec_ty, [va, vb].as_slice())!;
+    }
+
+    -- Division & remainder
+    if op_name == "div" or op_name == "sdiv" or op_name == "udiv" or op_name == "fdiv" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+        let op: Arithmetic = when {
+            op_name == "fdiv" or shape.is_float => .fdiv,
+            op_name == "sdiv" or shape.signed => .sdiv,
+            else => .udiv,
+        }
+        return builder.arithmetic(op, va, vb)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+
+    if op_name == "rem" or op_name == "srem" or op_name == "urem" or op_name == "frem" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 2usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
+        let op: Arithmetic = when {
+            op_name == "frem" or shape.is_float => .frem,
+            op_name == "srem" or shape.signed => .srem,
+            else => .urem,
+        }
+        return builder.arithmetic(op, va, vb)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+
+    -- Lane reverse
+    if op_name == "reverse" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        var indices = Vec<u32>.with_capacity(shape.lanes.as(usize));
+        for i in 0u32..shape.lanes {
+            indices.push(shape.lanes - 1u32 - i);
+        }
+        return builder.shuffle(va, va, indices.as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+
+    -- Horizontal reductions (`reduce_mul`, `reduce_and`, `reduce_or`, plus `reduce_add`/`xor`/`min`/`max`)
+    if
+        op_name == "reduce_mul"
+            or op_name == "reduce_and"
+            or op_name == "reduce_or"
+            or op_name == "reduce_add"
+            or op_name == "reduce_xor"
+            or op_name == "reduce_min"
+            or op_name == "reduce_max"
+    {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let idx0 = func.constant_of(i32_ty, 0u64)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        var acc = builder.extract_lane(va, idx0)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        for i in 1u32..shape.lanes {
+            let at = func.constant_of(i32_ty, i.as(u64))! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            let elem = builder.extract_lane(va, at)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            if op_name == "reduce_min" or op_name == "reduce_max" {
+                let intr: Intrinsic = when {
+                    shape.is_float => if op_name == "reduce_min" { .minnum } else { .maxnum },
+                    shape.signed => if op_name == "reduce_min" { .smin } else { .smax },
+                    else => if op_name == "reduce_min" { .umin } else { .umax },
+                }
+                acc = call_vector_intrinsic(module, builder, intr, elem_ty, [acc, elem].as_slice())!;
+            } else {
+                let op: Arithmetic = when {
+                    op_name == "reduce_mul" => if shape.is_float { .fmul } else { .mul },
+                    op_name == "reduce_add" => if shape.is_float { .fadd } else { .add },
+                    op_name == "reduce_and" => .bit_and,
+                    op_name == "reduce_or" => .bit_or,
+                    else => .bit_xor,
+                }
+                acc = builder.arithmetic(op, acc, elem)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            }
+        }
+        return acc;
+    }
+
+    -- Vector element cast (`__flurry_simd_cast_<src>_<dst>`)
+    if op_name == "cast" {
+        return error LlvmBackendErr.VerificationFailed while args.len() < 1usize;
+        let dst_shape? = secondary_shape else { return error LlvmBackendErr.UnsupportedIirOp; }
+        return error LlvmBackendErr.VerificationFailed while shape.lanes != dst_shape.lanes;
+        let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
+        let dst_ty = shape_vec_ty(ctx, dst_shape)!;
+        if shape.is_float == dst_shape.is_float and shape.bits == dst_shape.bits {
+            return va;
+        }
+        let cast_op: Cast = when {
+            shape.is_float and dst_shape.is_float => if shape.bits < dst_shape.bits { .fpext } else { .fptrunc },
+            shape.is_float and not dst_shape.is_float => if dst_shape.signed { .fptosi } else { .fptoui },
+            not shape.is_float and dst_shape.is_float => if shape.signed { .sitofp } else { .uitofp },
+            shape.bits > dst_shape.bits => .trunc,
+            shape.signed => .sext,
+            else => .zext,
+        }
+        return builder.cast(cast_op, va, dst_ty)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
+
+    error LlvmBackendErr.UnsupportedIirOp
+}

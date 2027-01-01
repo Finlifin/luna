@@ -47,6 +47,49 @@ impl AsCell for LlvmType {
     spec fn as_cell(self) -> MemoryView = self.context;
 }
 
+impl LlvmType {
+    pub fn is_same(self, other: Self) -> bool = self.raw == other.raw;
+
+    pub fn type_kind(self) -> i32 = unsafe { self.context.api.*.LLVMGetTypeKind.get()(self.raw) };
+
+    pub fn is_void(self) -> bool = self.type_kind() == 0i32;
+
+    pub fn is_half(self) -> bool = self.type_kind() == 1i32;
+
+    pub fn is_float(self) -> bool = self.type_kind() == 2i32;
+
+    pub fn is_double(self) -> bool = self.type_kind() == 3i32;
+
+    pub fn is_bfloat(self) -> bool = self.type_kind() == 18i32;
+
+    pub fn is_integer(self) -> bool = self.type_kind() == 8i32;
+
+    pub fn is_struct(self) -> bool = self.type_kind() == 10i32;
+
+    pub fn is_array(self) -> bool = self.type_kind() == 11i32;
+
+    pub fn is_pointer(self) -> bool = self.type_kind() == 12i32;
+
+    pub fn is_vector(self) -> bool = self.type_kind() == 13i32;
+
+    pub fn int_width(self) -> u32 {
+        return 0u32 while not self.is_integer();
+        unsafe { self.context.api.*.LLVMGetIntTypeWidth.get()(self.raw) }
+    }
+
+    pub fn vector_len(self) -> u32 {
+        return 0u32 while not self.is_vector();
+        unsafe { self.context.api.*.LLVMGetVectorSize.get()(self.raw) }
+    }
+
+    pub fn element_type(self) -> &self ?LlvmType {
+        let k = self.type_kind();
+        return null while k != 11i32 and k != 13i32;
+        let raw = unsafe { self.context.api.*.LLVMGetElementType.get()(self.raw) }
+        LlvmType { context: self.context, raw: raw }
+    }
+}
+
 impl Context {
     pub fn new(api: *Llvm) -> &api Self {
         -- Creates a fresh, independently owned LLVM context.
@@ -320,7 +363,125 @@ impl AsCell for Global {
     spec fn as_cell(self) -> MemoryView = self.module;
 }
 
+impl Global {
+    pub fn set_initializer(self, initializer: Value) -> !LlvmErr void {
+        return error LlvmErr.FunctionMismatch while initializer.module != self.module;
+        let api = self.module.context.*.api.*;
+        return error LlvmErr.Parameter while unsafe { api.LLVMIsConstant.get()(initializer.raw) } == 0i32;
+        unsafe { api.LLVMSetInitializer.get()(self.raw, initializer.raw) }
+    }
+}
+
 impl Module {
+    pub fn find_function(*self, name: str) -> &self ?Function {
+        return null while name.is_empty();
+        let api = self.context.*.api.*;
+        let found = with_cstr(
+            name,
+            |p| unsafe { api.LLVMGetNamedFunction.get()(self.raw.*, c.ConstPtr<u8>.from_raw_unchecked(p.addr())) },
+        ) match {
+            r! => r,
+            error _ => return null,
+        }
+        let handle? = found else { return null; }
+        let arity = unsafe { api.LLVMCountParams.get()(handle) }
+        let sig = unsafe { api.LLVMGlobalGetValueType.get()(handle) }
+        let ret_ty = unsafe { api.LLVMGetReturnType.get()(sig) }
+        let cc_raw = unsafe { api.LLVMGetFunctionCallConv.get()(handle) }
+        let cc = cc_raw match {
+            8u32 => CallingConvention.fast,
+            9u32 => CallingConvention.cold,
+            64u32 => CallingConvention.stdcall,
+            78u32 => CallingConvention.sysv64,
+            79u32 => CallingConvention.win64,
+            _ => CallingConvention.c,
+        }
+        Function { module: self, raw: handle, arity: arity, ty: ret_ty, convention: cc }
+    }
+
+    pub fn find_global(*self, name: str) -> &self ?Global {
+        return null while name.is_empty();
+        let api = self.context.*.api.*;
+        let found = with_cstr(
+            name,
+            |p| unsafe { api.LLVMGetNamedGlobal.get()(self.raw.*, c.ConstPtr<u8>.from_raw_unchecked(p.addr())) },
+        ) match {
+            r! => r,
+            error _ => return null,
+        }
+        let handle? = found else { return null; }
+        Global { module: self, raw: handle }
+    }
+
+    pub fn declare_global(*self, ty: LlvmType, name: str, .readonly: bool = false) -> &self !LlvmErr Global {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
+        return error LlvmErr.InvalidName while name.is_empty();
+        if self.find_global(name) is existing? do {
+            return existing;
+        }
+        let api = self.context.*.api.*;
+        let added = with_cstr(
+            name,
+            |p| unsafe {
+                let name_ptr = c.ConstPtr<u8>.from_raw_unchecked(p.addr());
+                if api.LLVMGetNamedFunction.get()(self.raw.*, name_ptr).is_some() {
+                    let dup: ?Handle = null;
+                    return dup;
+                }
+                let res: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty.raw, name_ptr);
+                res
+            },
+        )! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let raw? = added else { return error LlvmErr.Duplicate; }
+        if readonly {
+            unsafe { api.LLVMSetGlobalConstant.get()(raw, 1i32) }
+        }
+        Global { module: self, raw: raw }
+    }
+
+    pub fn constant_bytes(*self, bytes: Slice<u8>) -> &self Value {
+        let ctx = self.context.*;
+        let raw = unsafe {
+            ctx.api.*.LLVMConstStringInContext2.get()(ctx.raw.*, c.ConstPtr<u8>.from_flurry_ptr(bytes.as_ptr()), bytes.len(), 1i32)
+        }
+        Value { module: self, function: self.raw.*, raw: raw }
+    }
+
+    pub fn constant_struct(*self, fields: Slice<Value>, .packed: bool = false) -> &self !LlvmErr Value {
+        return error LlvmErr.Parameter while fields.len() > 4294967295usize;
+        let ctx = self.context.*;
+        let api = ctx.api.*;
+        let values = Vec<Handle>.with_capacity(fields.len());
+        for i in 0usize..fields.len() {
+            let field = fields[i].*;
+            return error LlvmErr.FunctionMismatch while field.module != self;
+            return error LlvmErr.Parameter while unsafe { api.LLVMIsConstant.get()(field.raw) } == 0i32;
+            values.push(field.raw);
+        }
+        let raw = unsafe {
+            api.LLVMConstStructInContext.get()(ctx.raw.*, c.ConstPtr<Handle>.from_flurry_ptr(values.as_ptr()), fields.len().as(u32), packed.as(i32))
+        }
+        Value { module: self, function: self.raw.*, raw: raw }
+    }
+
+    pub fn global_value(*self, global: Global) -> &self !LlvmErr Value {
+        return error LlvmErr.FunctionMismatch while global.module != self;
+        Value { module: self, function: self.raw.*, raw: global.raw }
+    }
+
+    pub fn function_value(*self, target: Function) -> &self !LlvmErr Value {
+        return error LlvmErr.FunctionMismatch while target.module != self;
+        Value { module: self, function: self.raw.*, raw: target.raw }
+    }
+
+    pub fn zero(*self, ty: LlvmType) -> &self !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
+        let raw = unsafe { self.context.*.api.*.LLVMConstNull.get()(ty.raw) }
+        Value { module: self, function: self.raw.*, raw: raw }
+    }
+
     -- A source-level constant can have observable identity. Keep its
     -- address significant even when the initializer is shared.
     pub fn global_constant(*self, initializer: Value, .symbol: ?str = null) -> &self !LlvmErr Global {
@@ -418,6 +579,22 @@ impl AsCell for BasicBlock {
 
 impl AsCell for Value {
     spec fn as_cell(self) -> MemoryView = self.module;
+}
+
+impl Value {
+    pub fn ty(self) -> &self LlvmType {
+        let ctx = self.module.context.*;
+        let raw = unsafe { ctx.api.*.LLVMTypeOf.get()(self.raw) }
+        LlvmType { context: ctx, raw: raw }
+    }
+
+    pub fn is_const_zero(self) -> bool {
+        let api = self.module.context.*.api.*;
+        unsafe {
+            let ty = api.LLVMTypeOf.get()(self.raw);
+            self.raw == api.LLVMConstNull.get()(ty)
+        }
+    }
 }
 
 -- LLVMTypeKind values from llvm-c/Core.h.
@@ -616,6 +793,18 @@ impl BasicBlock {
 }
 
 impl Builder {
+    pub fn current_block(*self) -> &self BasicBlock = self.block.*;
+
+    pub fn is_terminated(*self) -> bool {
+        unsafe { self.block.*.module.context.*.api.*.LLVMGetBasicBlockTerminator.get()(self.block.*.raw) }.is_some()
+    }
+
+    pub fn position_at_end(*self, block: BasicBlock) -> !LlvmErr void {
+        return error LlvmErr.FunctionMismatch while self.block.*.module != block.module or self.block.*.function != block.function;
+        unsafe { self.block.*.module.context.*.api.*.LLVMPositionBuilderAtEnd.get()(self.raw.*, block.raw) }
+        self.block.raw.* = block.raw;
+    }
+
     fn check_open(*self) -> !LlvmErr void {
         -- Query the actual block even if another builder has appended a return.
         let closed = unsafe { self.block.*.module.context.*.api.*.LLVMGetBasicBlockTerminator.get()(self.block.*.raw) }

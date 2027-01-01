@@ -17,6 +17,7 @@ pub const PACKAGE = {
         luna_body_ir: { path: "../body_ir" },
         luna_pool: { path: "../pool" },
         luna_iir: { path: "../iir" },
+        luna_flow_ir: { path: "../flow_ir" },
         llvm_kit: { path: "../../packages/llvm_kit" },
         target_kit: { path: "../../packages/target_kit" },
         dwarf_kit: { path: "../../packages/dwarf_kit" },

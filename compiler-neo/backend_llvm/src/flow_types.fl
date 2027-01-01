@@ -1,0 +1,577 @@
+{-
+    `luna_backend_llvm.flow_types` — Core data types, ABI mapping, and LLVM
+    value coercion helpers for the `FlowIR -> LLVM` backend (Wave F2a).
+-}
+use backend.LlvmBackendErr;
+use luna_base.{StringPool, SymId, TargetSpec}
+use luna_flow_ir.{
+    FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowGraph,
+    FlowNodeId,
+    FlowOpKind,
+    InlineHint,
+}
+use luna_flow_ir.native_rodata.RodataTable;
+use luna_iir.IirUnit;
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeId}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub struct FlowLlvmUnit {
+    pub sym: SymId,
+    pub graph: *FlowGraph,
+    pub import_syms: Slice<SymId>,
+    pub unit: ?*IirUnit,
+    pub inline_hint: InlineHint,
+    pub is_cold: bool,
+    pub is_weak: bool,
+    pub is_entry: bool,
+    pub takes_ctx: bool,
+    pub owner_pkg: u32,
+    pub owner_module: u32,
+}
+
+derive Clone, Copy for FlowLlvmUnit;
+
+pub struct FlowLlvmCgu {
+    pub name: String,
+    pub units: Vec<FlowLlvmUnit>,
+    pub emit_rodata: bool,
+    pub emit_cont_rt: bool,
+    pub emit_evidence_lookup: bool,
+    pub entry_sym: ?SymId,
+    pub entry_returns_i32: bool,
+}
+
+pub struct FlowRodataPlacement {
+    pub section: ?SymId,
+    pub alignment: u32,
+}
+
+derive Clone, Copy for FlowRodataPlacement;
+
+pub struct FlowRodataView {
+    pub rodata: *RodataTable,
+    pub strings: *StringPool,
+    pub pool: *SemanticPool,
+    pub target: TargetSpec,
+    pub placements: ?*HashMap<SymId, FlowRodataPlacement>,
+}
+
+derive Clone, Copy for FlowRodataView;
+
+pub struct FlowFnAbiInfo {
+    pub ret_abi: u32,
+    pub ret_bytes: u32,
+    pub has_sret: bool,
+    pub sret_bytes: u32,
+}
+
+derive Clone, Copy for FlowFnAbiInfo;
+
+pub fn map_llvm_err(err: llvm_kit.LlvmErr) -> LlvmBackendErr {
+    err match {
+        .Unsupported or .Target => LlvmBackendErr.UnsupportedTarget,
+        .Malformed => LlvmBackendErr.VerificationFailed,
+        _ => LlvmBackendErr.EmitFailed,
+    }
+}
+
+pub fn scalar_int_bit_width(ty: TypeId) -> ?u32 {
+    let t = ty.term();
+    when {
+        t == TermId.ty_bool => 1u32,
+        t == TermId.ty_i8 or t == TermId.ty_u8 => 8u32,
+        t == TermId.ty_i16 or t == TermId.ty_u16 => 16u32,
+        t == TermId.ty_i32 or t == TermId.ty_u32 or t == TermId.ty_char => 32u32,
+        t == TermId.ty_i64 or t == TermId.ty_u64 or t == TermId.ty_isize or t == TermId.ty_usize => 64u32,
+        t == TermId.ty_i128 or t == TermId.ty_u128 => 128u32,
+        else => null,
+    }
+}
+
+pub fn scalar_int_is_signed(ty: TypeId) -> bool {
+    let t = ty.term();
+    t == TermId.ty_i8
+        or t == TermId.ty_i16
+        or t == TermId.ty_i32
+        or t == TermId.ty_i64
+        or t == TermId.ty_isize
+        or t == TermId.ty_i128
+}
+
+pub fn is_int128_ty(ty: TypeId) -> bool {
+    let t = ty.term();
+    t == TermId.ty_i128 or t == TermId.ty_u128
+}
+
+pub fn scalar_float_bit_width(ty: TypeId) -> ?u32 {
+    let t = ty.term();
+    when {
+        t == TermId.ty_f16 or t == TermId.ty_bf16 => 16u32,
+        t == TermId.ty_f32 => 32u32,
+        t == TermId.ty_f64 => 64u32,
+        else => null,
+    }
+}
+
+pub fn is_pointer_like_term(pool: *SemanticPool, term: TermId) -> bool {
+    let tag = pool.tag_of(term);
+    tag == RawTermTag.pointer
+        or term == TermId.ty_str
+        or tag == RawTermTag.error_qualified
+}
+
+pub fn flow_param_type(
+    ctx: *llvm_kit.Context,
+    graph: *FlowGraph,
+    param_idx: usize,
+    pool: *SemanticPool,
+) -> &ctx !LlvmBackendErr llvm_kit.Type {
+    if graph.has_sret() and param_idx == 0usize {
+        return ctx.pointer();
+    }
+    if graph.root_region.* is root_rid? do {
+        if graph.region_row(root_rid) is row? do {
+            if param_idx < row.args.len_usize() {
+                if graph.extra_word(row.args.start_usize() + param_idx) is raw? do {
+                    if luna_flow_ir.FlowValId.new(raw) is fv? do {
+                        if graph.value_type(fv) is ty? do {
+                            if is_pointer_like_term(pool, ty.term()) or is_int128_ty(ty) {
+                                return ctx.pointer();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx.integer(64u32)! {
+        e => return error map_llvm_err(e),
+    }
+}
+
+pub fn analyze_fn_ret_abi(graph: *FlowGraph) -> FlowFnAbiInfo {
+    if graph.has_sret() {
+        return FlowFnAbiInfo {
+            ret_abi: FLOW_RET_ABI_SRET,
+            ret_bytes: graph.sret_bytes.*,
+            has_sret: true,
+            sret_bytes: graph.sret_bytes.*,
+        };
+    }
+    var ret_abi = FLOW_RET_ABI_SCALAR;
+    var ret_bytes = 8u32;
+    for i in 0usize..graph.node_count() {
+        let id? = FlowNodeId.from_index(i) else { continue; }
+        let hot? = graph.hot_row(id) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        if hot.op == .early_exit {
+            let pkt? = graph.decode_packet(id) else { continue; }
+            if graph.early_exit_kind(pkt) == .ret_val {
+                let abi = graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+                if abi != FLOW_RET_ABI_SCALAR {
+                    ret_abi = abi;
+                    ret_bytes = if abi == FLOW_RET_ABI_GPRS or abi == FLOW_RET_ABI_HFA {
+                        graph.packet_aux(pkt, 2usize).unwrap_or(graph.packet_aux(pkt, 1usize).unwrap_or(16u32))
+                    } else {
+                        graph.packet_aux(pkt, 1usize).unwrap_or(16u32)
+                    }
+                    break;
+                }
+            }
+        } else if hot.op == .err_elim {
+            let pkt? = graph.decode_packet(id) else { continue; }
+            if graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32 {
+                let abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
+                if abi != FLOW_RET_ABI_SCALAR {
+                    ret_abi = abi;
+                    ret_bytes = if abi == FLOW_RET_ABI_GPRS {
+                        graph.packet_aux(pkt, 5usize).unwrap_or(24u32)
+                    } else {
+                        16u32
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    FlowFnAbiInfo {
+        ret_abi: ret_abi,
+        ret_bytes: ret_bytes,
+        has_sret: false,
+        sret_bytes: 0u32,
+    }
+}
+
+pub fn flow_ret_type(
+    ctx: *llvm_kit.Context,
+    ret_abi: u32,
+    ret_bytes: u32,
+) -> &ctx !LlvmBackendErr ?llvm_kit.Type {
+    let i64_ty = ctx.integer(64u32)! {
+        e => return error map_llvm_err(e),
+    }
+    when {
+        ret_abi == FLOW_RET_ABI_SRET => null,
+        ret_abi == FLOW_RET_ABI_PAIR16 => {
+            let fields = [i64_ty, i64_ty];
+            ctx.structure(fields.as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+        },
+        ret_abi == FLOW_RET_ABI_GPRS => {
+            let n_words = ((ret_bytes + 7u32) / 8u32).max(1u32).min(4u32).as(usize);
+            var fields = Vec<llvm_kit.Type>.with_capacity(n_words);
+            for _ in 0usize..n_words {
+                fields.push(i64_ty);
+            }
+            ctx.structure(fields.as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+        },
+        ret_abi == FLOW_RET_ABI_HFA => {
+            let lane_count = (ret_bytes / 8u32).max(1u32).min(4u32).as(usize);
+            let f64_ty = ctx.floating(.double);
+            var fields = Vec<llvm_kit.Type>.with_capacity(lane_count);
+            for _ in 0usize..lane_count {
+                fields.push(f64_ty);
+            }
+            ctx.structure(fields.as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+        },
+        else => i64_ty,
+    }
+}
+
+pub fn flow_fn_type(
+    ctx: *llvm_kit.Context,
+    graph: *FlowGraph,
+    pool: *SemanticPool,
+) -> &ctx !LlvmBackendErr Tuple<?llvm_kit.Type, Vec<llvm_kit.Type>, FlowFnAbiInfo> {
+    let info = analyze_fn_ret_abi(graph);
+    let ret_ty = flow_ret_type(ctx, info.ret_abi, info.ret_bytes)!;
+    var param_tys = Vec<llvm_kit.Type>.new();
+    if graph.root_region.* is root_rid? do {
+        if graph.region_row(root_rid) is row? do {
+            let n_params = row.args.len_usize();
+            param_tys.reserve(n_params);
+            for i in 0usize..n_params {
+                param_tys.push(flow_param_type(ctx, graph, i, pool)!);
+            }
+        }
+    }
+    (ret_ty, param_tys, info)
+}
+
+pub fn coerce_to_i64(
+    ctx: *llvm_kit.Context,
+    builder: *llvm_kit.Builder,
+    val: llvm_kit.Value,
+) -> &val !LlvmBackendErr llvm_kit.Value {
+    let ty = val.ty();
+    let i64_ty = ctx.integer(64u32)! {
+        e => return error map_llvm_err(e),
+    }
+    if ty.is_same(i64_ty) {
+        return val;
+    }
+    if ty.is_pointer() {
+        return builder.cast(.ptrtoint, val, i64_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if ty.is_integer() {
+        let w = ty.int_width();
+        if w < 64u32 {
+            return builder.cast(.zext, val, i64_ty)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        return builder.cast(.trunc, val, i64_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if ty.is_double() {
+        return builder.cast(.bitcast, val, i64_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if ty.is_float() {
+        let i32_ty = ctx.integer(32u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let bits32 = builder.cast(.bitcast, val, i32_ty)! {
+            e => return error map_llvm_err(e),
+        }
+        return builder.cast(.zext, bits32, i64_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if ty.is_half() or ty.is_bfloat() {
+        let i16_ty = ctx.integer(16u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let bits16 = builder.cast(.bitcast, val, i16_ty)! {
+            e => return error map_llvm_err(e),
+        }
+        return builder.cast(.zext, bits16, i64_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    error LlvmBackendErr.VerificationFailed
+}
+
+pub fn coerce_to_ptr(
+    ctx: *llvm_kit.Context,
+    builder: *llvm_kit.Builder,
+    val: llvm_kit.Value,
+) -> &val !LlvmBackendErr llvm_kit.Value {
+    let ty = val.ty();
+    let ptr_ty = ctx.pointer();
+    if ty.is_pointer() {
+        return val;
+    }
+    let as_i64 = coerce_to_i64(ctx, builder, val)!;
+    builder.cast(.inttoptr, as_i64, ptr_ty)! {
+        e => return error map_llvm_err(e),
+    }
+}
+
+pub fn coerce_to_float(
+    ctx: *llvm_kit.Context,
+    builder: *llvm_kit.Builder,
+    val: llvm_kit.Value,
+    bits: u32,
+) -> &val !LlvmBackendErr llvm_kit.Value {
+    let ty = val.ty();
+    if bits == 32u32 {
+        let f32_ty = ctx.floating(.single);
+        if ty.is_float() {
+            return val;
+        }
+        if ty.is_double() {
+            return builder.cast(.fptrunc, val, f32_ty)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        let i32_ty = ctx.integer(32u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let as_i64 = coerce_to_i64(ctx, builder, val)!;
+        let low32 = builder.cast(.trunc, as_i64, i32_ty)! {
+            e => return error map_llvm_err(e),
+        }
+        return builder.cast(.bitcast, low32, f32_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    let f64_ty = ctx.floating(.double);
+    if ty.is_double() {
+        return val;
+    }
+    if ty.is_float() {
+        return builder.cast(.fpext, val, f64_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    let as_i64 = coerce_to_i64(ctx, builder, val)!;
+    builder.cast(.bitcast, as_i64, f64_ty)! {
+        e => return error map_llvm_err(e),
+    }
+}
+
+pub fn coerce_from_float(
+    ctx: *llvm_kit.Context,
+    builder: *llvm_kit.Builder,
+    val: llvm_kit.Value,
+) -> &val !LlvmBackendErr llvm_kit.Value = coerce_to_i64(ctx, builder, val);
+
+pub fn coerce_to_type(
+    ctx: *llvm_kit.Context,
+    builder: *llvm_kit.Builder,
+    val: llvm_kit.Value,
+    target_ty: llvm_kit.Type,
+) -> &val !LlvmBackendErr llvm_kit.Value {
+    let src_ty = val.ty();
+    if src_ty.is_same(target_ty) {
+        return val;
+    }
+    if target_ty.is_pointer() {
+        return coerce_to_ptr(ctx, builder, val);
+    }
+    if target_ty.is_float() {
+        return coerce_to_float(ctx, builder, val, 32u32);
+    }
+    if target_ty.is_double() {
+        return coerce_to_float(ctx, builder, val, 64u32);
+    }
+    if target_ty.is_integer() {
+        let target_w = target_ty.int_width();
+        let as_i64 = coerce_to_i64(ctx, builder, val)!;
+        if target_w == 64u32 {
+            return as_i64;
+        }
+        if target_w < 64u32 {
+            return builder.cast(.trunc, as_i64, target_ty)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        return builder.cast(.zext, as_i64, target_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    if target_ty.is_vector() and src_ty.is_vector() {
+        return builder.cast(.bitcast, val, target_ty)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+    error LlvmBackendErr.VerificationFailed
+}
+
+-- Unify incoming PHI values across open predecessor blocks.
+-- Preserves `ptr` provenance when merging `ptr` + constant `0`/`null` (so LLVM
+-- alias analysis and GEP/inbounds optimizations are never broken by `ptrtoint`).
+pub fn coerce_phi_values(
+    ctx: *llvm_kit.Context,
+    f: llvm_kit.Function,
+    values: Slice<llvm_kit.Value>,
+    preds: Slice<llvm_kit.BasicBlock>,
+) -> &(f, ctx, values) !LlvmBackendErr Vec<llvm_kit.Value> {
+    var out = Vec<llvm_kit.Value>.with_capacity(values.len());
+    return out while values.is_empty();
+
+    let first_ty = values[0usize].*.ty();
+    var all_same = true;
+    var has_ptr = false;
+    var has_non_ptr_non_zero = false;
+    var has_vec = false;
+    for i in 0usize..values.len() {
+        let v = values[i].*;
+        let t = v.ty();
+        if not t.is_same(first_ty) {
+            all_same = false;
+        }
+        if t.is_pointer() {
+            has_ptr = true;
+        } else if t.is_vector() {
+            has_vec = true;
+        } else if not v.is_const_zero() {
+            has_non_ptr_non_zero = true;
+        }
+    }
+
+    if all_same {
+        for i in 0usize..values.len() {
+            out.push(values[i].*);
+        }
+        return out;
+    }
+
+    let target_ty = if has_ptr and not has_vec {
+        ctx.pointer()
+    } else if has_vec {
+        var vec_ty = first_ty;
+        for i in 0usize..values.len() {
+            let t = values[i].*.ty();
+            if t.is_vector() {
+                vec_ty = t;
+                break;
+            }
+        }
+        vec_ty
+    } else {
+        ctx.integer(64u32)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    for i in 0usize..values.len() {
+        let v = values[i].*;
+        let t = v.ty();
+        if t.is_same(target_ty) {
+            out.push(v);
+            continue;
+        }
+        if target_ty.is_pointer() and v.is_const_zero() {
+            let z = f.zero(target_ty)! {
+                e => return error map_llvm_err(e),
+            }
+            out.push(z);
+            continue;
+        }
+        let b = preds[i].*.builder();
+        let coerced = coerce_to_type(ctx, b.ref, v, target_ty)!;
+        out.push(coerced);
+    }
+    let _ = has_non_ptr_non_zero;
+    out
+}
+
+pub fn coerce_phi_pair(
+    ctx: *llvm_kit.Context,
+    f: llvm_kit.Function,
+    a: llvm_kit.Value,
+    b: llvm_kit.Value,
+    pred_a: llvm_kit.BasicBlock,
+    pred_b: llvm_kit.BasicBlock,
+) -> &(f, ctx, a, b) !LlvmBackendErr Tuple<llvm_kit.Value, llvm_kit.Value> {
+    let ta = a.ty();
+    let tb = b.ty();
+    if ta.is_same(tb) {
+        return (a, b);
+    }
+    if ta.is_pointer() and not tb.is_vector() {
+        let cb = if b.is_const_zero() {
+            f.zero(ta)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            let bb = pred_b.builder();
+            coerce_to_ptr(ctx, bb.ref, b)!
+        }
+        return (a, cb);
+    }
+    if tb.is_pointer() and not ta.is_vector() {
+        let ca = if a.is_const_zero() {
+            f.zero(tb)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            let ba = pred_a.builder();
+            coerce_to_ptr(ctx, ba.ref, a)!
+        }
+        return (ca, b);
+    }
+    let i64_t = ctx.integer(64u32)! {
+        e => return error map_llvm_err(e),
+    }
+    let ca = if ta.is_same(i64_t) {
+        a
+    } else {
+        let ba = pred_a.builder();
+        coerce_to_type(ctx, ba.ref, a, i64_t)!
+    }
+    let cb = if tb.is_same(i64_t) {
+        b
+    } else {
+        let bb = pred_b.builder();
+        coerce_to_type(ctx, bb.ref, b, i64_t)!
+    };
+    (ca, cb)
+}
+
+pub fn has_theta_loop(graph: *FlowGraph) -> bool {
+    for i in 0usize..graph.node_count() {
+        let id? = FlowNodeId.from_index(i) else { continue; }
+        let hot? = graph.hot_row(id) else { continue; }
+        continue while hot.flags.is_dead;
+        return true while hot.op == .theta_loop;
+    }
+    false
+}

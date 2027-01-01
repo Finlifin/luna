@@ -1,0 +1,1621 @@
+{-
+    `luna_backend_llvm.flow_arith` — Constants, symbol addresses, integer &
+    float arithmetic (all 31 `FlowIntBinOp` + 4 `OverflowMode`s + native
+    `i128`), comparisons, boolean logic, scalar conversions, and zero-poison
+    `BitVec` operations for `FlowIR -> LLVM`.
+-}
+use backend.LlvmBackendErr;
+use flow_lower.FlowFnState;
+use flow_types.{
+    coerce_from_float,
+    coerce_to_float,
+    coerce_to_i64,
+    coerce_to_ptr,
+    is_int128_ty,
+    map_llvm_err,
+    scalar_float_bit_width,
+    scalar_int_bit_width,
+    scalar_int_is_signed,
+}
+use luna_flow_ir.{
+    FlowCmpKind,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
+    FlowIntBinOp,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowScalarConvKind,
+    FlowValId,
+    OverflowMode,
+}
+use std.prelude.*;
+
+fn map_int_pred(cc: FlowCmpKind) -> llvm_kit.IntPredicate {
+    cc match {
+        .eq => .eq,
+        .ne => .ne,
+        .ult => .ult,
+        .uge => .uge,
+        .ule => .ule,
+        .ugt => .ugt,
+        .slt => .slt,
+        .sge => .sge,
+        .sle => .sle,
+        .sgt => .sgt,
+        _ => .eq,
+    }
+}
+
+fn map_real_pred(cc: FlowCmpKind) -> llvm_kit.RealPredicate {
+    cc match {
+        .eq => .oeq,
+        .ne => .une,
+        .ult or .slt => .olt,
+        .ule or .sle => .ole,
+        .ugt or .sgt => .ogt,
+        .uge or .sge => .oge,
+        .parity => .uno,
+        .not_parity => .ord,
+        _ => .oeq,
+    }
+}
+
+impl:arith FlowFnState {
+    fn emit_const_int(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        self.set_node(nid, self.const_i64(hot.data)!);
+    }
+
+    fn emit_const_float(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        self.set_node(nid, self.const_i64(hot.data)!);
+    }
+
+    fn emit_const_str(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        if hot.flags.is_packet {
+            let pkt? = self.graph.*.decode_packet(nid) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            let sym_idx = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let byte_len = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let name = self.import_sym_name(sym_idx)!;
+            let data_ptr = self.resolve_import_global(name)!;
+
+            let i64_t = self.i64_ty()!;
+            let ptr_t = self.ptr_ty();
+            let str_ty = self.ctx.*.structure([ptr_t, i64_t].as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+            let slot = self.entry_alloca_ty(str_ty, 8u32)!;
+            let f0 = self.builder.field_address(slot, 0u32)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.store(f0, data_ptr)! {
+                e => return error map_llvm_err(e),
+            }
+            let f1 = self.builder.field_address(slot, 1u32)! {
+                e => return error map_llvm_err(e),
+            }
+            self.builder.store(f1, self.const_i64(byte_len.as(u64))!)! {
+                e => return error map_llvm_err(e),
+            }
+            self.set_node(nid, slot.address());
+        } else {
+            let sym_idx = hot.data'bitvec[0..32].as(u32);
+            let name = self.import_sym_name(sym_idx)!;
+            let data_ptr = self.resolve_import_global(name)!;
+            self.set_node(nid, data_ptr);
+        }
+    }
+
+    fn emit_sym_addr(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let (sym_idx, addend) = if hot.flags.is_packet {
+            let pkt? = self.graph.*.decode_packet(nid) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            (
+                self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32),
+                self.graph.*.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32),
+            )
+        } else {
+            (hot.data'bitvec[0..32].as(u32), 0i32)
+        }
+        let name = self.import_sym_name(sym_idx)!;
+        let base_ptr = self.resolve_import_global(name)!;
+        if addend != 0i32 {
+            let i8_t = self.i8_ty()!;
+            let base_slot = unsafe { self.builder.indirect(base_ptr, i8_t) }! {
+                e => return error map_llvm_err(e),
+            }
+            let off_v = self.const_i64(addend.as(i64)'bitvec.as(u64))!;
+            let gep = self.builder.gep_inbounds(base_slot, off_v)! {
+                e => return error map_llvm_err(e),
+            }
+            self.set_node(nid, gep.address());
+        } else {
+            self.set_node(nid, base_ptr);
+        }
+    }
+
+    fn load_i128_from_val(*self, v: llvm_kit.Value) -> !LlvmBackendErr llvm_kit.Value {
+        let ptr = coerce_to_ptr(self.ctx.*, self.builder.ref, v)!;
+        let i128_t = self.i128_ty()!;
+        let slot = unsafe { self.builder.indirect(ptr, i128_t) }! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.load_with(slot, llvm_kit.Access { alignment: 8u32 })! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn store_i128_to_slot(*self, v128: llvm_kit.Value) -> !LlvmBackendErr llvm_kit.Value {
+        let i128_t = self.i128_ty()!;
+        let slot = self.entry_alloca_ty(i128_t, 8u32)!;
+        self.builder.store_with(slot, v128, llvm_kit.Access { alignment: 8u32 })! {
+            e => return error map_llvm_err(e),
+        }
+        slot.address()
+    }
+
+    fn emit_checked_overflow_pair(
+        *self,
+        intr: llvm_kit.Intrinsic,
+        ty: llvm_kit.Type,
+        lhs: llvm_kit.Value,
+        rhs: llvm_kit.Value,
+    ) -> !LlvmBackendErr llvm_kit.Value {
+        let fn_intr = self.module.*.intrinsic(intr, ty)! {
+            e => return error map_llvm_err(e),
+        }
+        let pair = self.builder.call(fn_intr, [lhs, rhs].as_slice())! {
+            e => return error map_llvm_err(e),
+        }
+        let val = self.builder.extract(pair, 0u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let ovf = self.builder.extract(pair, 1u32)! {
+            e => return error map_llvm_err(e),
+        }
+        let expected_ovf = self.emit_expect_i1(ovf, false)!;
+        let trap_bb = self.get_or_create_trap_bb()!;
+        let ok_bb = self.f.*.block();
+        self.builder.cond_branch(expected_ovf, trap_bb, ok_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.position_at_end(ok_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        val
+    }
+
+    fn emit_int_unary(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let src_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let sub_op = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let is_checked_trap =
+            sub_op == 0u32 and pkt.aux.len_usize() >= 2usize and self.graph.*.packet_aux(pkt, 1usize) == 0u32;
+        let is_signed = scalar_int_is_signed(hot.result_ty);
+
+        if (sub_op == 0u32 or sub_op == 1u32) and is_int128_ty(hot.result_ty) {
+            let x = self.load_i128_from_val(self.val(src_fv)!)!;
+            let i128_t = self.i128_ty()!;
+            let res128 = if sub_op == 1u32 {
+                let all1 = self.f.*.constant_words(i128_t, [u64.MAX, u64.MAX].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.bit_xor, x, all1)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else if is_checked_trap {
+                let zero = self.f.*.zero(i128_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let intr = if is_signed { llvm_kit.Intrinsic.ssub_overflow } else { llvm_kit.Intrinsic.usub_overflow }
+                self.emit_checked_overflow_pair(intr, i128_t, zero, x)!
+            } else {
+                let zero = self.f.*.zero(i128_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.sub, zero, x)! {
+                    e => return error map_llvm_err(e),
+                }
+            }
+            self.set_node(nid, self.store_i128_to_slot(res128)!);
+            return;
+        }
+
+        let x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(src_fv)!)!;
+        let i64_t = self.i64_ty()!;
+
+        if is_checked_trap {
+            let bits = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+            let op_ty = self.ctx.*.integer(bits)! {
+                e => return error map_llvm_err(e),
+            }
+            let x_w = if bits < 64u32 {
+                self.builder.cast(.trunc, x, op_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                x
+            }
+            let zero_w = self.f.*.zero(op_ty)! {
+                e => return error map_llvm_err(e),
+            }
+            let intr = if is_signed { llvm_kit.Intrinsic.ssub_overflow } else { llvm_kit.Intrinsic.usub_overflow }
+            let neg_w = self.emit_checked_overflow_pair(intr, op_ty, zero_w, x_w)!;
+            let res = if bits < 64u32 {
+                self.builder.cast(.zext, neg_w, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                neg_w
+            }
+            self.set_node(nid, res);
+            return;
+        }
+
+        let res = sub_op match {
+            1u32 => {
+                let all1 = self.const_i64(u64.MAX)!;
+                self.builder.arithmetic(.bit_xor, x, all1)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            2u32 => {
+                let f_intr = self.module.*.intrinsic(.ctpop, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            3u32 => {
+                let f_intr = self.module.*.intrinsic(.ctlz, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [x, self.f.*.boolean(false)].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            4u32 => {
+                let f_intr = self.module.*.intrinsic(.cttz, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [x, self.f.*.boolean(false)].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            5u32 => {
+                let f_intr = self.module.*.intrinsic(.bswap, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            6u32 => {
+                let one = self.const_i64(1u64)!;
+                let xm1 = self.builder.arithmetic(.sub, x, one)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.bit_and, x, xm1)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            _ => {
+                let zero = self.const_i64(0u64)!;
+                self.builder.arithmetic(.sub, zero, x)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+        }
+        self.set_node(nid, res);
+    }
+
+    fn emit_narrow_bit_count(
+        *self,
+        intr: llvm_kit.Intrinsic,
+        x64: llvm_kit.Value,
+        width_bits: u32,
+        has_zero_poison_flag: bool,
+    ) -> !LlvmBackendErr llvm_kit.Value {
+        let w = when {
+            width_bits == 8u32 or width_bits == 16u32 or width_bits == 32u32 => width_bits,
+            else => 64u32,
+        }
+        let op_ty = self.ctx.*.integer(w)! {
+            e => return error map_llvm_err(e),
+        }
+        let x_w = if w < 64u32 {
+            self.builder.cast(.trunc, x64, op_ty)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            x64
+        }
+        let f_intr = self.module.*.intrinsic(intr, op_ty)! {
+            e => return error map_llvm_err(e),
+        }
+        let cnt_w = if has_zero_poison_flag {
+            self.builder.call(f_intr, [x_w, self.f.*.boolean(false)].as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            self.builder.call(f_intr, [x_w].as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        if w < 64u32 {
+            self.builder.cast(.zext, cnt_w, self.i64_ty()!)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            cnt_w
+        }
+    }
+
+    fn emit_bit_pext_pdep(*self, lhs: llvm_kit.Value, mask: llvm_kit.Value, is_pdep: bool) -> !LlvmBackendErr llvm_kit.Value {
+        -- Portable bit-extract / bit-deposit loop in SSA (valid on all targets).
+        let i64_t = self.i64_ty()!;
+        let zero = self.const_i64(0u64)!;
+        let one = self.const_i64(1u64)!;
+        let pre_bb = self.builder.current_block();
+        let hdr_bb = self.f.*.block();
+        let body_bb = self.f.*.block();
+        let exit_bb = self.f.*.block();
+
+        self.builder.branch(hdr_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.position_at_end(hdr_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        let p_m = self.builder.phi([mask].as_slice(), [pre_bb].as_slice())! {
+            e => return error map_llvm_err(e),
+        }
+        let p_res = self.builder.phi([zero].as_slice(), [pre_bb].as_slice())! {
+            e => return error map_llvm_err(e),
+        }
+        let p_bit = self.builder.phi([one].as_slice(), [pre_bb].as_slice())! {
+            e => return error map_llvm_err(e),
+        }
+        let cond = self.builder.compare(.ne, p_m, zero)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.cond_branch(cond, body_bb, exit_bb)! {
+            e => return error map_llvm_err(e),
+        }
+
+        self.builder.position_at_end(body_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        let neg_m = self.builder.arithmetic(.sub, zero, p_m)! {
+            e => return error map_llvm_err(e),
+        }
+        let lowest = self.builder.arithmetic(.bit_and, p_m, neg_m)! {
+            e => return error map_llvm_err(e),
+        }
+        let next_m = self.builder.arithmetic(.bit_xor, p_m, lowest)! {
+            e => return error map_llvm_err(e),
+        }
+        let test_mask = if is_pdep { p_bit } else { lowest }
+        let set_mask = if is_pdep { lowest } else { p_bit }
+        let masked = self.builder.arithmetic(.bit_and, lhs, test_mask)! {
+            e => return error map_llvm_err(e),
+        }
+        let is_set = self.builder.compare(.ne, masked, zero)! {
+            e => return error map_llvm_err(e),
+        }
+        let with_bit = self.builder.arithmetic(.bit_or, p_res, set_mask)! {
+            e => return error map_llvm_err(e),
+        }
+        let next_res = self.builder.select(is_set, with_bit, p_res)! {
+            e => return error map_llvm_err(e),
+        }
+        let next_bit = self.builder.arithmetic(.shl, p_bit, one)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.incoming(p_m, body_bb, next_m)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.incoming(p_res, body_bb, next_res)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.incoming(p_bit, body_bb, next_bit)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.branch(hdr_bb)! {
+            e => return error map_llvm_err(e),
+        }
+
+        self.builder.position_at_end(exit_bb)! {
+            e => return error map_llvm_err(e),
+        }
+        let _ = i64_t;
+        p_res
+    }
+
+    fn emit_int_binary_i128(
+        *self,
+        nid: FlowNodeId,
+        bin_op: FlowIntBinOp,
+        ovf_mode: OverflowMode,
+        is_signed: bool,
+        lhs_fv: FlowValId,
+        rhs_fv: FlowValId,
+    ) -> !LlvmBackendErr void {
+        let a = self.load_i128_from_val(self.val(lhs_fv)!)!;
+        let i128_t = self.i128_ty()!;
+        let rhs_is_128 =
+            (not rhs_fv.is_region_arg())
+                and FlowNodeId
+                    .from_index(rhs_fv.slot_index())
+                    .and_then(|rn| self.graph.*.result_ty_of(rn))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+        let b = if rhs_is_128 or not (bin_op matches .bit_shl or .bit_shr or .bit_sar) {
+            self.load_i128_from_val(self.val(rhs_fv)!)!
+        } else {
+            let s64 = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(rhs_fv)!)!;
+            self.builder.cast(.zext, s64, i128_t)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        let res = bin_op match {
+            .int_add =>
+                ovf_mode match {
+                    .checked_trap =>
+                        self
+                            .emit_checked_overflow_pair(
+                                if is_signed { llvm_kit.Intrinsic.sadd_overflow } else { llvm_kit.Intrinsic.uadd_overflow },
+                                i128_t,
+                                a,
+                                b,
+                            )!,
+                    .saturating => {
+                        let intr = if is_signed { llvm_kit.Intrinsic.sadd_sat } else { llvm_kit.Intrinsic.uadd_sat }
+                        let f_intr = self.module.*.intrinsic(intr, i128_t)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        self.builder.call(f_intr, [a, b].as_slice())! {
+                            e => return error map_llvm_err(e),
+                        }
+                    },
+                    _ => self.builder.arithmetic(.add, a, b)! {
+                        e => return error map_llvm_err(e),
+                    },
+                },
+            .int_sub =>
+                ovf_mode match {
+                    .checked_trap =>
+                        self
+                            .emit_checked_overflow_pair(
+                                if is_signed { llvm_kit.Intrinsic.ssub_overflow } else { llvm_kit.Intrinsic.usub_overflow },
+                                i128_t,
+                                a,
+                                b,
+                            )!,
+                    .saturating => {
+                        let intr = if is_signed { llvm_kit.Intrinsic.ssub_sat } else { llvm_kit.Intrinsic.usub_sat }
+                        let f_intr = self.module.*.intrinsic(intr, i128_t)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        self.builder.call(f_intr, [a, b].as_slice())! {
+                            e => return error map_llvm_err(e),
+                        }
+                    },
+                    _ => self.builder.arithmetic(.sub, a, b)! {
+                        e => return error map_llvm_err(e),
+                    },
+                },
+            .int_mul =>
+                if ovf_mode == .checked_trap {
+                    self
+                        .emit_checked_overflow_pair(
+                            if is_signed { llvm_kit.Intrinsic.smul_overflow } else { llvm_kit.Intrinsic.umul_overflow },
+                            i128_t,
+                            a,
+                            b,
+                        )!
+                } else {
+                    self.builder.arithmetic(.mul, a, b)! {
+                        e => return error map_llvm_err(e),
+                    }
+                },
+            .bit_and => self.builder.arithmetic(.bit_and, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_or => self.builder.arithmetic(.bit_or, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_xor => self.builder.arithmetic(.bit_xor, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_shl => {
+                let m = self.f.*.constant_words(i128_t, [127u64, 0u64].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                let sh = self.builder.arithmetic(.bit_and, b, m)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.shl, a, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_shr => {
+                let m = self.f.*.constant_words(i128_t, [127u64, 0u64].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                let sh = self.builder.arithmetic(.bit_and, b, m)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.lshr, a, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_sar => {
+                let m = self.f.*.constant_words(i128_t, [127u64, 0u64].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                let sh = self.builder.arithmetic(.bit_and, b, m)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.ashr, a, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .int_sdiv => self.builder.arithmetic(.sdiv, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .int_udiv => self.builder.arithmetic(.udiv, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .int_srem => self.builder.arithmetic(.srem, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .int_urem => self.builder.arithmetic(.urem, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        self.set_node(nid, self.store_i128_to_slot(res)!);
+    }
+
+    fn emit_int_binary(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let lhs_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let sub_raw = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let bin_op? = FlowIntBinOp.from_code(sub_raw) else { return error LlvmBackendErr.UnsupportedIirOp; }
+        let i64_t = self.i64_ty()!;
+
+        -- Special 1-arg / 3-arg sub-ops in `int_binary`
+        bin_op match {
+            .bit_blsr => {
+                let x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                let xm1 = self.builder.arithmetic(.sub, x, self.const_i64(1u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let r = self.builder.arithmetic(.bit_and, x, xm1)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.set_node(nid, r);
+                return;
+            },
+            .bit_blsi => {
+                let x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                let nx = self.builder.arithmetic(.sub, self.const_i64(0u64)!, x)! {
+                    e => return error map_llvm_err(e),
+                }
+                let r = self.builder.arithmetic(.bit_and, x, nx)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.set_node(nid, r);
+                return;
+            },
+            .bit_popcnt => {
+                let x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                let w = self.graph.*.packet_aux(pkt, 2usize).unwrap_or(64u32);
+                self.set_node(nid, self.emit_narrow_bit_count(.ctpop, x, w, false)!);
+                return;
+            },
+            .bit_tzcnt => {
+                let x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                let w = self.graph.*.packet_aux(pkt, 2usize).unwrap_or(64u32);
+                self.set_node(nid, self.emit_narrow_bit_count(.cttz, x, w, true)!);
+                return;
+            },
+            .bit_lzcnt => {
+                let x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                let w = self.graph.*.packet_aux(pkt, 2usize).unwrap_or(64u32);
+                self.set_node(nid, self.emit_narrow_bit_count(.ctlz, x, w, true)!);
+                return;
+            },
+            .simd_prefix_xor => {
+                var x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                let shifts = [1u64, 2u64, 4u64, 8u64, 16u64, 32u64];
+                for si in 0usize..6usize {
+                    let sh = self.builder.arithmetic(.shl, x, self.const_i64(shifts[si].*)!)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    x = self.builder.arithmetic(.bit_xor, x, sh)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+                self.set_node(nid, x);
+                return;
+            },
+            .cmov_select => {
+                let then_fv? = self.graph.*.packet_val_in(pkt, 1usize) else {
+                    return error LlvmBackendErr.VerificationFailed;
+                }
+                let else_fv? = self.graph.*.packet_val_in(pkt, 2usize) else {
+                    return error LlvmBackendErr.VerificationFailed;
+                }
+                let cond_i1 = self.emit_cond_i1(self.val(lhs_fv)!)!;
+                let tv = self.val(then_fv)!;
+                let ev = self.val(else_fv)!;
+                let (t_u, e_u) = if tv.ty().is_same(ev.ty()) {
+                    (tv, ev)
+                } else if tv.ty().is_pointer() and ev.is_const_zero() {
+                    (
+                        tv,
+                        self.f.*.zero(tv.ty())! {
+                            e => return error map_llvm_err(e),
+                        },
+                    )
+                } else if ev.ty().is_pointer() and tv.is_const_zero() {
+                    (
+                        self.f.*.zero(ev.ty())! {
+                            e => return error map_llvm_err(e),
+                        },
+                        ev,
+                    )
+                } else {
+                    (
+                        coerce_to_i64(self.ctx.*, self.builder.ref, tv)!,
+                        coerce_to_i64(self.ctx.*, self.builder.ref, ev)!,
+                    )
+                }
+                let sel = self.builder.select(cond_i1, t_u, e_u)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.set_node(nid, sel);
+                return;
+            },
+            _ => {},
+        }
+
+        let rhs_fv? = self.graph.*.packet_val_in(pkt, 1usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let ovf_mode = if pkt.aux.len_usize() >= 2usize {
+            OverflowMode.decode(self.graph.*.packet_aux(pkt, 1usize).unwrap_or(1u32)).unwrap_or(OverflowMode.wrapping)
+        } else {
+            OverflowMode.wrapping
+        }
+        let is_signed = scalar_int_is_signed(hot.result_ty);
+
+        if is_int128_ty(hot.result_ty) {
+            self.emit_int_binary_i128(nid, bin_op, ovf_mode, is_signed, lhs_fv, rhs_fv)!;
+            return;
+        }
+
+        let lhs = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+        let rhs = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(rhs_fv)!)!;
+
+        if
+            (ovf_mode == .checked_trap or ovf_mode == .saturating)
+                and (bin_op == .int_add or bin_op == .int_sub or bin_op == .int_mul)
+        {
+            let bits = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+            let op_ty = self.ctx.*.integer(bits)! {
+                e => return error map_llvm_err(e),
+            }
+            let lw = if bits < 64u32 {
+                self.builder.cast(.trunc, lhs, op_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                lhs
+            }
+            let rw = if bits < 64u32 {
+                self.builder.cast(.trunc, rhs, op_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                rhs
+            }
+            let res_w = if ovf_mode == .checked_trap {
+                let intr = bin_op match {
+                    .int_add => if is_signed { llvm_kit.Intrinsic.sadd_overflow } else { llvm_kit.Intrinsic.uadd_overflow },
+                    .int_sub => if is_signed { llvm_kit.Intrinsic.ssub_overflow } else { llvm_kit.Intrinsic.usub_overflow },
+                    _ => if is_signed { llvm_kit.Intrinsic.smul_overflow } else { llvm_kit.Intrinsic.umul_overflow },
+                }
+                self.emit_checked_overflow_pair(intr, op_ty, lw, rw)!
+            } else if bin_op == .int_add or bin_op == .int_sub {
+                let intr = bin_op match {
+                    .int_add => if is_signed { llvm_kit.Intrinsic.sadd_sat } else { llvm_kit.Intrinsic.uadd_sat },
+                    _ => if is_signed { llvm_kit.Intrinsic.ssub_sat } else { llvm_kit.Intrinsic.usub_sat },
+                }
+                let f_intr = self.module.*.intrinsic(intr, op_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [lw, rw].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                -- Saturating mul via overflow intrinsic + clamp.
+                let intr = if is_signed { llvm_kit.Intrinsic.smul_overflow } else { llvm_kit.Intrinsic.umul_overflow }
+                let f_intr = self.module.*.intrinsic(intr, op_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                let pair = self.builder.call(f_intr, [lw, rw].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                let prod = self.builder.extract(pair, 0u32)! {
+                    e => return error map_llvm_err(e),
+                }
+                let ovf = self.builder.extract(pair, 1u32)! {
+                    e => return error map_llvm_err(e),
+                }
+                let max_u: u64 = if bits == 64u32 { u64.MAX } else { (1u64.wrapping_shl(bits)) - 1u64 }
+                if not is_signed {
+                    let sat = self.const_int_of(bits, max_u)!;
+                    self.builder.select(ovf, sat, prod)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let smin_u = 1u64.wrapping_shl(bits - 1u32);
+                    let smax_u = smin_u - 1u64;
+                    let xored = self.builder.arithmetic(.bit_xor, lw, rw)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let z_w = self.f.*.zero(op_ty)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let neg = self.builder.compare(.slt, xored, z_w)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let sat = self.builder.select(neg, self.const_int_of(bits, smin_u)!, self.const_int_of(bits, smax_u)!)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.select(ovf, sat, prod)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            }
+            let final_v = if bits < 64u32 {
+                self.builder.cast(.zext, res_w, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                res_w
+            }
+            self.set_node(nid, final_v);
+            return;
+        }
+
+        let res = bin_op match {
+            .int_add => self.builder.arithmetic(.add, lhs, rhs)! {
+                e => return error map_llvm_err(e),
+            },
+            .int_sub => self.builder.arithmetic(.sub, lhs, rhs)! {
+                e => return error map_llvm_err(e),
+            },
+            .int_mul => self.builder.arithmetic(.mul, lhs, rhs)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_and => self.builder.arithmetic(.bit_and, lhs, rhs)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_or => self.builder.arithmetic(.bit_or, lhs, rhs)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_xor => self.builder.arithmetic(.bit_xor, lhs, rhs)! {
+                e => return error map_llvm_err(e),
+            },
+            .bit_andn => {
+                let not_l = self.builder.arithmetic(.bit_xor, lhs, self.const_i64(u64.MAX)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.bit_and, not_l, rhs)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_shl => {
+                let sh = self.builder.arithmetic(.bit_and, rhs, self.const_i64(63u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.shl, lhs, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_shr => {
+                let sh = self.builder.arithmetic(.bit_and, rhs, self.const_i64(63u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.lshr, lhs, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_sar => {
+                let sh = self.builder.arithmetic(.bit_and, rhs, self.const_i64(63u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.ashr, lhs, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .int_sdiv or .int_udiv or .int_srem or .int_urem => {
+                let div_w = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+                let signed_div = bin_op == .int_sdiv or bin_op == .int_srem;
+                let (nl, nr) = if div_w == 8u32 or div_w == 16u32 or div_w == 32u32 {
+                    let wt = self.ctx.*.integer(div_w)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let tl = self.builder.cast(.trunc, lhs, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let tr = self.builder.cast(.trunc, rhs, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let cast_op = if signed_div { llvm_kit.Cast.sext } else { llvm_kit.Cast.zext }
+                    let el = self.builder.cast(cast_op, tl, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let er = self.builder.cast(cast_op, tr, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    };
+                    (el, er)
+                } else {
+                    (lhs, rhs)
+                }
+                let arith_op = bin_op match {
+                    .int_sdiv => llvm_kit.Arithmetic.sdiv,
+                    .int_udiv => llvm_kit.Arithmetic.udiv,
+                    .int_srem => llvm_kit.Arithmetic.srem,
+                    _ => llvm_kit.Arithmetic.urem,
+                }
+                self.builder.arithmetic(arith_op, nl, nr)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_rotl => {
+                let f_intr = self.module.*.intrinsic(.fshl, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [lhs, lhs, rhs].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_rotr => {
+                let f_intr = self.module.*.intrinsic(.fshr, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(f_intr, [lhs, lhs, rhs].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_bextr => {
+                let start = self.builder.arithmetic(.bit_and, rhs, self.const_i64(0xFFu64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let len_raw = self.builder.arithmetic(.lshr, rhs, self.const_i64(8u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let len = self.builder.arithmetic(.bit_and, len_raw, self.const_i64(0xFFu64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let start_ok = self.builder.compare(.ult, start, self.const_i64(64u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let safe_start = self.builder.arithmetic(.bit_and, start, self.const_i64(63u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let shifted_raw = self.builder.arithmetic(.lshr, lhs, safe_start)! {
+                    e => return error map_llvm_err(e),
+                }
+                let shifted = self.builder.select(start_ok, shifted_raw, self.const_i64(0u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let len_ge64 = self.builder.compare(.uge, len, self.const_i64(64u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let safe_len = self.builder.arithmetic(.bit_and, len, self.const_i64(63u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let pow2 = self.builder.arithmetic(.shl, self.const_i64(1u64)!, safe_len)! {
+                    e => return error map_llvm_err(e),
+                }
+                let mask_small = self.builder.arithmetic(.sub, pow2, self.const_i64(1u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let mask = self.builder.select(len_ge64, self.const_i64(u64.MAX)!, mask_small)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.bit_and, shifted, mask)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .bit_pext => self.emit_bit_pext_pdep(lhs, rhs, false)!,
+            .bit_pdep => self.emit_bit_pext_pdep(lhs, rhs, true)!,
+            .int_mulhi_u => {
+                let i128_t = self.i128_ty()!;
+                let a = self.builder.cast(.zext, lhs, i128_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let b = self.builder.cast(.zext, rhs, i128_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let p = self.builder.arithmetic(.mul, a, b)! {
+                    e => return error map_llvm_err(e),
+                }
+                let sh = self.f.*.constant_words(i128_t, [64u64, 0u64].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                let hi = self.builder.arithmetic(.lshr, p, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.cast(.trunc, hi, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .int_mulhi_s => {
+                let i128_t = self.i128_ty()!;
+                let a = self.builder.cast(.sext, lhs, i128_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let b = self.builder.cast(.sext, rhs, i128_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let p = self.builder.arithmetic(.mul, a, b)! {
+                    e => return error map_llvm_err(e),
+                }
+                let sh = self.f.*.constant_words(i128_t, [64u64, 0u64].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+                let hi = self.builder.arithmetic(.ashr, p, sh)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.cast(.trunc, hi, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .int_mulhi_u32 => {
+                let i32_t = self.i32_ty()!;
+                let a32 = self.builder.cast(.trunc, lhs, i32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let b32 = self.builder.cast(.trunc, rhs, i32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let a = self.builder.cast(.zext, a32, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let b = self.builder.cast(.zext, b32, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let p = self.builder.arithmetic(.mul, a, b)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.arithmetic(.lshr, p, self.const_i64(32u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .int_mulhi_s32 => {
+                let i32_t = self.i32_ty()!;
+                let a32 = self.builder.cast(.trunc, lhs, i32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let b32 = self.builder.cast(.trunc, rhs, i32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let a = self.builder.cast(.sext, a32, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let b = self.builder.cast(.sext, b32, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                let p = self.builder.arithmetic(.mul, a, b)! {
+                    e => return error map_llvm_err(e),
+                }
+                let hi = self.builder.arithmetic(.ashr, p, self.const_i64(32u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let hi32 = self.builder.cast(.trunc, hi, i32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.cast(.zext, hi32, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .simd_byte_lut => {
+                -- 8-byte parallel LUT: for each byte `bi` of `lhs`, look up `lut_ptr[byte & 0x0F]`.
+                let lut_ptr = coerce_to_ptr(self.ctx.*, self.builder.ref, self.val(rhs_fv)!)!;
+                let i8_t = self.i8_ty()!;
+                let lut_slot = unsafe { self.builder.indirect(lut_ptr, i8_t) }! {
+                    e => return error map_llvm_err(e),
+                }
+                var acc = self.const_i64(0u64)!;
+                for bi in 0u64..8u64 {
+                    let sh_v = self.const_i64(bi * 8u64)!;
+                    let shifted = self.builder.arithmetic(.lshr, lhs, sh_v)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let idx = self.builder.arithmetic(.bit_and, shifted, self.const_i64(0x0Fu64)!)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let hi_bit = self.builder.arithmetic(.bit_and, shifted, self.const_i64(0x80u64)!)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let is_neg = self.builder.compare(.ne, hi_bit, self.const_i64(0u64)!)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let elem_p = self.builder.gep_inbounds(lut_slot, idx)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let b8 = self.builder.load(elem_p)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let b64 = self.builder.cast(.zext, b8, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let masked = self.builder.select(is_neg, self.const_i64(0u64)!, b64)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let placed = self.builder.arithmetic(.shl, masked, sh_v)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    acc = self.builder.arithmetic(.bit_or, acc, placed)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+                acc
+            },
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        self.set_node(nid, res);
+    }
+
+    fn emit_float_unary(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let src_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let un_op = self.graph.*.packet_aux(pkt, 0usize).and_then(|c| FlowFloatUnOp.from_code(c)).unwrap_or(FlowFloatUnOp.neg);
+        let bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
+        let x = coerce_to_float(self.ctx.*, self.builder.ref, self.val(src_fv)!, bits)!;
+        let f_ty = x.ty();
+        let res_f = un_op match {
+            .neg => self.builder.fneg(x)! {
+                e => return error map_llvm_err(e),
+            },
+            .sqrt => {
+                let fn_i = self.module.*.intrinsic(.sqrt, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .floor => {
+                let fn_i = self.module.*.intrinsic(.floor, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .ceil => {
+                let fn_i = self.module.*.intrinsic(.ceil, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .trunc => {
+                let fn_i = self.module.*.intrinsic(.trunc, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .round => {
+                let fn_i = self.module.*.intrinsic(.round, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [x].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+        }
+        self.set_node(nid, coerce_from_float(self.ctx.*, self.builder.ref, res_f)!);
+    }
+
+    fn emit_float_binary(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let lhs_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let rhs_fv? = self.graph.*.packet_val_in(pkt, 1usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let bin_op? = self.graph.*.packet_aux(pkt, 0usize).and_then(|c| FlowFloatBinOp.from_code(c)) else {
+            return error LlvmBackendErr.UnsupportedIirOp;
+        }
+        let bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
+        let a = coerce_to_float(self.ctx.*, self.builder.ref, self.val(lhs_fv)!, bits)!;
+        let b = coerce_to_float(self.ctx.*, self.builder.ref, self.val(rhs_fv)!, bits)!;
+        let f_ty = a.ty();
+        let res_f = bin_op match {
+            .add => self.builder.arithmetic(.fadd, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .sub => self.builder.arithmetic(.fsub, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .mul => self.builder.arithmetic(.fmul, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .div => self.builder.arithmetic(.fdiv, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .rem => self.builder.arithmetic(.frem, a, b)! {
+                e => return error map_llvm_err(e),
+            },
+            .min => {
+                let fn_i = self.module.*.intrinsic(.minnum, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [a, b].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .max => {
+                let fn_i = self.module.*.intrinsic(.maxnum, f_ty)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.call(fn_i, [a, b].as_slice())! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+        }
+        self.set_node(nid, coerce_from_float(self.ctx.*, self.builder.ref, res_f)!);
+    }
+
+    fn emit_scalar_cmp(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let _ = hot;
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let lhs_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let rhs_fv? = self.graph.*.packet_val_in(pkt, 1usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let cmp_kind = self.graph.*.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
+        let aux_bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let i64_t = self.i64_ty()!;
+
+        let lhs_is_128 =
+            (not lhs_fv.is_region_arg())
+                and FlowNodeId
+                    .from_index(lhs_fv.slot_index())
+                    .and_then(|n| self.graph.*.result_ty_of(n))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+        let rhs_is_128 =
+            (not rhs_fv.is_region_arg())
+                and FlowNodeId
+                    .from_index(rhs_fv.slot_index())
+                    .and_then(|n| self.graph.*.result_ty_of(n))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+
+        let cmp_i1 = if aux_bits == 128u32 or lhs_is_128 or rhs_is_128 {
+            let a = self.load_i128_from_val(self.val(lhs_fv)!)!;
+            let b = self.load_i128_from_val(self.val(rhs_fv)!)!;
+            self.builder.compare(map_int_pred(cmp_kind), a, b)! {
+                e => return error map_llvm_err(e),
+            }
+        } else if aux_bits == 32u32 or aux_bits == 64u32 {
+            let a = coerce_to_float(self.ctx.*, self.builder.ref, self.val(lhs_fv)!, aux_bits)!;
+            let b = coerce_to_float(self.ctx.*, self.builder.ref, self.val(rhs_fv)!, aux_bits)!;
+            self.builder.compare_real(map_real_pred(cmp_kind), a, b)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            let lv_raw = self.val(lhs_fv)!;
+            let rv_raw = self.val(rhs_fv)!;
+            if lv_raw.ty().is_pointer() and rv_raw.ty().is_pointer() {
+                self.builder.compare(map_int_pred(cmp_kind), lv_raw, rv_raw)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else if lv_raw.ty().is_pointer() and rv_raw.is_const_zero() {
+                let np = self.f.*.zero(lv_raw.ty())! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.compare(map_int_pred(cmp_kind), lv_raw, np)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else if rv_raw.ty().is_pointer() and lv_raw.is_const_zero() {
+                let np = self.f.*.zero(rv_raw.ty())! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.compare(map_int_pred(cmp_kind), np, rv_raw)! {
+                    e => return error map_llvm_err(e),
+                }
+            } else {
+                let l_bw = if not lhs_fv.is_region_arg() {
+                    FlowNodeId.from_index(lhs_fv.slot_index()).and_then(|n| self.graph.*.result_ty_of(n)).and_then(|t| scalar_int_bit_width(t))
+                } else {
+                    null
+                }
+                let r_bw = if not rhs_fv.is_region_arg() {
+                    FlowNodeId.from_index(rhs_fv.slot_index()).and_then(|n| self.graph.*.result_ty_of(n)).and_then(|t| scalar_int_bit_width(t))
+                } else {
+                    null
+                }
+                let is_w32 = l_bw.or_else(|| r_bw).unwrap_or(64u32) == 32u32;
+                let a = coerce_to_i64(self.ctx.*, self.builder.ref, lv_raw)!;
+                let b = coerce_to_i64(self.ctx.*, self.builder.ref, rv_raw)!;
+                if is_w32 {
+                    let i32_t = self.i32_ty()!;
+                    let a32 = self.builder.cast(.trunc, a, i32_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let b32 = self.builder.cast(.trunc, b, i32_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.compare(map_int_pred(cmp_kind), a32, b32)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    self.builder.compare(map_int_pred(cmp_kind), a, b)! {
+                        e => return error map_llvm_err(e),
+                    }
+                }
+            }
+        }
+        let res64 = self.builder.cast(.zext, cmp_i1, i64_t)! {
+            e => return error map_llvm_err(e),
+        }
+        self.set_node(nid, res64);
+    }
+
+    fn emit_bool_logic(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let lhs_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let sub_op = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let a = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+        let res = if pkt.val_in.len_usize() == 1usize or sub_op == 0u32 {
+            self.builder.arithmetic(.bit_xor, a, self.const_i64(1u64)!)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            let rhs_fv? = self.graph.*.packet_val_in(pkt, 1usize) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            let b = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(rhs_fv)!)!;
+            sub_op match {
+                1u32 => self.builder.arithmetic(.bit_and, a, b)! {
+                    e => return error map_llvm_err(e),
+                },
+                3u32 => self.builder.arithmetic(.bit_xor, a, b)! {
+                    e => return error map_llvm_err(e),
+                },
+                _ => self.builder.arithmetic(.bit_or, a, b)! {
+                    e => return error map_llvm_err(e),
+                },
+            }
+        }
+        self.set_node(nid, res);
+    }
+
+    fn emit_float_to_u_sat(
+        *self,
+        src_val: llvm_kit.Value,
+        src_bits: u32,
+        dst_bits: u32,
+        max_f: f64,
+    ) -> !LlvmBackendErr llvm_kit.Value {
+        let fv = coerce_to_float(self.ctx.*, self.builder.ref, src_val, src_bits)!;
+        let f_ty = fv.ty();
+        let zero_f = self.f.*.constant_real(f_ty, 0.0f64)! {
+            e => return error map_llvm_err(e),
+        }
+        let max_fv = self.f.*.constant_real(f_ty, max_f)! {
+            e => return error map_llvm_err(e),
+        }
+        -- Clamp NaN and negatives to 0.0, values > max_f to max_f.
+        let is_gt0 = self.builder.compare_real(.ogt, fv, zero_f)! {
+            e => return error map_llvm_err(e),
+        }
+        let clamped_lo = self.builder.select(is_gt0, fv, zero_f)! {
+            e => return error map_llvm_err(e),
+        }
+        let is_lt_max = self.builder.compare_real(.olt, clamped_lo, max_fv)! {
+            e => return error map_llvm_err(e),
+        }
+        let clamped = self.builder.select(is_lt_max, clamped_lo, max_fv)! {
+            e => return error map_llvm_err(e),
+        }
+        let dst_ty = self.ctx.*.integer(dst_bits)! {
+            e => return error map_llvm_err(e),
+        }
+        let iv = self.builder.cast(.fptoui, clamped, dst_ty)! {
+            e => return error map_llvm_err(e),
+        }
+        self.builder.cast(.zext, iv, self.i64_ty()!)! {
+            e => return error map_llvm_err(e),
+        }
+    }
+
+    fn emit_scalar_conv(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let _ = hot;
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let src_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let conv_raw = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let conv_kind = FlowScalarConvKind.from_code(conv_raw).unwrap_or(FlowScalarConvKind.identity);
+        let src = self.val(src_fv)!;
+        let i64_t = self.i64_ty()!;
+        let i32_t = self.i32_ty()!;
+        let f32_t = self.ctx.*.floating(.single);
+        let f64_t = self.ctx.*.floating(.double);
+
+        let res = conv_kind match {
+            .identity => src,
+            .sext32 => {
+                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let a32 = self.builder.cast(.trunc, a, i32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.builder.cast(.sext, a32, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .f32_to_f64 => {
+                let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 32u32)!;
+                let ext = self.builder.cast(.fpext, fv, f64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                coerce_from_float(self.ctx.*, self.builder.ref, ext)!
+            },
+            .f64_to_f32 => {
+                let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 64u32)!;
+                let tr = self.builder.cast(.fptrunc, fv, f32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                coerce_from_float(self.ctx.*, self.builder.ref, tr)!
+            },
+            .i64_to_f32 => {
+                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let fv = self.builder.cast(.sitofp, a, f32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                coerce_from_float(self.ctx.*, self.builder.ref, fv)!
+            },
+            .i64_to_f64 => {
+                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let fv = self.builder.cast(.sitofp, a, f64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                coerce_from_float(self.ctx.*, self.builder.ref, fv)!
+            },
+            .u64_to_f32 => {
+                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let fv = self.builder.cast(.uitofp, a, f32_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                coerce_from_float(self.ctx.*, self.builder.ref, fv)!
+            },
+            .u64_to_f64 => {
+                let a = coerce_to_i64(self.ctx.*, self.builder.ref, src)!;
+                let fv = self.builder.cast(.uitofp, a, f64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+                coerce_from_float(self.ctx.*, self.builder.ref, fv)!
+            },
+            .f32_to_i64 => {
+                let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 32u32)!;
+                self.builder.cast(.fptosi, fv, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .f64_to_i64 => {
+                let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 64u32)!;
+                self.builder.cast(.fptosi, fv, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .f32_to_u64 => {
+                let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 32u32)!;
+                self.builder.cast(.fptoui, fv, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .f64_to_u64 => {
+                let fv = coerce_to_float(self.ctx.*, self.builder.ref, src, 64u32)!;
+                self.builder.cast(.fptoui, fv, i64_t)! {
+                    e => return error map_llvm_err(e),
+                }
+            },
+            .f32_to_u8_sat => self.emit_float_to_u_sat(src, 32u32, 8u32, 255.0f64)!,
+            .f64_to_u8_sat => self.emit_float_to_u_sat(src, 64u32, 8u32, 255.0f64)!,
+            .f32_to_u16_sat => self.emit_float_to_u_sat(src, 32u32, 16u32, 65535.0f64)!,
+            .f64_to_u16_sat => self.emit_float_to_u_sat(src, 64u32, 16u32, 65535.0f64)!,
+            .f32_to_u32_sat => self.emit_float_to_u_sat(src, 32u32, 32u32, 4294967295.0f64)!,
+            .f64_to_u32_sat => self.emit_float_to_u_sat(src, 64u32, 32u32, 4294967295.0f64)!,
+        }
+        self.set_node(nid, res);
+    }
+
+    fn emit_bit_extract(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let src_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let word = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(src_fv)!)!;
+
+        if hot.op == .bit_index and pkt.val_in.len_usize() >= 2usize {
+            let idx = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(self.graph.*.packet_val_in(pkt, 1usize).unwrap())!)!;
+            let sh = self.builder.arithmetic(.bit_and, idx, self.const_i64(63u64)!)! {
+                e => return error map_llvm_err(e),
+            }
+            let shifted = self.builder.arithmetic(.lshr, word, sh)! {
+                e => return error map_llvm_err(e),
+            }
+            let bit = self.builder.arithmetic(.bit_and, shifted, self.const_i64(1u64)!)! {
+                e => return error map_llvm_err(e),
+            }
+            self.set_node(nid, bit);
+            return;
+        }
+
+        if hot.op == .bit_window and pkt.val_in.len_usize() >= 2usize {
+            let lo = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(self.graph.*.packet_val_in(pkt, 1usize).unwrap())!)!;
+            let safe_lo = self.builder.arithmetic(.bit_and, lo, self.const_i64(63u64)!)! {
+                e => return error map_llvm_err(e),
+            }
+            let shifted = self.builder.arithmetic(.lshr, word, safe_lo)! {
+                e => return error map_llvm_err(e),
+            }
+            if pkt.val_in.len_usize() >= 3usize {
+                let hi = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(self.graph.*.packet_val_in(pkt, 2usize).unwrap())!)!;
+                let is_empty = self.builder.compare(.ule, hi, lo)! {
+                    e => return error map_llvm_err(e),
+                }
+                let w = self.builder.arithmetic(.sub, hi, lo)! {
+                    e => return error map_llvm_err(e),
+                }
+                let ge64 = self.builder.compare(.uge, w, self.const_i64(64u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let safe_w = self.builder.arithmetic(.bit_and, w, self.const_i64(63u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let pow2 = self.builder.arithmetic(.shl, self.const_i64(1u64)!, safe_w)! {
+                    e => return error map_llvm_err(e),
+                }
+                let mask_s = self.builder.arithmetic(.sub, pow2, self.const_i64(1u64)!)! {
+                    e => return error map_llvm_err(e),
+                }
+                let mask = self.builder.select(ge64, self.const_i64(u64.MAX)!, mask_s)! {
+                    e => return error map_llvm_err(e),
+                }
+                let masked = self.builder.arithmetic(.bit_and, shifted, mask)! {
+                    e => return error map_llvm_err(e),
+                }
+                let res = self.builder.select(is_empty, self.const_i64(0u64)!, masked)! {
+                    e => return error map_llvm_err(e),
+                }
+                self.set_node(nid, res);
+            } else {
+                let w_const = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(8u32);
+                let res = if w_const == 0u32 {
+                    self.const_i64(0u64)!
+                } else if w_const < 64u32 {
+                    let m = self.const_i64(1u64.wrapping_shl(w_const) - 1u64)!;
+                    self.builder.arithmetic(.bit_and, shifted, m)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    shifted
+                }
+                self.set_node(nid, res);
+            }
+            return;
+        }
+
+        let shift_bits = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+        let width_bits = if hot.op == .bit_index {
+            1u32
+        } else {
+            let end_bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(shift_bits + 8u32);
+            if end_bits > shift_bits { end_bits - shift_bits } else { 0u32 }
+        }
+        if width_bits == 0u32 {
+            self.set_node(nid, self.const_i64(0u64)!);
+            return;
+        }
+        let shifted = if shift_bits > 0u32 {
+            self.builder.arithmetic(.lshr, word, self.const_i64(shift_bits.as(u64))!)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            word
+        }
+        let res = if width_bits < 64u32 {
+            let mask = self.const_i64(1u64.wrapping_shl(width_bits) - 1u64)!;
+            self.builder.arithmetic(.bit_and, shifted, mask)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            shifted
+        }
+        self.set_node(nid, res);
+    }
+
+    fn emit_bit_combine(*self, nid: FlowNodeId, hot: FlowNodeHotRow) -> !LlvmBackendErr void {
+        let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
+        let v0_fv? = self.graph.*.packet_val_in(pkt, 0usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let v1_fv? = self.graph.*.packet_val_in(pkt, 1usize) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let a = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(v0_fv)!)!;
+        let b = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(v1_fv)!)!;
+
+        if hot.op == .bit_concat {
+            let lo_bits = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(8u32).min(63u32);
+            let hi = self.builder.arithmetic(.shl, a, self.const_i64(lo_bits.as(u64))!)! {
+                e => return error map_llvm_err(e),
+            }
+            let res = self.builder.arithmetic(.bit_or, hi, b)! {
+                e => return error map_llvm_err(e),
+            }
+            self.set_node(nid, res);
+            return;
+        }
+
+        -- `bit_update`: `aux = [start, width]` -> `(a & ~field_mask) | ((b & low_mask) << start)`.
+        let start_bits = self.graph.*.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+        let width_bits = self.graph.*.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
+        if width_bits == 0u32 {
+            self.set_node(nid, a);
+            return;
+        }
+        if width_bits >= 64u32 {
+            self.set_node(nid, b);
+            return;
+        }
+        let low_mask = 1u64.wrapping_shl(width_bits) - 1u64;
+        let field_mask = low_mask.wrapping_shl(start_bits);
+        let cleared = self.builder.arithmetic(.bit_and, a, self.const_i64(builtin.math.bit_xor(field_mask, u64.MAX))!)! {
+            e => return error map_llvm_err(e),
+        }
+        let ins_masked = self.builder.arithmetic(.bit_and, b, self.const_i64(low_mask)!)! {
+            e => return error map_llvm_err(e),
+        }
+        let ins_shifted = if start_bits > 0u32 {
+            self.builder.arithmetic(.shl, ins_masked, self.const_i64(start_bits.as(u64))!)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            ins_masked
+        }
+        let res = self.builder.arithmetic(.bit_or, cleared, ins_shifted)! {
+            e => return error map_llvm_err(e),
+        }
+        self.set_node(nid, res);
+    }
+}
