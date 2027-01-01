@@ -629,6 +629,11 @@ impl:scopes Binder {
                 let arm = self.child(id, i)!;
                 let branch = self.input.hir.*;
                 return error ElabErr.InvalidPattern while branch.node(arm).unwrap().children.len() != 2u32;
+                let pat = self.child(arm, 0usize)!;
+                if branch.element(pat) is .pattern(p)? do {
+                    return error ElabErr.InvalidPattern while branch.pat_tag(p).unwrap()
+                        matches .opt_null or .opt_some or .err_ok or .err_err;
+                }
                 let value = self.child(arm, 1usize)!;
                 result = self.reach_arm(value, result, depth + 1u32, scope, replay)!;
             }

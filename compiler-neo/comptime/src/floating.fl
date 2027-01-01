@@ -363,6 +363,18 @@ impl:floating Vm {
         }
         if self.arena.int_value(v).is_some() or wide.is_wide(v) {
             let n = self.big(v)!;
+            if primitive {
+                if self.pool.*.integer_shape(ty) is shape? do {
+                    let fixed = apint.APInt.from_int(shape.width.as(usize), n.ref)! {
+                        _ => return error ComptimeErr.IntegerOverflow,
+                    }
+                    if shape.signed {
+                        let s = fixed.signed();
+                        return self.store_number(s.ref, ty);
+                    }
+                    return self.store_number(fixed.unsigned(), ty);
+                }
+            }
 
             return self.store_number(n.ref, ty);
         }

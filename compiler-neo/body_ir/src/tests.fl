@@ -1200,11 +1200,12 @@ test checked_rawop_wire_codes {
     std.panic.assert_eq(RawOp.builtin_op.code(), 180u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
+        let retired = i >= 124usize and i <= 126usize;
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 181usize);
+            std.panic.assert(i < 181usize and not retired);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 181usize);
+            std.panic.assert(i >= 181usize or retired);
         }
     }
 }

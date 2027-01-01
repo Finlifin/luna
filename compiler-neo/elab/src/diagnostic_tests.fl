@@ -507,9 +507,8 @@ test conflicting_ownership_evidence_identifies_the_rejected_subject {
         "const a_drop = .lang_drop'builtin; "
         "const a_copy = .lang_copy'builtin; "
         "const a_clone = .lang_clone'builtin; "
-        "^a_drop trait Drop { fn drop(*self); } ^a_copy trait Copy {} ^a_clone trait Clone {} struct Token {} "
-        "impl Drop for Token { fn drop(*self) {} } impl Clone for Token {} "
-        "impl Copy for Token {} fn run(x: Token) {}";
+        "^a_drop trait Drop { fn drop(*self); } ^a_copy trait Copy {} ^a_clone trait Clone {} "
+        "fn run(x: Token) where Token :- Drop, requires Token :- Copy {}";
     let errors = rejected(code, .register_builtin = true);
     std.panic.assert_eq(errors.len(), 1usize);
     std.panic.assert_eq(errors[0usize].code.*, diag_codes.E6007);

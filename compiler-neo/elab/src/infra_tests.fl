@@ -1705,7 +1705,14 @@ fn inherited_item_result(text: str) -> bool {
         emit_diag(_) => std.panic.panic("unexpected early projection diagnostic"),
     }
     accepted.unwrap();
-    std.panic.assert_eq(pending.len(), 1usize);
+    var method_obligations = 0usize;
+    for k in 0usize..pending.len() {
+        if pending[k].goal.* matches .method(_) {
+            method_obligations += 1usize;
+        }
+    }
+    std.panic.assert_eq(method_obligations, 1usize);
+    std.panic.assert_eq(pending.len(), 3usize);
     fc.ref.impl_index.* = builder.freeze();
     let files = [input];
     let done = infra_methods.validate_methods(fc.ref, files.as_slice(), pending.as_slice())# {
@@ -1830,7 +1837,14 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
             emit_diag(_) => std.panic.panic("premature conformance check"),
         }
         collected.unwrap();
-        std.panic.assert_eq(pending.len(), 1usize);
+        var method_obligations = 0usize;
+        for k in 0usize..pending.len() {
+            if pending[k].goal.* matches .method(_) {
+                method_obligations += 1usize;
+            }
+        }
+        std.panic.assert_eq(method_obligations, 1usize);
+        std.panic.assert_eq(pending.len(), 3usize);
         fc.ref.impl_index.* = builder.freeze();
         let files = [input];
         var diagnostics = 0u32;

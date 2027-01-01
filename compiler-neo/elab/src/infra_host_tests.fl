@@ -215,7 +215,8 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     let file =
         frontend(
             "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
-            "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); ^mark enum Scalar { "
+            "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); "
+            "const ct_scalar: Object = .comptime_intrinsic_scalar'builtin; ^mark ^ct_scalar enum Scalar { "
             "wrapping_sub, } const high:usize = unsafe { "
             "Scalar.wrapping_sub'intrinsic(0usize,1usize).as(usize) };",
             fc.ref.strings,
@@ -273,7 +274,8 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     let file =
         frontend(
             "const entry: pure comptime fn(comptime T: Type, Symbol, T) -> Object = .official_entry'builtin; "
-            "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); ^mark enum Scalar { "
+            "pub const mark: Object = entry(bool, .__flurry_intrinsic_enum, true); "
+            "const ct_scalar: Object = .comptime_intrinsic_scalar'builtin; ^mark ^ct_scalar enum Scalar { "
             "wrapping_sub, } pure comptime fn difference(a:T,b:T) -> T where T { unsafe { "
             "Scalar.wrapping_sub'intrinsic(a,b).as(T) } } pure comptime fn forward(x:T,y:T) -> T "
             "where T { difference(x,y) } const small = forward(0u8,1u8); const large = "

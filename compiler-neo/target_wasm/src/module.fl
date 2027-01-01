@@ -556,9 +556,8 @@ where use std.mem.alloc_binding
         let total_idx = self.total_func_count();
         let func_id? = WasmFuncId.from_index(total_idx) else { return error WasmErr.ModuleTooLarge; }
         self.func_type_indices.try_reserve(1usize)!;
-        self.codes.try_reserve(1usize)!;
-        self.func_type_indices.try_push(type_id)!;
         self.codes.try_push(body)!;
+        self.func_type_indices.try_push(type_id)!;
         func_id
     }
 

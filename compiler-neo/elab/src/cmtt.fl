@@ -654,7 +654,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let is_type = meta.ty == ty(TermId.ty_type) and not meta.is_mutable;
-            if not is_type {
+            if not is_type and not self.staging.* {
                 let _ = self.runtime_port(meta.ty.core)!;
             }
             let captures = QuoteCaptures { scope: scope, locals: self.tx.quote_captures }

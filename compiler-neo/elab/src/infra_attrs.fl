@@ -2024,7 +2024,7 @@ test attribute_views_reject_runtime_and_recursive_evaluation {
     let runtime = expr_tests.program("struct S {} fn bad() { let x = S'attribute; }", code.ref);
     std.panic.assert(runtime matches error ElabErr.InvalidExpression);
     let quoted =
-        expr_tests.program("struct S {} comptime fn bad() -> <|-Object> { '(S'attribute) }", code.ref);
+        expr_tests.program("struct S {} comptime fn bad() -> <|-u32> { '(do { let _ = S'attribute; 0u32 }) }", code.ref);
     std.panic.assert(quoted matches error ElabErr.InvalidExpression);
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file = expr_tests.frontend("struct Loop { .recursive Loop'attribute, }", fc.ref.strings);

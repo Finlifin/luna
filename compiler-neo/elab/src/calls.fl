@@ -4592,7 +4592,10 @@ test dual_collectors_route_properties_by_domain_on_direct_and_indirect_calls {
     let src =
         "struct Group where T {} pub const Tuple: pure comptime fn<...Es: Group<Type>> -> Type = .Tuple'builtin; "
         "struct Props {} const lang_extended_variadic_collector = .lang_extended_variadic_collector'builtin; "
-        "^lang_extended_variadic_collector trait ExtendedVariadicCollector {} "
+        "^lang_extended_variadic_collector trait ExtendedVariadicCollector { "
+        "    fn extended_variadic_init() -> u32; "
+        "    fn extended_variadic_collect(tmp: *u32, properties: Ps) -> Self where Ps; "
+        "} "
         "impl ExtendedVariadicCollector for Props { "
         "    fn extended_variadic_init() -> u32 { 0u32 } "
         "    fn extended_variadic_collect(tmp: *u32, properties: Ps) -> Props where Ps { Props {} } "

@@ -965,8 +965,9 @@ where
             ElabEnv.mode() => if input.build_inputs is snapshot? do { snapshot.mode } else { .debug },
         }
 
-        return result! {
-            err => {
+        result match {
+            ok! => return ok,
+            error err => {
                 if bad_enum_base {
                     let name = fc.strings.get(owner.name).unwrap_or("_");
                     let msg =

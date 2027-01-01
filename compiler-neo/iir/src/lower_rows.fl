@@ -506,9 +506,11 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
             .unwrap();
     let hw_read = hb.push_expr(RawOp.local, h_w.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_usize));
     let h_one = hb.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_usize));
-    std.panic.assert(fc.ref.host_bindings.bind(next_width_decl, 0u32, .wrapping_shr));
+    let scalar_family = fc.ref.decls.add();
+    std.panic.assert(fc.ref.decls.set_builtin_id(scalar_family, .comptime_intrinsic_scalar));
+    std.panic.assert(fc.ref.host_bindings.bind(scalar_family, 0u32, .wrapping_shr));
     let shr_ops = [
-        luna_body_ir.BodyOperand.decl(next_width_decl),
+        luna_body_ir.BodyOperand.decl(scalar_family),
         .word(0u32),
         .word(2u32),
         .expr(hw_read),
