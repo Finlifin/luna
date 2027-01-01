@@ -231,12 +231,21 @@ pure fn x86_reg_target_for(
     }
 }
 
+fn find_import_idx(import_syms: Slice<SymId>, target: ?SymId) -> ?u32 {
+    let want? = target else { return null; }
+    for i in 0usize..import_syms.len() {
+        return i.as(u32) while import_syms[i].* == want;
+    }
+    null
+}
+
 fn compile_flow_to_allocated_mach_x86(
     unit: *IirUnit,
     flow: *FlowGraph,
     plan: *AugmentPlan,
     opts: SessionOptions,
     .fc: ?*Fcu = null,
+    .int128_import_idx: ?u32 = null,
 ) -> !DriverErr MachFunc {
     let decl = unit.key.decl.*;
     let cc = x86_calling_conv_for(unit);
@@ -251,6 +260,7 @@ fn compile_flow_to_allocated_mach_x86(
         features: x86_feats,
         certified_max_frame: plan.max_frame_bytes.*,
         tuning: tuning,
+        int128_import_idx: int128_import_idx,
     }
     var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
         e => {
@@ -454,6 +464,7 @@ fn emit_user_x86(
     backend: BackendKind,
     opts: SessionOptions,
     x86_feats: luna_target_x86_64.IsaFeatureMask,
+    .int128_sym: ?SymId = null,
 ) -> !DriverErr Emission {
     let decl = u.key.decl.*;
     let cc = x86_calling_conv_for(u);
@@ -494,7 +505,15 @@ fn emit_user_x86(
         }
     }
 
-    let mfunc = compile_flow_to_allocated_mach_x86(u, item.flow, item.plan, opts, .fc = fc)!;
+    let int128_idx = find_import_idx(item.import_syms.as_slice(), int128_sym);
+    let mfunc = compile_flow_to_allocated_mach_x86(
+        u,
+        item.flow,
+        item.plan,
+        opts,
+        .fc = fc,
+        .int128_import_idx = int128_idx,
+    )!;
     let reg_target = x86_reg_target_for(cc, x86_feats);
     let ecfg = EmitMachConfig {
         key: item.atom_key.*,
@@ -529,6 +548,7 @@ struct EmitJob {
     item: *LoweredFlowUnit,
     opts: SessionOptions,
     backend: BackendKind,
+    int128_sym: ?SymId,
     output: *?Emission,
 }
 
@@ -547,7 +567,15 @@ impl Task for EmitJob {
             },
             _ => {
                 let features = effective_x86_features(self.opts);
-                emit_user_x86(null, self.unit, self.item, self.backend, self.opts, features)! {
+                emit_user_x86(
+                    null,
+                    self.unit,
+                    self.item,
+                    self.backend,
+                    self.opts,
+                    features,
+                    .int128_sym = self.int128_sym,
+                )! {
                     _ => return Control.proceed,
                 }
             },
@@ -561,6 +589,7 @@ fn emit_batch(
     session: *LoweredSession,
     backend: BackendKind,
     opts: SessionOptions,
+    .int128_sym: ?SymId = null,
 ) -> !DriverErr void {
     let count = session.lowered.len();
     var tasks = TaskGroup<EmitJob>.new();
@@ -576,6 +605,7 @@ fn emit_batch(
                     item: item,
                     opts: opts,
                     backend: backend,
+                    int128_sym: int128_sym,
                     output: session.emissions[i],
                 }
             );
@@ -655,7 +685,14 @@ fn compile_x86_synth_unit(
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
-    let isel_cfg = IselConfig { call_conv: cc, features: x86_feats, certified_max_frame: null, tuning: tuning }
+    let int128_idx = find_import_idx(su.import_syms.as_slice(), fc.strings.lookup("flurry_int128"));
+    let isel_cfg = IselConfig {
+        call_conv: cc,
+        features: x86_feats,
+        certified_max_frame: null,
+        tuning: tuning,
+        int128_import_idx: int128_idx,
+    }
     var mfunc = lower_flow_to_mach_x86(su.graph, isel_cfg)! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
@@ -1237,7 +1274,8 @@ where
     for _ in 0usize..session.lowered.len() {
         session.emissions.push(null);
     }
-    emit_batch(session, backend, opts)!;
+    let int128_sym = fc.strings.lookup("flurry_int128");
+    emit_batch(session, backend, opts, .int128_sym = int128_sym)!;
     var names = SymSet.with_capacity(session.lowered.len());
     for i in 0usize..session.lowered.len() {
         let syms = session.lowered[i].import_syms.as_slice();
@@ -1403,7 +1441,8 @@ where
     for _ in 0usize..session.lowered.len() {
         session.emissions.push(null);
     }
-    emit_batch(session, backend, opts)!;
+    let int128_sym = fc.strings.lookup("flurry_int128");
+    emit_batch(session, backend, opts, .int128_sym = int128_sym)!;
     var names = SymSet.with_capacity(session.lowered.len());
     for i in 0usize..session.lowered.len() {
         let syms = session.lowered[i].import_syms.as_slice();
@@ -1449,7 +1488,7 @@ where
         let raw = if session.emissions[i].take() is emitted? do {
             emitted
         } else {
-            emit_user_x86(fc, u, item, backend, opts, x86_feats)!
+            emit_user_x86(fc, u, item, backend, opts, x86_feats, .int128_sym = int128_sym)!
         }
         var prod = raw.product;
         finalize_user_product_pre_seal(

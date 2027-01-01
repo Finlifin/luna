@@ -11,7 +11,7 @@
     Per-opcode encoding lives in `emit_mach_inst.fl`.
 -}
 use branch_load.{MemoryCompare, plan_memory_compare, try_emit_memory_compare}
-use direct_spill.direct_spill;
+use direct_spill.{FoldedReload, direct_spill as try_direct_spill, plan_folded_reload, try_emit_folded_reload}
 use emit_mach_inst.{
     CrossSectionFixup,
     PendingInlineTable,
@@ -1305,6 +1305,16 @@ impl ReloadState {
         }
     }
 
+    fn has_value(*self, loc: PhysLoc) -> bool {
+        var mask = self.known.*;
+        while mask != 0u32 {
+            let reg = mask.trailing_zeros().as(u8);
+            mask = builtin.math.bit_and(mask, mask - 1u32);
+            return true while self.values[reg.as(usize)].* == loc;
+        }
+        false
+    }
+
     fn edit_source(*self, func: *MachFunc<.A = FA, .allocator = fa>, edit: EditMove) -> PhysLoc
     where use std.mem.alloc_binding as { A = FA, alloc = fa }
     {
@@ -1662,7 +1672,22 @@ where
         }
         let inst_id = inst_slice[pos].*;
         let (start, end) = edit_range(index, bi, pos);
+        let is_mem_cmp_pos = if memory_compare is cmp? do { pos + 1usize == cmp.position } else { false }
+        let folded_reload: ?FoldedReload = if deferred_shift.is_none() and not is_mem_cmp_pos {
+            if plan_folded_reload(func, index, start, end, inst_id) is cand? do {
+                -- Only fold to memory when the slot is not already live in a register in `reloads`.
+                let cand_ed = func.edits.get(index[cand.edit_index].*).unwrap();
+                if not reloads.has_value(cand_ed.src) { cand } else { null }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         for i in start..end {
+            if folded_reload is fr? do {
+                continue while i == fr.edit_index;
+            }
             let ed = func.edits.get(index[i].*).unwrap();
             continue while not ed.before_inst or ed.src == ed.dst;
             let matched = if allow_call_patches {
@@ -1722,7 +1747,7 @@ where
         if end == start + 1usize {
             let edit = func.edits.get(index[start].*).unwrap();
             if not edit.before_inst and edit.dst.is_stack() {
-                if direct_spill(func, index, bi, inst_slice, pos, edit) is store? do {
+                if try_direct_spill(func, index, bi, inst_slice, pos, edit) is store? do {
                     -- Emit the allocator store at its original position.
                     -- The removed scratch definition has no live uses.
                     scratch = ScalarScratch {}
@@ -1831,7 +1856,11 @@ where
                 }
             }
             let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
-            if deferred_shift is (sop, sreg, total)? do {
+            if folded_reload is fr? do {
+                try_emit_folded_reload(code, fr)!;
+                scratch = ScalarScratch {}
+                reloads.forget(fr.dst.raw_u8());
+            } else if deferred_shift is (sop, sreg, total)? do {
                 scratch = ScalarScratch {}
                 let cnt = total'bitvec[0..6];
                 if sop == .shr_ri8 {

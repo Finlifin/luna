@@ -1685,6 +1685,152 @@ where use std.mem.alloc_binding
         }
         let total_args = pkt.val_in.len_usize();
 
+        -- Inline `flurry_int128(lhs_p, rhs_p, mode)` for add/sub/mul (`code in 0..=2`,
+        -- non-predicate) using our native `X86MachOp.int128_binop` emitter instead of an
+        -- out-of-line runtime call.
+        if
+            hot.op == .apply_direct
+                and self.int128_import_idx.* == sym_raw
+                and total_args == 3usize
+                and sret.is_none()
+        {
+            if
+                (
+                    graph.packet_val_in(pkt, 0usize),
+                    graph.packet_val_in(pkt, 1usize),
+                    graph.packet_val_in(pkt, 2usize),
+                ) is (lhs_v?, rhs_v?, flags_v?)
+            do {
+                if self.node_const_u64_of(flags_v) is mode? do {
+                    let code = builtin.math.bit_and(mode, 7u64);
+                    let overflow_only = builtin.math.bit_and(mode, 64u64) != 0u64;
+                    if not overflow_only and code <= 2u64 {
+                        let bin_op = code match {
+                            0u64 => FlowIntBinOp.int_add,
+                            1u64 => FlowIntBinOp.int_sub,
+                            _ => FlowIntBinOp.int_mul,
+                        }
+                        let is_signed = builtin.math.bit_and(mode, 8u64) != 0u64;
+                        let is_checked = builtin.math.bit_and(mode, 16u64) != 0u64;
+                        let slot_id = self
+                            .func
+                            .try_add_spill_slot(
+                                SpillSlotDesc {
+                                    size_bytes: 16u32,
+                                    align_bytes: 8u32,
+                                    kind: SpillSlotKind.local_var,
+                                },
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        let needs_words =
+                            capture.is_some() or projected.is_some() or self.projected_words(graph, nid, 16u32);
+                        let slot_ptr = if needs_words {
+                            self.func.try_new_vreg(RegClass.gpr64)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                        } else {
+                            self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                        }
+                        let lid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.lea_disp.code(),
+                                [
+                                    MachOperand.def_reg(slot_ptr, RegClass.gpr64),
+                                    MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                                ].as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(lid)!;
+                        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                        let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+                        let d_c = self.try_copy_gpr(insts, slot_ptr)!;
+                        let l_c = self.try_copy_gpr(insts, l_r)!;
+                        let r_c = self.try_copy_gpr(insts, r_r)!;
+                        let mode_bits =
+                            (if is_signed { 1i32 } else { 0i32 })
+                                + (if is_checked { 2i32 } else { 0i32 });
+                        var iflags = MachInstFlags.empty();
+                        iflags.has_mem_read = true;
+                        iflags.has_mem_write = true;
+                        iflags.has_side_effect = is_checked;
+                        iflags.defs_flags = true;
+                        let iops = [
+                            MachOperand.fixed_use_reg(d_c, RegClass.gpr64, PReg.gp(7u8).unwrap()),
+                            MachOperand.fixed_use_reg(l_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),
+                            MachOperand.fixed_use_reg(r_c, RegClass.gpr64, PReg.gp(8u8).unwrap()),
+                            MachOperand.imm_i32(bin_op.code().as(i32)),
+                            MachOperand.imm_i32(mode_bits),
+                            MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(9u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(10u8).unwrap(), RegClass.gpr64),
+                        ];
+                        let iid = self
+                            .func
+                            .try_push_inst(X86MachOp.int128_binop.code(), iops.as_slice(), .flags = iflags)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(iid)!;
+                        if needs_words {
+                            let lo = self.func.try_new_vreg(RegClass.gpr64)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let hi = self.func.try_new_vreg(RegClass.gpr64)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            var lf = MachInstFlags.empty();
+                            lf.has_mem_read = true;
+                            let l0 = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.mov_rm64.code(),
+                                    [
+                                        MachOperand.def_reg(lo, RegClass.gpr64),
+                                        MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                                        MachOperand.imm_i32(0i32),
+                                    ].as_slice(),
+                                    .flags = lf,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let l1 = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.mov_rm64.code(),
+                                    [
+                                        MachOperand.def_reg(hi, RegClass.gpr64),
+                                        MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                                        MachOperand.imm_i32(8i32),
+                                    ].as_slice(),
+                                    .flags = lf,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(l0)!;
+                            insts.try_push(l1)!;
+                            if capture is dest? do {
+                                dest.* = (lo, hi);
+                            } else {
+                                var words = Array<VReg, 4usize>.from_repeat(lo);
+                                words[1usize].* = hi;
+                                let reg_words = RegisterWords { words: words, count: 2usize }
+                                if projected is dest? do {
+                                    dest.* = reg_words;
+                                } else {
+                                    self.try_bind_word_fields(graph, insts, nid, reg_words)!;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
         if
             hot.op == .apply_direct
                 and self.can_lower_sibling_tail_call(graph, hot, pkt, 0usize, ret_abi, tail_ret_abi)

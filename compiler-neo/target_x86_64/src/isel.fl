@@ -474,6 +474,7 @@ pub struct IselConfig {
     pub sysv_param_abi: SysVParamAbiMap = SysVParamAbiMap.empty(),
     pub sysv_ret_pair: ?SysVPairLayout = null,
     pub tuning: ?TuningSnapshot = null,
+    pub int128_import_idx: ?u32 = null,
 }
 
 derive Clone, Copy, Eq, Debug for IselConfig;
@@ -603,6 +604,7 @@ where
         tuning: tuning_flags,
         sysv_param_abi: config.sysv_param_abi,
         sysv_ret_pair: config.sysv_ret_pair,
+        int128_import_idx: config.int128_import_idx,
         arg_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         arg_vec128_hi: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         arg_is_sext32: Vec<bool, .A = A, .allocator = alloc>.new(),

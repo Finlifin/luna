@@ -909,6 +909,105 @@ where
         func.edits.set(ei, ed);
         changed = true;
     }
+
+    -- Intra-block dead spill-store elimination: kill any non-exposed `.spill` store edit
+    -- whose stack slot is overwritten by a later full-width store edit in the same block
+    -- with no intervening read of that slot (e.g. tied-use copy spill + result spill).
+    var slot_live = Vec<bool>.with_capacity(count);
+    for _ in 0usize..count {
+        slot_live.push(true);
+    }
+    for bi in 0usize..func.block_count() {
+        let block = MachBlockId.from_index(bi).unwrap();
+        let n_insts = func.block_inst_slice(block).len();
+        continue while n_insts == 0usize;
+        for si in 0usize..count {
+            slot_live.set(si, true);
+        }
+        var pos = n_insts;
+        while pos > 0usize {
+            pos -= 1usize;
+            let (begin, end) = edit_range(index, bi, pos);
+
+            -- 1. Post-instruction edits in reverse execution order.
+            var k_post = end;
+            while k_post > begin {
+                k_post -= 1usize;
+                let ei = index[k_post].*;
+                var ed = func.edits.get(ei).unwrap();
+                continue while ed.before_inst or ed.src == ed.dst;
+                if ed.dst.as_stack_slot() is d_si? do {
+                    let di = d_si.as(usize);
+                    if di < count and not exposed.get(di).unwrap() {
+                        if not slot_live.get(di).unwrap() {
+                            ed.dst = ed.src;
+                            func.edits.set(ei, ed);
+                            changed = true;
+                            continue;
+                        }
+                        if ed.reg_class.byte_size() >= func.spill_slots.get(di).unwrap().size_bytes {
+                            slot_live.set(di, false);
+                        }
+                    }
+                }
+                if ed.src.as_stack_slot() is s_si? do {
+                    let si = s_si.as(usize);
+                    if si < count {
+                        slot_live.set(si, true);
+                    }
+                }
+            }
+
+            -- 2. Instruction operands: any direct stack-slot read marks the slot live.
+            let iid = func.block_inst_slice(block)[pos].*;
+            let ops = func.inst_operands(iid);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .mem_slot {
+                    let si = op.payload.as(usize);
+                    if si < count {
+                        slot_live.set(si, true);
+                    }
+                } else if op.is_use() {
+                    if op.as_vreg() is v? and func.assigned_loc(v) is loc? and loc.as_stack_slot() is s_si? do {
+                        let si = s_si.as(usize);
+                        if si < count {
+                            slot_live.set(si, true);
+                        }
+                    }
+                }
+            }
+
+            -- 3. Pre-instruction edits in reverse execution order.
+            var k_pre = end;
+            while k_pre > begin {
+                k_pre -= 1usize;
+                let ei = index[k_pre].*;
+                var ed = func.edits.get(ei).unwrap();
+                continue while not ed.before_inst or ed.src == ed.dst;
+                if ed.dst.as_stack_slot() is d_si? do {
+                    let di = d_si.as(usize);
+                    if di < count and not exposed.get(di).unwrap() {
+                        if not slot_live.get(di).unwrap() {
+                            ed.dst = ed.src;
+                            func.edits.set(ei, ed);
+                            changed = true;
+                            continue;
+                        }
+                        if ed.reg_class.byte_size() >= func.spill_slots.get(di).unwrap().size_bytes {
+                            slot_live.set(di, false);
+                        }
+                    }
+                }
+                if ed.src.as_stack_slot() is s_si? do {
+                    let si = s_si.as(usize);
+                    if si < count {
+                        slot_live.set(si, true);
+                    }
+                }
+            }
+        }
+    }
     changed
 }
 

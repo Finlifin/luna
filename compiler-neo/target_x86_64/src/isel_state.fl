@@ -310,6 +310,7 @@ where use std.mem.alloc_binding
     tuning: TuningFlags,
     sysv_param_abi: SysVParamAbiMap,
     sysv_ret_pair: ?SysVPairLayout,
+    int128_import_idx: ?u32,
 
     -- Partitioned value tables: `FlowValId.region_arg(k)` and `FlowValId.node_out(k)`
     -- share numeric `slot_index()` values, so they MUST live in disjoint tables!

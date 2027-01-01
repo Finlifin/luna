@@ -308,3 +308,90 @@ test reload_state_preserves_disjoint_spills_across_intervening_slot_writes {
         std.panic.assert_eq(head.byte_len, if aliased { 17u32 } else { 13u32 });
     }
 }
+
+test folded_reload_folds_stack_operand_into_alu_and_cmp {
+    -- Verify that a pre-instruction reload into `r11` for `add_rr64 rax, r11` folds into
+    -- a single `add rax, [rbp - 8]` (`48 03 45 F8`, 4 bytes) instead of `mov r11, [rbp-8]; add rax, r11` (7 bytes).
+    var f = MachFunc.new(SymId.new(903u32).unwrap());
+    let b0 = f.add_block().unwrap();
+    let s0 = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let st0 = PhysLoc.from_stack(s0.raw_u32()).unwrap();
+    let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    let r11 = PhysLoc.from_reg(PReg.gp(11u8).unwrap());
+
+    let v_a = f.new_vreg(.gpr64).unwrap();
+    let v_b = f.new_vreg(.gpr64).unwrap();
+    let v_sum = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v_a, rax).unwrap();
+    f.assign_vreg(v_b, r11).unwrap();
+    f.assign_vreg(v_sum, rax).unwrap();
+
+    var add_f = MachInstFlags.empty();
+    add_f.is_two_addr = true;
+    add_f.defs_flags = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    let i0 =
+        f
+            .push_inst(
+                X86MachOp.add_rr64.code(),
+                [
+                    MachOperand.def_reg(v_sum, .gpr64),
+                    MachOperand.tied_use(v_a, .gpr64, 0u8),
+                    MachOperand.use_reg(v_b, .gpr64),
+                ].as_slice(),
+                .flags = add_f,
+            )
+            .unwrap();
+    let i1 =
+        f
+            .push_inst(
+                X86MachOp.ret.code(),
+                [MachOperand.fixed_use_reg(v_sum, .gpr64, PReg.gp(0u8).unwrap())].as_slice(),
+                .flags = ret_f,
+            )
+            .unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    f
+        .try_record_edit(
+            EditMove {
+                block: b0,
+                pos_in_block: 0u32,
+                before_inst: true,
+                src: st0,
+                dst: r11,
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+            },
+        )
+            .unwrap();
+    let start = out.product.header.bb_layout.get(b0.index()).unwrap().rel_offset.as(usize);
+    let .native_sections { sections, ... } = out.product.payload.ref else {
+        std.panic.panic("expected native code");
+    }
+    let bytes = sections[0usize].bytes.as_slice();
+    -- `add rax, [rbp - 8]` = `48 03 45 F8`
+    std.panic.assert_eq(bytes[start].*, 0x48u8);
+    std.panic.assert_eq(bytes[start + 1usize].*, 0x03u8);
+    std.panic.assert_eq(bytes[start + 2usize].*, 0x45u8);
+    std.panic.assert_eq(bytes[start + 3usize].*, 0xF8u8);
+}

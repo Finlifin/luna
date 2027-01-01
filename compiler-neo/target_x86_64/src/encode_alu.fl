@@ -153,6 +153,104 @@ where use std.mem.alloc_binding
         self.try_alu_rr(false, 0x31u8, dst, src)
     }
 
+    pub fn try_add_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(true, 0x03u8, dst, src)
+    }
+
+    pub fn try_sub_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(true, 0x2Bu8, dst, src)
+    }
+
+    pub fn try_and_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(true, 0x23u8, dst, src)
+    }
+
+    pub fn try_or_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(true, 0x0Bu8, dst, src)
+    }
+
+    pub fn try_xor_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(true, 0x33u8, dst, src)
+    }
+
+    pub fn try_cmp_rm64(*self, lhs: Gpr64, rhs: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(true, 0x3Bu8, lhs, rhs)
+    }
+
+    pub fn try_imul_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xAFu8), dst, src))
+    }
+
+    pub fn try_add_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(false, 0x03u8, dst, src)
+    }
+
+    pub fn try_sub_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(false, 0x2Bu8, dst, src)
+    }
+
+    pub fn try_and_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(false, 0x23u8, dst, src)
+    }
+
+    pub fn try_or_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(false, 0x0Bu8, dst, src)
+    }
+
+    pub fn try_xor_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(false, 0x33u8, dst, src)
+    }
+
+    pub fn try_cmp_rm32(*self, lhs: Gpr64, rhs: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_rm_op(false, 0x3Bu8, lhs, rhs)
+    }
+
+    pub fn try_imul_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xAFu8), dst, src))
+    }
+
     pub fn try_bt_rr64(*self, word: Gpr64, index: Gpr64) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),

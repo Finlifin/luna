@@ -20203,3 +20203,106 @@ test gamma_switch_bool_scrutinee_live_across_loop_preserves_ssa_tied_use {
     let _ = allocate_chordal(mfunc.ref, target).unwrap();
     verify_allocation(mfunc.ref, target).unwrap();
 }
+
+test apply_direct_flurry_int128_mul_inlines_to_int128_binop {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_u128 = TypeId.from_term(pool.ref, TermId.ty_u128).unwrap();
+    let key = make_test_cgu_key();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    for mode in [2u64, 18u64].as_slice() {
+        var g = FlowGraph.new(key.physical, SymId.empty);
+        let lhs = g.alloc_region_arg_val().unwrap();
+        let rhs = g.alloc_region_arg_val().unwrap();
+        let root = g.append_region(
+            FlowRegionRow {
+                kind: .fn_region,
+                purity_bound: PurityTier.p5,
+                owner_node: null,
+                parent: null,
+                args: g.push_extra_words([lhs.raw_u32(), rhs.raw_u32()].as_slice()),
+                state_in: ExtraSlice.EMPTY,
+                nodes: ExtraSlice.EMPTY,
+                results: ExtraSlice.EMPTY,
+                state_out: ExtraSlice.EMPTY,
+            },
+        );
+        g.root_region = root;
+        let c_mode = g.append_node(
+            FlowNodeHotRow {
+                op: .const_int,
+                flags: FlowNodeFlags.PURE_INLINE,
+                region: root,
+                result_ty: ty_u64,
+                data: mode.*,
+            },
+            cold,
+            RuntimeEnvId.empty,
+        );
+        let n_call = g.append_node(
+            FlowNodeHotRow {
+                op: .apply_direct,
+                flags: FlowNodeFlags.PURE_PACKET,
+                region: root,
+                result_ty: ty_u128,
+                data: g.encode_packet(
+                    [lhs, rhs, FlowValId.out_at(c_mode.raw_u32()).unwrap()].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    Slice<TypeId>.empty(),
+                    Slice<StateChainId>.empty(),
+                    [7u32, FLOW_RET_ABI_PAIR16].as_slice(),
+                ),
+            },
+            cold,
+            RuntimeEnvId.empty,
+        );
+        let n_ret = g.append_node(
+            FlowNodeHotRow {
+                op: .early_exit,
+                flags: FlowNodeFlags.PURE_PACKET,
+                region: root,
+                result_ty: ty_u128,
+                data: g.encode_packet(
+                    [FlowValId.out_at(n_call.raw_u32()).unwrap()].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    Slice<TypeId>.empty(),
+                    Slice<StateChainId>.empty(),
+                    [FLOW_RET_ABI_PAIR16].as_slice(),
+                ),
+            },
+            cold,
+            RuntimeEnvId.empty,
+        );
+        var rr = g.region_row(root).unwrap();
+        rr.nodes = g.push_extra_words([c_mode.raw_u32(), n_call.raw_u32(), n_ret.raw_u32()].as_slice());
+        rr.results = g.push_extra_words([FlowValId.out_at(n_call.raw_u32()).unwrap().raw_u32()].as_slice());
+        g.try_update_region_row(root, rr)! { _ => std.panic.panic("root") }
+
+        var mfunc = lower_flow_to_mach_x86(
+            g.ref,
+            IselConfig { features: IsaFeatureMask.x86_64_v3(), int128_import_idx: 7u32 },
+        )
+            .unwrap();
+        var saw_int128: usize = 0usize;
+        var saw_call: usize = 0usize;
+        for ii in 0usize..mfunc.inst_count() {
+            let op = mfunc.inst_row(MachInstId.new(ii.as(u32)).unwrap()).unwrap().opcode;
+            if op == X86MachOp.int128_binop.code() {
+                saw_int128 = saw_int128 + 1usize;
+            }
+            if op == X86MachOp.call_sym.code() {
+                saw_call = saw_call + 1usize;
+            }
+        }
+        std.panic.assert_eq(saw_int128, 1usize);
+        std.panic.assert_eq(saw_call, 0usize);
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mfunc.ref, target).unwrap();
+        verify_allocation(mfunc.ref, target).unwrap();
+    }
+}

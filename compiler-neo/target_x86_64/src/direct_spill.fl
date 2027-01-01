@@ -1,8 +1,11 @@
 -- A register copy followed by the sole post-edit spilling its result
 -- can store the input directly if the temporary dies before any use.
 use emit_mach.operand_phys_reg;
+use encode.CodeBuffer;
 use isel.X86MachOp;
 use luna_mach_ir.{EditMove, MachFunc, MachInstId, PReg, PhysLoc, edit_range}
+use regs.{Gpr64, MemAddr}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 fn overwritten_locally(
@@ -114,4 +117,142 @@ fn direct_spill(
     var store = edit;
     store.src = PhysLoc.from_reg(src);
     store
+}
+
+struct FoldedReload {
+    edit_index: usize,
+    op: X86MachOp,
+    dst: Gpr64,
+    rbp_off: i32,
+}
+
+derive Clone, Copy for FoldedReload;
+
+-- Fold a pre-instruction stack reload into a scratch register (`r10`/`r11`)
+-- directly into an x86-64 reg-mem ALU/CMP/MOV instruction (`op dst, [rbp+off]`).
+fn plan_folded_reload(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    start: usize,
+    end: usize,
+    inst_id: MachInstId,
+) -> ?FoldedReload where use std.mem.alloc_binding as { A = FA, alloc = fa } {
+    return null while start == end;
+    let row = func.inst_row(inst_id)?;
+    let op = X86MachOp.from_code(row.opcode)?;
+    let is_mov = op matches .mov_rr64 or .mov_rr32;
+    let is_cmp = op matches .cmp_rr64 or .cmp_rr32;
+    let is_comm_alu =
+        op
+            matches .add_rr64
+            or .and_rr64
+            or .or_rr64
+            or .xor_rr64
+            or .imul_rr64
+            or .add_rr32
+            or .and_rr32
+            or .or_rr32
+            or .xor_rr32
+            or .imul_rr32;
+    let is_sub = op matches .sub_rr64 or .sub_rr32;
+    return null while not is_mov and not is_cmp and not is_comm_alu and not is_sub;
+
+    let ops = func.inst_operands(inst_id);
+    var dst_pr: ?PReg = null;
+    var rhs_pr: ?PReg = null;
+    var lhs_pr: ?PReg = null;
+    if is_mov {
+        return null while ops.len() != 2usize;
+        dst_pr = operand_phys_reg(func, ops[0usize].*);
+        rhs_pr = operand_phys_reg(func, ops[1usize].*);
+    } else if is_cmp {
+        return null while ops.len() != 2usize;
+        dst_pr = operand_phys_reg(func, ops[0usize].*);
+        rhs_pr = operand_phys_reg(func, ops[1usize].*);
+    } else {
+        return null while ops.len() != 3usize;
+        dst_pr = operand_phys_reg(func, ops[0usize].*);
+        lhs_pr = operand_phys_reg(func, ops[1usize].*);
+        rhs_pr = operand_phys_reg(func, ops[2usize].*);
+    }
+    let d_pr = dst_pr?;
+    let r_pr = rhs_pr?;
+    return null while d_pr.bank_bits() != 0u8 or r_pr.bank_bits() != 0u8;
+
+    -- Determine which scratch register (if any) can be folded as the memory source.
+    var cand_scratch: ?PReg = null;
+    if is_mov or is_cmp {
+        if (r_pr == PReg.gp(11u8) or r_pr == PReg.gp(10u8)) and d_pr != r_pr {
+            cand_scratch = r_pr;
+        }
+    } else {
+        let l_pr = lhs_pr?;
+        return null while l_pr.bank_bits() != 0u8;
+        if d_pr == l_pr and d_pr != r_pr and (r_pr == PReg.gp(11u8) or r_pr == PReg.gp(10u8)) {
+            cand_scratch = r_pr;
+        } else if
+            is_comm_alu
+                and d_pr == r_pr
+                and d_pr != l_pr
+                and (l_pr == PReg.gp(11u8) or l_pr == PReg.gp(10u8))
+        {
+            cand_scratch = l_pr;
+        }
+    }
+    let s_pr = cand_scratch?;
+    let s_loc = PhysLoc.from_reg(s_pr);
+
+    -- Find the last pre-edit writing `s_pr`, and verify no later pre-edit or post-edit
+    -- at `pos` reads or overwrites `s_pr`.
+    var found_i: ?usize = null;
+    var found_slot: u32 = 0u32;
+    for i in start..end {
+        let ed = func.edits.get(index[i].*).unwrap();
+        if not ed.before_inst {
+            return null while ed.src == s_loc;
+            continue;
+        }
+        continue while ed.src == ed.dst;
+        if found_i.is_some() {
+            return null while ed.src == s_loc or ed.dst == s_loc;
+            continue;
+        }
+        if ed.dst == s_loc {
+            return null while ed.reg_class != .gpr64;
+            let slot_raw? = ed.src.as_stack_slot() else { return null; }
+            let slot = func.spill_slots.get(slot_raw.as(usize))?;
+            return null while slot.size_bytes < 8u32;
+            found_i = i;
+            found_slot = slot_raw;
+        }
+    }
+    let ei = found_i?;
+    let slot = func.spill_slots.get(found_slot.as(usize))?;
+    let dst_gpr = Gpr64.from_u8(d_pr.hw_index())?;
+    FoldedReload { edit_index: ei, op: op, dst: dst_gpr, rbp_off: slot.rbp_offset }
+}
+
+fn try_emit_folded_reload(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    folded: FoldedReload,
+) -> !AllocErr void where use std.mem.alloc_binding {
+    let addr = MemAddr.disp(Gpr64.rbp, folded.rbp_off);
+    folded.op match {
+        .mov_rr64 => code.try_mov_rm64(folded.dst, addr)!,
+        .mov_rr32 => code.try_mov_rm32(folded.dst, addr)!,
+        .add_rr64 => code.try_add_rm64(folded.dst, addr)!,
+        .sub_rr64 => code.try_sub_rm64(folded.dst, addr)!,
+        .and_rr64 => code.try_and_rm64(folded.dst, addr)!,
+        .or_rr64 => code.try_or_rm64(folded.dst, addr)!,
+        .xor_rr64 => code.try_xor_rm64(folded.dst, addr)!,
+        .cmp_rr64 => code.try_cmp_rm64(folded.dst, addr)!,
+        .imul_rr64 => code.try_imul_rm64(folded.dst, addr)!,
+        .add_rr32 => code.try_add_rm32(folded.dst, addr)!,
+        .sub_rr32 => code.try_sub_rm32(folded.dst, addr)!,
+        .and_rr32 => code.try_and_rm32(folded.dst, addr)!,
+        .or_rr32 => code.try_or_rm32(folded.dst, addr)!,
+        .xor_rr32 => code.try_xor_rm32(folded.dst, addr)!,
+        .cmp_rr32 => code.try_cmp_rm32(folded.dst, addr)!,
+        _ => code.try_imul_rm32(folded.dst, addr)!,
+    }
 }
