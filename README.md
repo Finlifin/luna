@@ -732,3 +732,11 @@ This repository contains over one million lines of Flurry source code spanning t
 This project is licensed under the **Mozilla Public License Version 2.0 (MPL-2.0)**; see [`LICENSE`](LICENSE).
 
 Third-party dependencies, external ABI/specification references, derived data tables, and algorithmic or academic attributions are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+---
+
+## Project Status
+
+- **Platform support**: Currently tested only on **x86_64 Linux** (`x86_64-linux-gnu`). Other architectures and operating systems are untested and not yet supported.
+- **Research status**: Flurry and `luna` are still under active **research and experimental development**. Language semantics, standard library APIs, compiler internals, and binary/package formats may change without notice. **Do not use in production.**
+- **Feedback**: External feedback, bug reports, minimal reproductions, and design discussions are very welcome!

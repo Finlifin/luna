@@ -732,3 +732,11 @@ python3 -B development/cargo.py build --release -p luna
 本项目采用 **Mozilla Public License Version 2.0 (MPL-2.0)** 许可，详见 [`LICENSE`](LICENSE)。
 
 第三方依赖、外部规范与 ABI 引用、衍生数据表以及公开算法与论文来源，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 项目状态说明
+
+- **平台支持**：目前仅在 **x86_64 Linux**（`x86_64-linux-gnu`）上经过测试，其余架构与操作系统尚未测试或支持。
+- **研究性质**：Flurry 与 `luna` 仍处于活跃的**研究与实验阶段**，语言语义、标准库接口、编译器实现及产物格式均可能发生变更，**请勿用于生产环境**。
+- **欢迎反馈**：非常欢迎外部反馈、问题报告、最小复现用例与设计讨论。
