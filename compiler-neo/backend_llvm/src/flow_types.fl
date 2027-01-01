@@ -572,6 +572,33 @@ pub fn coerce_phi_pair(
         }
         return (ca, b);
     }
+    if ta.is_vector() and not tb.is_vector() {
+        let cb = if b.is_const_zero() {
+            f.zero(ta)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            let bb = pred_b.builder();
+            coerce_to_type(ctx, bb.ref, b, ta)!
+        }
+        return (a, cb);
+    }
+    if tb.is_vector() and not ta.is_vector() {
+        let ca = if a.is_const_zero() {
+            f.zero(tb)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            let ba = pred_a.builder();
+            coerce_to_type(ctx, ba.ref, a, tb)!
+        }
+        return (ca, b);
+    }
+    if ta.is_vector() and tb.is_vector() {
+        let bb = pred_b.builder();
+        let cb = coerce_to_type(ctx, bb.ref, b, ta)!;
+        return (a, cb);
+    }
     let i64_t = ctx.integer(64u32)! {
         e => return error map_llvm_err(e),
     }

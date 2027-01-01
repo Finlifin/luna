@@ -421,7 +421,7 @@ pub fn emit_flow_cgu(
         let ev_fn = rt_evidence.lookup(ctx, module)! {
             e => return error map_llvm_err(e),
         }
-        ev_fn.symbol(.external_linkage)! {
+        ev_fn.symbol(.external_linkage, .visibility = .hidden)! {
             e => return error map_llvm_err(e),
         }
     }
@@ -443,7 +443,11 @@ pub fn emit_flow_cgu(
             .is_c_abi = is_c_abi,
             .ret_term = ret_term,
         )!;
-        let cc: llvm_kit.CallingConvention = if u.is_cold.* or u.inline_hint.* == .cold { .cold } else { .c }
+        -- Keep `.c` calling convention (not LLVM `coldcc`): LLVM x86-64 `coldcc`
+        -- restores callee-saved `%rdx` after loading `{ i64, i64 }` returns into
+        -- `%rax:%rdx`, clobbering the second return word. Hot/cold placement is
+        -- still preserved via the `cold` attribute and `.text.unlikely` section.
+        let cc: llvm_kit.CallingConvention = .c;
         let f = if ret_ty is rt? do {
             module.declare(name, rt, param_tys.as_slice(), .convention = cc, .reuse = true)! {
                 e => return error map_llvm_err(e),
@@ -454,8 +458,14 @@ pub fn emit_flow_cgu(
             }
         }
 
+        let is_exported = name == "main"
+            or (if u.unit.* is iu? do { iu.link_attrs.export_c.* or iu.link_attrs.no_mangle.* } else { false });
         if u.is_weak.* {
-            f.symbol(.weak_odr)! {
+            f.symbol(.weak_odr, .visibility = if is_exported { .normal } else { .hidden })! {
+                e => return error map_llvm_err(e),
+            }
+        } else if not is_exported {
+            f.symbol(.external_linkage, .visibility = .hidden)! {
                 e => return error map_llvm_err(e),
             }
         }

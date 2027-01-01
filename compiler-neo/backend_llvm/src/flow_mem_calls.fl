@@ -37,10 +37,9 @@ use luna_flow_ir.{
 use std.prelude.*;
 
 fn map_call_conv(abi: FlowCallAbi) -> llvm_kit.CallingConvention {
-    abi match {
-        .cold_cc => .cold,
-        _ => .c,
-    }
+    -- Keep `.c` calling convention (LLVM x86-64 `coldcc` clobbers `%rdx` on `{ i64, i64 }` returns).
+    let _ = abi;
+    .c
 }
 
 fn map_atomic_ordering(ord: FlowAtomicOrdering) -> llvm_kit.Ordering {
@@ -1656,6 +1655,8 @@ impl:mem_calls FlowFnState {
         };
         if result_val is rv? do {
             self.set_node(nid, rv);
+        } else if hot.result_ty.term() != luna_pool.TermId.ty_noreturn {
+            self.set_node(nid, self.const_i64(0u64)!);
         }
     }
 
@@ -1713,6 +1714,8 @@ impl:mem_calls FlowFnState {
         };
         if unpacked is rv? do {
             self.set_node(nid, rv);
+        } else if hot.result_ty.term() != luna_pool.TermId.ty_noreturn {
+            self.set_node(nid, self.const_i64(0u64)!);
         }
     }
 }

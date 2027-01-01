@@ -958,9 +958,12 @@ impl UnitSymTable {
         let mask = cap - 1usize;
 
         -- Bodyless declarations have no IIR unit. Reserve their external
-        -- names as well so an unrelated local definition cannot capture a
-        -- C relocation or acquire its import attributes.
-        let reserved = native_symbols.resolve_extern_c_imports(fc, candidates.ref);
+        -- names (plus compiler runtime evidence/continuation entrypoints) so
+        -- an unrelated local definition cannot capture a C/runtime relocation.
+        var reserved = native_symbols.resolve_extern_c_imports(fc, candidates.ref);
+        if fc.strings.lookup("flurry_find_operation") is ff_sym? do {
+            reserved.insert(ff_sym);
+        }
 
         -- Count occurrences of each raw symbol in O(n) to detect collisions.
         var name_keys = Vec<u32>.with_capacity(cap);
