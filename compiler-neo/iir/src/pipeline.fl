@@ -448,7 +448,7 @@ pub trait CodegenBackend {
 }
 
 use opt_bitvec.fold_bitvec;
-use opt_inline_effects.inline_effects;
+use opt_inline_effects.{inline_effects, opt_inline_effects_outcomes, optimize_inline_effects_batch}
 use opt_scan.mark_byte_scans;
 use std.collections.HashSet;
 use unit.{IirInstId, RawIirOp}
@@ -523,7 +523,7 @@ pub fn run_iir_opt_passes_tracked(
 ) -> usize
 where
     use std.mem.alloc_binding,
-    outcomes unit.opt_callees_outcomes(alloc) and read(pool),
+    outcomes opt_inline_effects_outcomes(unit, alloc) and read(pool),
 {
     return 0usize while opt_level == 0u8;
 
@@ -566,7 +566,19 @@ pub fn run_iir_opt_passes(
 )
 where
     use std.mem.alloc_binding,
-    outcomes unit.opt_callees_outcomes(alloc) and read(pool),
+    outcomes opt_inline_effects_outcomes(unit, alloc) and read(pool),
 {
     let _ = run_iir_opt_passes_tracked(unit, pool, opt_level, .pending_discovery = pending_discovery);
+}
+
+pub fn run_iir_opt_inline_effects_batch(
+    units: Slice<IirUnit>,
+    pool: *SemanticPool,
+    opt_level: u8,
+) -> usize
+where
+    outcomes modify(units, units'reach) and kill(units'reach) and read(pool) and io_effect(),
+{
+    return 0usize while opt_level == 0u8;
+    optimize_inline_effects_batch(units, pool)
 }

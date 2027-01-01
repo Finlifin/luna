@@ -411,12 +411,14 @@ fn try_attribute(f: llvm_kit.Function, attr: llvm_kit.FunctionAttribute) {
 struct EmitSafety {
     may_trap: bool = false,
     has_loop: bool = false,
+    has_unverified_loop: bool = false,
     has_cycle: bool = false,
     has_volatile_or_atomic: bool = false,
     may_free: bool = false,
     may_write_mem: bool = false,
     may_read_mem: bool = false,
     has_opaque_call: bool = false,
+    callee_mem: u8 = 0u8,
 }
 
 impl EmitSafety {
@@ -427,17 +429,32 @@ impl EmitSafety {
         self.may_write_mem.* = true;
         self.may_read_mem.* = true;
         self.has_opaque_call.* = true;
+        self.callee_mem.* = 4u8;
     }
 
     fn saturated(*self) -> bool {
         self.may_trap.*
             and self.has_loop.*
+            and self.has_unverified_loop.*
             and self.has_cycle.*
             and self.has_volatile_or_atomic.*
             and self.may_free.*
             and self.may_write_mem.*
             and self.may_read_mem.*
             and self.has_opaque_call.*
+            and self.callee_mem.* == 4u8
+    }
+}
+
+fn join_memory_effect(a: u8, b: u8) -> u8 {
+    when {
+        a >= 4u8 or b >= 4u8 => 4u8,
+        a == 0u8 => b,
+        b == 0u8 => a,
+        a == b => a,
+        (a == 1u8 and b == 3u8) or (a == 3u8 and b == 1u8) => 3u8,
+        (a == 1u8 and b == 2u8) or (a == 2u8 and b == 1u8) => 2u8,
+        else => 4u8,
     }
 }
 
@@ -509,8 +526,12 @@ fn scan_intrinsic_safety(op: luna_iir.HostOperation, out: *EmitSafety) {
             out.may_write_mem.* = true;
             out.may_read_mem.* = true;
         },
-        .mem_raw_write
-        or .mem_ptr_write
+        .mem_raw_write => {
+            out.may_write_mem.* = true;
+            out.may_read_mem.* = true;
+            out.callee_mem.* = 4u8;
+        },
+        .mem_ptr_write
         or .mem_write_unaligned
         or .copy_memory
         or .move_memory
@@ -527,8 +548,11 @@ fn scan_intrinsic_safety(op: luna_iir.HostOperation, out: *EmitSafety) {
             out.may_write_mem.* = true;
             out.may_read_mem.* = true;
         },
-        .mem_raw_read
-        or .mem_ptr_read
+        .mem_raw_read => {
+            out.may_read_mem.* = true;
+            out.callee_mem.* = join_memory_effect(out.callee_mem.*, 3u8);
+        },
+        .mem_ptr_read
         or .mem_read_unaligned
         or .mem_compare_bytes
         or .str_byte
@@ -570,6 +594,7 @@ fn scan_intrinsic_safety(op: luna_iir.HostOperation, out: *EmitSafety) {
             -- External libm calls may touch errno/FP state.
             out.may_write_mem.* = true;
             out.may_read_mem.* = true;
+            out.callee_mem.* = 4u8;
         },
         .x86_syscall0
         or .x86_syscall1
@@ -664,6 +689,16 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
             if not ub.no_sync {
                 out.has_volatile_or_atomic = true;
             }
+            let u_mem: u8 = if u.memory_effect.* is me? do {
+                me
+            } else if ub.readnone_mem {
+                0u8
+            } else if ub.readonly_mem {
+                3u8
+            } else {
+                4u8
+            }
+            out.callee_mem = join_memory_effect(out.callee_mem, u_mem);
             if not ub.readnone_mem {
                 out.may_read_mem = true;
                 if not ub.readonly_mem {
@@ -721,6 +756,9 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
             view match {
                 .loop_op(_) => {
                     out.has_loop = true;
+                    if u.memory_effect.*.is_none() {
+                        out.has_unverified_loop = true;
+                    }
                 },
                 .runtime_check(_)
                 or .match_op(_)
@@ -790,6 +828,7 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                 },
                 .static_addr(_) => {
                     out.may_read_mem = true;
+                    out.callee_mem = join_memory_effect(out.callee_mem, 3u8);
                 },
                 .builtin_call(c) => {
                     if luna_iir.runtime_builtin(u, c) is op? do {
@@ -959,8 +998,31 @@ fn function_attributes(
             error _ => {},
         }
     }
+    when {
+        link.inline_hint == luna_iir.FunctionLinkAttrs.INLINE_ALWAYS => {
+            -- Gate LLVM `alwaysinline` to small, loop-free, non-recursive functions:
+            -- unconditional `alwaysinline` on large or looping helpers lets ThinLTO's
+            -- `AlwaysInlinerPass` blow up giant dispatchers to 300k+ instructions;
+            -- downgrade larger/looping functions to `inlinehint` so LLVM's cost model
+            -- still strongly favors inlining them at hot call sites without blowup.
+            if unit.inst_count() <= 128usize and not scan.has_loop and not scan.has_cycle {
+                try_attribute(f, .alwaysinline);
+            } else {
+                try_attribute(f, .inlinehint);
+            }
+        },
+        link.inline_hint == luna_iir.FunctionLinkAttrs.INLINE_NEVER => try_attribute(f, .noinline),
+        link.inline_hint == luna_iir.FunctionLinkAttrs.INLINE_HINT => try_attribute(f, .inlinehint),
+        else => {},
+    }
     if link.is_cold {
         try_attribute(f, .cold);
+        if module.cfg.*.target.*.object_format == .elf {
+            let _ = f.section(".text.unlikely") match {
+                _! => {},
+                error _ => {},
+            }
+        }
     }
 
     let attrs = unit.behavior.*;
@@ -992,20 +1054,54 @@ fn function_attributes(
         if attrs.no_sync and not scan.has_volatile_or_atomic and not scan.has_opaque_call {
             try_attribute(f, .nosync);
         }
-        if attrs.terminates and not may_trap and not scan.has_loop {
+        if attrs.terminates and not may_trap and not scan.has_unverified_loop {
             try_attribute(f, .willreturn);
         }
-        if
-            not indirect
-                and not byval
-                and not may_trap
-                and not scan.has_volatile_or_atomic
-                and not scan.has_opaque_call
-        {
-            if attrs.readnone_mem and not scan.may_write_mem and not scan.may_read_mem {
-                try_attribute(f, .readnone);
-            } else if attrs.readonly_mem and not scan.may_write_mem {
-                try_attribute(f, .readonly);
+        if not may_trap and not scan.has_volatile_or_atomic and not scan.has_opaque_call {
+            let caller_mem: u8 = if unit.memory_effect.* is me? do {
+                me
+            } else if attrs.readnone_mem {
+                0u8
+            } else if attrs.readonly_mem {
+                3u8
+            } else {
+                4u8
+            }
+            var mem: u8 = when {
+                caller_mem >= 4u8 or scan.callee_mem >= 4u8 => 4u8,
+                (caller_mem == 0u8 or caller_mem == 1u8 or caller_mem == 3u8) and scan.callee_mem == 2u8 => 4u8,
+                caller_mem == 2u8 and scan.callee_mem == 3u8 => 4u8,
+                (caller_mem == 0u8 or caller_mem == 1u8) and scan.callee_mem == 3u8 => 3u8,
+                caller_mem == 0u8 and scan.callee_mem == 1u8 => 3u8,
+                else => caller_mem,
+            }
+            if scan.may_write_mem and (mem == 0u8 or mem == 1u8 or mem == 3u8) {
+                mem = 4u8;
+            } else if scan.may_read_mem and mem == 0u8 {
+                mem = 3u8;
+            }
+            -- C ABI `sret` writes through a caller-provided pointer parameter and
+            -- `byval` parameters read through a pointer parameter; downgrade rather
+            -- than dropping `memory(...)` completely.
+            if indirect {
+                mem = mem match {
+                    0u8 or 1u8 => 2u8,
+                    3u8 => 4u8,
+                    other => other,
+                }
+            }
+            if byval {
+                mem = mem match {
+                    0u8 => 1u8,
+                    other => other,
+                }
+            }
+            mem match {
+                0u8 => try_attribute(f, .readnone),
+                1u8 => try_attribute(f, .argmem_read),
+                2u8 => try_attribute(f, .argmem_readwrite),
+                3u8 => try_attribute(f, .readonly),
+                _ => {},
             }
         }
     }

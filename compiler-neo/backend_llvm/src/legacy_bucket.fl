@@ -1,13 +1,14 @@
 {-
-    `luna_backend_llvm.legacy_bucket` — Cost-weighted LPT CGU partitioner for
-    `--backend=llvm` (Proposal 0013 §三, Spec 01 §2.3).
+    `luna_backend_llvm.legacy_bucket` — Module-locality-preserving, cost-weighted
+    LPT CGU partitioner for `--backend=llvm` (Proposal 0013 §三, Spec 01 §2.3).
 
     Mid-end and `luna_iir` emit strictly atomic 1-unit CGUs with zero knowledge of
-    LLVM module coalescing; `backend_llvm` partitions deduplicated units here using
-    a deterministic Cost-Weighted Longest-Processing-Time (LPT) bin-packer with
-    heavyweight-function isolation so no single large function drags hundreds of
-    unrelated functions into a ThinLTO straggler, while keeping total CGU count
-    balanced (~128–256 CGUs on large builds) and byte-exact deterministic (`S2 == S3`).
+    LLVM module coalescing; `backend_llvm` groups deduplicated units by their
+    owning `(is_test, owner_pkg, owner_module)` cluster BEFORE LPT bin-packing so
+    same-module callers and helpers stay in the same CGU for full pre-link IPO
+    and inlining. Only truly massive modules (> 2x average bin cost or above the
+    per-CGU function cap) are split into contiguous declaration-order chunks,
+    keeping total CGU count balanced and byte-exact deterministic (`S2 == S3`).
 -}
 use luna_base.{DeclId, Digest128, Digest256, ModuleId, PackageId, TargetSpec}
 use luna_iir.{CguKind, CguPlan, CguUnit, CodegenConfig, IirInstId, IirUnit, RawIirOp, compare_units}
@@ -50,6 +51,14 @@ fn empty_bucket(key: CguKind) -> CguUnit {
         units: Vec<IirUnit>.new(),
     }
 }
+
+struct ModuleChunk {
+    start: usize,
+    end: usize,
+    cost: usize,
+}
+
+derive Clone, Copy for ModuleChunk;
 
 struct CostSlot {
     canonical_idx: usize,
@@ -143,51 +152,129 @@ fn assign_lpt_groups(units: Vec<IirUnit>) -> Vec<AssignedUnit> {
     return assigned while total_units == 0usize;
 
     var costs = Vec<usize>.with_capacity(total_units);
-    var normal_slots = Vec<CostSlot>.new();
-    var normal_total_cost = 0usize;
-    var heavy_count = 0usize;
+    var clusters = Vec<ModuleChunk>.new();
+    var total_cost = 0usize;
+
+    var cur_start = 0usize;
+    var cur_cost = 0usize;
+    var prev_is_test = false;
+    var prev_pkg = PackageId.new(0u16).unwrap();
+    var prev_mod = ModuleId.new(0u32).unwrap();
 
     for canonical_idx in 0usize..total_units {
-        let c = unit_codegen_cost(desc[total_units - 1usize - canonical_idx]);
+        let unit = desc[total_units - 1usize - canonical_idx];
+        let c = unit_codegen_cost(unit);
         costs.push(c);
-        if c >= HEAVY_UNIT_COST {
-            heavy_count += 1usize;
+        total_cost += c;
+
+        let is_test = unit.link_attrs.is_test.*;
+        let pkg = unit.owner_pkg.*;
+        let module = unit.owner_module.*;
+        if canonical_idx == 0usize {
+            prev_is_test = is_test;
+            prev_pkg = pkg;
+            prev_mod = module;
+            cur_start = 0usize;
+            cur_cost = c;
         } else {
-            normal_total_cost += c;
-            normal_slots.push(CostSlot { canonical_idx: canonical_idx, cost: c });
+            let same_cluster =
+                is_test == prev_is_test and pkg == prev_pkg and (is_test or module == prev_mod);
+            if same_cluster {
+                cur_cost += c;
+            } else {
+                clusters.push(ModuleChunk { start: cur_start, end: canonical_idx, cost: cur_cost });
+                prev_is_test = is_test;
+                prev_pkg = pkg;
+                prev_mod = module;
+                cur_start = canonical_idx;
+                cur_cost = c;
+            }
+        }
+    }
+    clusters.push(ModuleChunk { start: cur_start, end: total_units, cost: cur_cost });
+
+    -- Determine target balanced LPT bin count across all units.
+    let by_cost = (total_cost + TARGET_CGU_COST - 1usize) / TARGET_CGU_COST;
+    let by_count = (total_units + MAX_CGU_FUNCTIONS - 1usize) / MAX_CGU_FUNCTIONS;
+    let target_bins = by_cost.max(by_count).max(1usize).min(MAX_BALANCED_CGUS).min(total_units);
+    let avg_bin_cost = (total_cost + target_bins - 1usize) / target_bins;
+    let split_cost_threshold = avg_bin_cost.saturating_mul(2usize);
+
+    -- Preserve module locality: keep each module cluster intact unless it is truly massive
+    -- (>= 2x average bin cost or > MAX_CGU_FUNCTIONS), in which case split it into balanced
+    -- contiguous declaration-order chunks so callers stay with their same-module helpers.
+    var chunks = Vec<ModuleChunk>.with_capacity(clusters.len());
+    for i in 0usize..clusters.len() {
+        let cluster = clusters.get(i).unwrap();
+        let len = cluster.end - cluster.start;
+        if
+            target_bins > 1usize
+                and len > 1usize
+                and (cluster.cost >= split_cost_threshold or len > MAX_CGU_FUNCTIONS)
+        {
+            let k_cost = if avg_bin_cost > 0usize {
+                (cluster.cost + avg_bin_cost - 1usize) / avg_bin_cost
+            } else {
+                1usize
+            }
+            let k_count = (len + MAX_CGU_FUNCTIONS - 1usize) / MAX_CGU_FUNCTIONS;
+            let k = k_cost.max(k_count).max(2usize).min(len).min(target_bins);
+
+            var cur = cluster.start;
+            var rem_cost = cluster.cost;
+            for part in 0usize..k {
+                if part + 1usize == k {
+                    chunks.push(ModuleChunk { start: cur, end: cluster.end, cost: rem_cost });
+                    break;
+                }
+                let rem_parts = k - part;
+                let rem_units = cluster.end - cur;
+                let max_take = rem_units - (rem_parts - 1usize);
+                let target_part_cost = (rem_cost + rem_parts - 1usize) / rem_parts;
+                let target_part_count = (rem_units + rem_parts - 1usize) / rem_parts;
+                let chunk_start = cur;
+                var chunk_cost = 0usize;
+                var taken = 0usize;
+                while taken < max_take {
+                    let u_cost = costs.get(cur).unwrap();
+                    if taken > 0usize {
+                        break while chunk_cost >= target_part_cost;
+                        if chunk_cost + u_cost > target_part_cost {
+                            let under = target_part_cost - chunk_cost;
+                            let over = chunk_cost + u_cost - target_part_cost;
+                            break while over > under;
+                        }
+                        break while len > MAX_CGU_FUNCTIONS and taken >= target_part_count;
+                    }
+                    chunk_cost += u_cost;
+                    cur += 1usize;
+                    taken += 1usize;
+                }
+                rem_cost -= chunk_cost;
+                chunks.push(ModuleChunk { start: chunk_start, end: cur, cost: chunk_cost });
+            }
+        } else {
+            chunks.push(cluster);
         }
     }
 
-    -- Determine balanced LPT bin count for non-heavy units.
-    let normal_count = normal_slots.len();
-    let num_bins = if normal_count == 0usize {
-        0usize
-    } else {
-        let by_cost = (normal_total_cost + TARGET_CGU_COST - 1usize) / TARGET_CGU_COST;
-        let by_count = (normal_count + MAX_CGU_FUNCTIONS - 1usize) / MAX_CGU_FUNCTIONS;
-        by_cost.max(by_count).max(1usize).min(MAX_BALANCED_CGUS).min(normal_count)
-    }
-
-    -- Sort normal units in descending cost order (tie-break by canonical index)
+    -- Sort module chunks in descending cost order (tie-break by canonical start index)
     -- for deterministic Longest-Processing-Time bin assignment.
-    normal_slots
+    chunks
         .as_slice()
         .sort_unstable_by(
             |a, b|
                 if a.cost.* != b.cost.* {
                     b.cost.*.cmp(a.cost)
                 } else {
-                    a.canonical_idx.*.cmp(b.canonical_idx)
+                    a.start.*.cmp(b.start)
                 },
         );
 
-    -- Assign each unit to an interim group index:
-    --   [0 .. heavy_count)                = dedicated 1-unit CGUs for heavy functions
-    --   [heavy_count .. heavy_count + k)  = balanced LPT bins
-    let total_groups = heavy_count + num_bins;
-    var group_costs = Vec<usize>.with_capacity(total_groups);
-    for _ in 0usize..total_groups {
-        group_costs.push(0usize);
+    let num_bins = target_bins.min(chunks.len());
+    var bin_loads = Vec<usize>.with_capacity(num_bins);
+    for _ in 0usize..num_bins {
+        bin_loads.push(0usize);
     }
 
     var target_group = Vec<usize>.with_capacity(total_units);
@@ -195,22 +282,8 @@ fn assign_lpt_groups(units: Vec<IirUnit>) -> Vec<AssignedUnit> {
         target_group.push(0usize);
     }
 
-    var heavy_cursor = 0usize;
-    for i in 0usize..total_units {
-        let c = costs.get(i).unwrap();
-        if c >= HEAVY_UNIT_COST {
-            target_group.set(i, heavy_cursor);
-            group_costs.set(heavy_cursor, c);
-            heavy_cursor += 1usize;
-        }
-    }
-
-    var bin_loads = Vec<usize>.with_capacity(num_bins);
-    for _ in 0usize..num_bins {
-        bin_loads.push(0usize);
-    }
-    for i in 0usize..normal_slots.len() {
-        let slot = normal_slots.get(i).unwrap();
+    for i in 0usize..chunks.len() {
+        let chunk = chunks.get(i).unwrap();
         var best_bin = 0usize;
         var best_load = bin_loads.get(0usize).unwrap();
         for b in 1usize..num_bins {
@@ -220,18 +293,17 @@ fn assign_lpt_groups(units: Vec<IirUnit>) -> Vec<AssignedUnit> {
                 best_bin = b;
             }
         }
-        let updated = best_load + slot.cost;
-        bin_loads.set(best_bin, updated);
-        let g = heavy_count + best_bin;
-        group_costs.set(g, updated);
-        target_group.set(slot.canonical_idx, g);
+        bin_loads.set(best_bin, best_load + chunk.cost);
+        for idx in chunk.start..chunk.end {
+            target_group.set(idx, best_bin);
+        }
     }
 
     -- Re-rank groups heaviest-first (cost DESC, interim group index ASC) so
     -- `0.o`, `1.o`, ... are the heaviest CGUs and ld.lld ThinLTO launches them at t=0.
-    var group_order = Vec<CostSlot>.with_capacity(total_groups);
-    for g in 0usize..total_groups {
-        group_order.push(CostSlot { canonical_idx: g, cost: group_costs.get(g).unwrap() });
+    var group_order = Vec<CostSlot>.with_capacity(num_bins);
+    for g in 0usize..num_bins {
+        group_order.push(CostSlot { canonical_idx: g, cost: bin_loads.get(g).unwrap() });
     }
     group_order
         .as_slice()
@@ -243,11 +315,11 @@ fn assign_lpt_groups(units: Vec<IirUnit>) -> Vec<AssignedUnit> {
                     a.canonical_idx.*.cmp(b.canonical_idx)
                 },
         );
-    var rank_of_group = Vec<usize>.with_capacity(total_groups);
-    for _ in 0usize..total_groups {
+    var rank_of_group = Vec<usize>.with_capacity(num_bins);
+    for _ in 0usize..num_bins {
         rank_of_group.push(0usize);
     }
-    for rank in 0usize..total_groups {
+    for rank in 0usize..num_bins {
         let old_g = group_order.get(rank).unwrap().canonical_idx;
         rank_of_group.set(old_g, rank);
     }
@@ -502,4 +574,74 @@ test lpt_bucketing_isolates_heavy_units_balances_bins_and_preserves_single_modul
     let whole = bucket_for_llvm(file, cfg, pool.ref, .single_module = true);
     std.panic.assert_eq(whole.groups.len(), 1usize);
     std.panic.assert_eq(whole.groups[0usize].units.len(), 2usize);
+}
+
+test module_locality_keeps_same_module_heavy_callers_and_helpers_together {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let cfg = CodegenConfig {
+        target: TargetSpec.host_x86_64_linux(),
+        opt_level: 2u8,
+        lto: .none,
+        debug: .none,
+        separate_debug: false,
+        artifact: .native_object,
+    }
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+
+    -- Build 3 distinct modules, each containing 1 heavy function (>= HEAVY_UNIT_COST)
+    -- plus 3 medium helper functions (cost ~300 each). Total cost ~15,000 -> 2 bins.
+    -- Module locality must keep EVERY module's heavy caller and its 3 helpers in the
+    -- same CGU (never isolating the heavy caller into a 1-unit CGU with 0 callees).
+    var units = Vec<IirUnit>.new();
+    var next_decl = 1u32;
+    for m in 1u32..4u32 {
+        let mod_id = ModuleId.new(m).unwrap();
+        for k in 0usize..4usize {
+            let id = DeclId.new(next_decl).unwrap();
+            next_decl += 1u32;
+            var u = IirUnit.new(
+                luna_iir.MonoKey {
+                    decl: id,
+                    type_args: luna_base.ExtraSlice.EMPTY,
+                    env_shape: luna_iir.RuntimeEnvShapeId.empty,
+                },
+                luna_iir.PhysicalCodegenKey {
+                    decl: id,
+                    erased_abi_args: Digest128.ZERO,
+                    env_abi_kind: .empty_env,
+                    dispatch_hash: Digest128.hash_bytes(id.raw_u32().to_le_bytes().as_slice()),
+                },
+                ty,
+            );
+            u.owner_module = mod_id;
+            let ops = if k == 0usize { HEAVY_UNIT_COST + 200usize } else { 300usize }
+            for _ in 0usize..ops {
+                u.root = u.append(.lit_u64, m.as(u64), ty, luna_pool.RuntimeEnvId.empty, span);
+            }
+            u.refresh_hash(pool.ref);
+            units.push(u);
+        }
+    }
+
+    let plan = bucket_for_llvm(units, cfg, pool.ref);
+    std.panic.assert_eq(plan.groups.len(), 2usize);
+    -- Verify every module's 4 units land together in a single CGU.
+    for m in 1u32..4u32 {
+        let mod_id = ModuleId.new(m).unwrap();
+        var cgus_with_mod = 0usize;
+        for g in 0usize..plan.groups.len() {
+            var count = 0usize;
+            for u in 0usize..plan.groups[g].units.len() {
+                if plan.groups[g].units[u].owner_module.* == mod_id {
+                    count += 1usize;
+                }
+            }
+            if count > 0usize {
+                std.panic.assert_eq(count, 4usize);
+                cgus_with_mod += 1usize;
+            }
+        }
+        std.panic.assert_eq(cgus_with_mod, 1usize);
+    }
 }

@@ -84,6 +84,10 @@ impl Rmw {
     }
 }
 
+typealias LlvmBuildInBoundsGep2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, c.ConstPtr<Handle>, u32, c.ConstPtr<u8>) -> Handle;
+
 fn check_alignment(align: u32) -> !LlvmErr void {
     return error LlvmErr.Parameter while align != 0u32 and not align.as(usize).is_power_of_two();
 }
@@ -158,6 +162,14 @@ impl:memory Builder {
     -- A single index advances by the pointee stride. An array projection
     -- first selects the array, then addresses the requested element.
     pub fn gep(*self, base: StackSlot, index: Value, .element: bool = false) -> &base !LlvmErr StackSlot {
+        self.gep_impl(base, index, element, false)
+    }
+
+    pub fn gep_inbounds(*self, base: StackSlot, index: Value, .element: bool = false) -> &base !LlvmErr StackSlot {
+        self.gep_impl(base, index, element, true)
+    }
+
+    fn gep_impl(*self, base: StackSlot, index: Value, element: bool, inbounds: bool) -> &base !LlvmErr StackSlot {
         self.check_slot(base)!;
         self.check(index)!;
         let api = base.module.context.*.api.*;
@@ -172,16 +184,14 @@ impl:memory Builder {
         }
         indices.push(index.raw);
         let raw = unsafe {
-            api
-                .LLVMBuildGEP2
-                .get()(
-                    self.raw.*,
-                    base.ty,
-                    base.raw,
-                    c.ConstPtr<Handle>.from_raw_unchecked(indices.as_ptr().addr()),
-                    indices.len().as(u32),
-                    c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
-                )
+            let idx_ptr = c.ConstPtr<Handle>.from_raw_unchecked(indices.as_ptr().addr());
+            let idx_len = indices.len().as(u32);
+            let empty_name = c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr());
+            if inbounds {
+                api.LLVMBuildInBoundsGEP2.get()(self.raw.*, base.ty, base.raw, idx_ptr, idx_len, empty_name)
+            } else {
+                api.LLVMBuildGEP2.get()(self.raw.*, base.ty, base.raw, idx_ptr, idx_len, empty_name)
+            }
         }
         StackSlot { module: base.module, function: base.function, raw: raw, ty: ty }
     }

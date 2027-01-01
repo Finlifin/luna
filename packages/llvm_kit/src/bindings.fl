@@ -742,6 +742,7 @@ pub struct Llvm {
     LLVMSetVolatile: Binding<LLVMSetVolatileFn>,
     LLVMSetOrdering: Binding<LLVMSetOrderingFn>,
     LLVMBuildGEP2: Binding<LLVMBuildGEP2Fn>,
+    LLVMBuildInBoundsGEP2: Binding<LLVMBuildGEP2Fn>,
     LLVMBuildAtomicRMW: Binding<LLVMBuildAtomicRMWFn>,
     LLVMBuildAtomicCmpXchg: Binding<LLVMBuildAtomicCmpXchgFn>,
     LLVMBuildFence: Binding<LLVMBuildFenceFn>,
@@ -1210,6 +1211,9 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildGEP2: lib.require("LLVMBuildGEP2", LLVMBuildGEP2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildInBoundsGEP2: lib.require("LLVMBuildInBoundsGEP2", LLVMBuildGEP2Fn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildAtomicRMW: lib.require("LLVMBuildAtomicRMW", LLVMBuildAtomicRMWFn)! {

@@ -524,6 +524,13 @@ impl:drops Writer {
         let _ = callback.parameter_attribute(0u32, .align(16u32));
         if is_unwind_node {
             callback.attribute(.cold).unwrap();
+            let _ = callback.attribute(.noinline);
+            if m.cfg.*.target.*.object_format == .elf {
+                let _ = callback.section(".text.unlikely") match {
+                    _! => {},
+                    error _ => {},
+                }
+            }
         }
         var thunk = Writer.new(u, m, callback, .unit_type);
         let record = thunk.ir.param_aligned(.pointer, 0u32, 16u32);

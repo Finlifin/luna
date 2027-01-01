@@ -39,11 +39,49 @@ fn splat(ir: *IrEmit, shape: VectorShape, x: Operand) -> Operand {
     shuffle(ir, seed, seed, indices.as_slice())
 }
 
-fn permute(ir: *IrEmit, op: HostOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
+fn permute(
+    w: *emit_fn.Writer,
+    op: HostOperation,
+    shape: VectorShape,
+    args: Slice<Operand>,
+) -> !LlvmBackendErr Operand {
+    let ir = w.ir;
     let a = args[0usize].*;
     let n = shape.lanes;
     if op == .simd_swizzle_dyn {
         let indices = args[1usize].*;
+        if shape.width == 8u32 and n == 16u32 and not shape.real {
+            let arch = w.frame.module.*.cfg.*.target.arch.*;
+            let v16i8 = LlvmTypeKind.vector(VectorShape { width: 8u32, lanes: 16u32 });
+            if arch == .x86_64 and emit_x86.has_x86_feature(w, "ssse3") {
+                -- `pshufb` zeroes lanes where bit 7 is set. ORing with `idx >= 16`
+                -- (sign-extended to `0xFF`) matches `idx >= 16 => 0` for all u8 indices.
+                let bytes = VectorShape { width: 8u32, lanes: 16u32 }
+                let limit = splat(ir, bytes, ir.number(.integer(8u32), 16u64));
+                let oob = simd_compare.integer_test(ir, bytes, .uge, indices, limit);
+                let oob_mask = ir.convert(.sext, oob, v16i8);
+                let ctrl = ir.math(.bit_or, indices, oob_mask);
+                let sig = [v16i8, v16i8];
+                let f =
+                    w.frame.module.*.declare("llvm.x86.ssse3.pshuf.b.128", v16i8, sig.as_slice(), .c)!;
+                let inputs = [ir.resolve_value(a), ir.resolve_value(ctrl)];
+                let res = ir.builder.call(f, inputs.as_slice())! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return ir.keep(kind_of(a), res);
+            }
+            if arch == .aarch64 {
+                -- AArch64 NEON `tbl` natively zeroes lanes where `idx >= 16`.
+                let sig = [v16i8, v16i8];
+                let f =
+                    w.frame.module.*.declare("llvm.aarch64.neon.tbl1.v16i8", v16i8, sig.as_slice(), .c)!;
+                let inputs = [ir.resolve_value(a), ir.resolve_value(indices)];
+                let res = ir.builder.call(f, inputs.as_slice())! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return ir.keep(kind_of(a), res);
+            }
+        }
         let bytes = VectorShape { width: 8u32, lanes: n }
         let limit = ir.number(bytes.lane(), n.as(u64));
         let zero = ir.number(bytes.lane(), 0u64);
@@ -111,7 +149,7 @@ impl:vectors IntrinsicCall {
             .simd_swizzle_dyn
             or .simd_reverse
             or .simd_interleave_lo
-            or .simd_interleave_hi => permute(w.ir, op, shape, args),
+            or .simd_interleave_hi => permute(w, op, shape, args)!,
             .simd_select => simd_compare.blend(w.ir, shape, args),
             .simd_eq
             or .simd_ne

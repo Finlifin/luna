@@ -36,6 +36,29 @@ impl ValIdx {
     fn index(self) -> usize = self'bitvec.as(usize);
 }
 
+-- Sentinel alignment for pointers whose pointee has natural ABI alignment
+-- rather than a tracked explicit byte alignment (e.g. loaded `*T` values,
+-- pointer parameters, struct field GEPs). Non-zero so `?PtrRef` keeps its
+-- `alignment == 0u32` null niche intact.
+const NATURAL_ALIGN: u32 = u32.MAX;
+
+fn gcd_pow2(base_align: u32, offset: u64) -> u32 {
+    return base_align while offset == 0u64;
+    if base_align == NATURAL_ALIGN {
+        return NATURAL_ALIGN while offset % 8u64 == 0u64;
+        var a = 4u32;
+        while offset % a.as(u64) != 0u64 {
+            a /= 2u32;
+        }
+        return a;
+    }
+    var align = base_align;
+    while align > 1u32 and offset % align.as(u64) != 0u64 {
+        align /= 2u32;
+    }
+    align
+}
+
 {-
     Soundness invariant (`OptionCase`):
     - Every valid `ValRef` has `ty != .unit_type` and `alignment >= 1u32`, enforced by
@@ -46,7 +69,7 @@ impl ValIdx {
 struct ValRef {
     private ty: LlvmTypeKind,
     private id: ValIdx,
-    private alignment: u32 = 1u32,
+    private alignment: u32 = NATURAL_ALIGN,
 }
 
 derive Clone, Copy for ValRef;
@@ -62,7 +85,7 @@ unsafe impl OptionCase for ValRef {
 }
 
 impl ValRef {
-    fn new(ty: LlvmTypeKind, id: ValIdx, .alignment: u32 = 1u32) -> Self {
+    fn new(ty: LlvmTypeKind, id: ValIdx, .alignment: u32 = NATURAL_ALIGN) -> Self {
         std.panic.assert(ty != .unit_type);
         std.panic.assert(alignment >= 1u32);
         Self { ty: ty, id: id, alignment: alignment }
@@ -72,7 +95,7 @@ impl ValRef {
 
     fn val_id(self) -> ValIdx = self.id;
 
-    fn alignment(self) -> u32 = self.alignment;
+    fn alignment(self) -> u32 = if self.alignment == NATURAL_ALIGN { 1u32 } else { self.alignment };
 }
 
 typealias Operand = ?ValRef;
@@ -107,11 +130,21 @@ impl PtrRef {
         Self { id: id, alignment: alignment }
     }
 
-    fn alignment(self) -> u32 = self.alignment;
+    fn alignment(self) -> u32 = if self.alignment == NATURAL_ALIGN { 1u32 } else { self.alignment };
+
+    fn is_natural_alignment(self) -> bool = self.alignment == NATURAL_ALIGN;
 
     fn with_alignment(self, alignment: u32) -> Self {
         std.panic.assert(alignment >= 1u32);
         Self { id: self.id, alignment: alignment }
+    }
+
+    fn with_min_alignment(self, min_align: u32) -> Self {
+        let target = min_align.max(1u32);
+        if self.alignment == NATURAL_ALIGN {
+            return Self { id: self.id, alignment: target };
+        }
+        Self { id: self.id, alignment: self.alignment.max(target) }
     }
 
     fn value(self) -> ValRef = ValRef.new(.pointer, self.id, .alignment = self.alignment);
@@ -134,7 +167,7 @@ fn addr_of(v: Operand) -> PtrRef {
 
 fn retype(v: Operand, ty: LlvmTypeKind) -> ValRef {
     let src = v.unwrap();
-    ValRef.new(ty, src.id)
+    ValRef.new(ty, src.id, .alignment = src.alignment)
 }
 
 struct IrEmit {
@@ -172,7 +205,19 @@ impl IrEmit {
 }
 
 impl IrEmit {
-    fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.retain(ty, v, 1u32);
+    fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.retain(ty, v, NATURAL_ALIGN);
+
+    -- Resolve the LLVM alignment attribute for a typed load/store.
+    -- Returning `0u32` omits `LLVMSetAlignment` so LLVM applies the natural ABI
+    -- alignment of the accessed type. Vectors stay conservatively at `1u32` when
+    -- alignment is unspecified so unaligned SIMD loads/stores remain sound.
+    fn access_alignment(*self, ptr: PtrRef, ty: LlvmTypeKind) -> u32 {
+        if ptr.alignment == NATURAL_ALIGN {
+            return 1u32 while ty matches .vector(_);
+            return 0u32;
+        }
+        ptr.alignment
+    }
 
     -- Handles can borrow the module that owns the value table.
     -- Reserve before borrowing the module, then publish without growth.
@@ -219,29 +264,41 @@ impl IrEmit {
         unsafe { self.builder.indirect(self.get(ptr), self.ty(ty)) }.unwrap()
     }
 
+    fn alloc_unit_slot(*self, alignment: u32) -> SlotRef {
+        let align = alignment.max(1u32);
+        let raw = if self.terminated.* {
+            self.f.*.zero(self.ty(.pointer)).unwrap()
+        } else {
+            let int_val = self.f.*.constant_of(self.ty(.integer(self.bits.*)), align.as(u64)).unwrap();
+            self.builder.cast(.inttoptr, int_val, self.ty(.pointer)).unwrap()
+        }
+        let address = self.retain(.pointer, raw, align);
+        SlotRef { ptr: addr_of(address), ty: .unit_type }
+    }
+
     fn alloc_slot(*self, ty: LlvmTypeKind, .minimum_alignment: u32 = 1u32) -> SlotRef {
-        let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
-        let bytes = repr.byte_size(self.bits.*);
+        return self.alloc_unit_slot(minimum_alignment) while ty == .unit_type;
+        let bytes = ty.byte_size(self.bits.*);
         var alignment = 1u32;
 
         -- Cap implicit aggregate alignment at 16B so ordinary structs (>= 24B, align 8)
         -- do not force dynamic stack realignment (`and $-32/-64, %rsp`). Callers with
         -- a known `TypeLayout` pass the exact alignment via `alloc_slot_exact` or
         -- `minimum_alignment` (preserving 32/64B alignment for vector-bearing structs).
-        let limit = if repr matches .vector(_) { 64u32 } else { 16u32 }
+        let limit = if ty matches .vector(_) { 64u32 } else { 16u32 }
         while alignment < limit and alignment.as(u64) < bytes {
             alignment *= 2u32;
         }
         alignment = alignment.max(minimum_alignment);
-        let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
+        let slot = self.f.*.aligned_slot(self.ty(ty), alignment).unwrap();
         let address = self.retain(.pointer, slot.address(), alignment);
         SlotRef { ptr: addr_of(address), ty: ty }
     }
 
     fn alloc_slot_exact(*self, ty: LlvmTypeKind, alignment: u32) -> SlotRef {
-        let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
+        return self.alloc_unit_slot(alignment) while ty == .unit_type;
         let align = alignment.max(1u32);
-        let slot = self.f.*.aligned_slot(self.ty(repr), align).unwrap();
+        let slot = self.f.*.aligned_slot(self.ty(ty), align).unwrap();
         let address = self.retain(.pointer, slot.address(), align);
         SlotRef { ptr: addr_of(address), ty: ty }
     }
@@ -268,8 +325,8 @@ impl IrEmit {
                 self.storage(dst, .integer(8u32)),
                 self.storage(src, .integer(8u32)),
                 len,
-                .dst_align = dst.alignment,
-                .src_align = src.alignment,
+                .dst_align = dst.alignment(),
+                .src_align = src.alignment(),
             )
             .unwrap();
     }
@@ -280,7 +337,7 @@ impl IrEmit {
         let len = self.f.*.constant_of(self.ty(.integer(64u32)), bytes).unwrap();
         self
             .builder
-            .fill_bytes(self.storage(dst, .integer(8u32)), zero, len, .alignment = dst.alignment)
+            .fill_bytes(self.storage(dst, .integer(8u32)), zero, len, .alignment = dst.alignment())
             .unwrap();
     }
 
@@ -343,8 +400,8 @@ impl IrEmit {
         } else {
             k
         }
-        let read_access = llvm_kit.Access { alignment: src.alignment, is_volatile: read_device }
-        let write_access = llvm_kit.Access { alignment: dst.alignment, is_volatile: not read_device }
+        let read_access = llvm_kit.Access { alignment: self.access_alignment(src, wire), is_volatile: read_device }
+        let write_access = llvm_kit.Access { alignment: self.access_alignment(dst, wire), is_volatile: not read_device }
         let raw = self.builder.load_with(self.storage(src, wire), read_access).unwrap();
         self.builder.store_with(self.storage(dst, wire), raw, write_access).unwrap();
     }
@@ -352,7 +409,11 @@ impl IrEmit {
     fn load_slot(*self, slot: SlotRef, .vol: bool = false) -> Operand {
         return null while self.terminated.* or slot.ty == .unit_type;
         if slot.ty.is_bytes() {
-            let copy = self.alloc_slot_exact(slot.ty, slot.ptr.alignment);
+            let copy = if slot.ptr.is_natural_alignment() {
+                self.alloc_slot(slot.ty)
+            } else {
+                self.alloc_slot_exact(slot.ty, slot.ptr.alignment())
+            }
             if vol {
                 self.transfer_volatile(copy.ptr, slot.ptr, slot.ty, true);
             } else {
@@ -360,7 +421,7 @@ impl IrEmit {
             }
             return self.slot_value(copy);
         }
-        let access = llvm_kit.Access { alignment: slot.ptr.alignment, is_volatile: vol }
+        let access = llvm_kit.Access { alignment: self.access_alignment(slot.ptr, slot.ty), is_volatile: vol }
         self.load_scalar(slot.ptr, slot.ty, access).unwrap()
     }
 
@@ -369,7 +430,7 @@ impl IrEmit {
     fn take_temp_slot(*self, slot: SlotRef) -> Operand {
         return null while self.terminated.* or slot.ty == .unit_type;
         return self.slot_value(slot) while slot.ty.is_bytes();
-        let access = llvm_kit.Access { alignment: slot.ptr.alignment }
+        let access = llvm_kit.Access { alignment: self.access_alignment(slot.ptr, slot.ty) }
         self.load_scalar(slot.ptr, slot.ty, access).unwrap()
     }
 
@@ -384,7 +445,7 @@ impl IrEmit {
             }
             return;
         }
-        let access = llvm_kit.Access { alignment: slot.ptr.alignment, is_volatile: vol }
+        let access = llvm_kit.Access { alignment: self.access_alignment(slot.ptr, slot.ty), is_volatile: vol }
         self.store_scalar(slot.ptr, value, access, preserve).unwrap();
     }
 
@@ -407,14 +468,33 @@ impl IrEmit {
 
     fn gep(*self, base: PtrRef, index: Operand) -> Operand {
         self
-            .keep(
+            .retain(
                 .pointer,
                 self
                     .builder
                     .gep(self.storage(base, .integer(8u32)), self.resolve_value(index))
                     .unwrap()
                     .address(),
+                1u32,
             )
+    }
+
+    fn gep_inbounds(*self, base: PtrRef, index: Operand, .alignment: u32 = 1u32) -> Operand {
+        self
+            .retain(
+                .pointer,
+                self
+                    .builder
+                    .gep_inbounds(self.storage(base, .integer(8u32)), self.resolve_value(index))
+                    .unwrap()
+                    .address(),
+                alignment,
+            )
+    }
+
+    fn gep_inbounds_strided(*self, base: PtrRef, index: Operand, stride: u64) -> PtrRef {
+        let align = gcd_pow2(base.alignment, stride);
+        addr_of(self.gep_inbounds(base, index, .alignment = align))
     }
 
     fn convert(*self, op: llvm_kit.Cast, v: Operand, k: LlvmTypeKind) -> Operand {
@@ -444,7 +524,7 @@ impl IrEmit {
                 .builder
                 .select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b))
                 .unwrap();
-        if k.is_bytes() {
+        if k.is_bytes() or k == .pointer {
             let align = a.unwrap().alignment.min(b.unwrap().alignment);
             return self.retain(k, selected, align);
         }
@@ -650,7 +730,7 @@ impl IrEmit {
         let bits = self.bits.*;
         if kind_of(base).is_bytes() {
             let base_k = kind_of(base);
-            let slot = self.alloc_slot_exact(base_k, base.unwrap().alignment);
+            let slot = self.alloc_slot_exact(base_k, base.unwrap().alignment());
             self.copy_mem(slot.ptr, self.byte_ptr(base), base_k.byte_size(bits));
             self.put_at_ptr(slot.ptr, base_k, v, offset)!;
             return self.slot_value(slot);
@@ -703,12 +783,8 @@ impl IrEmit {
 
     fn at_offset_u64(*self, base: PtrRef, index: u64) -> PtrRef {
         return base while index == 0u64;
-        let result = self.gep(base, self.number(.integer(64u32), index));
-        var align = base.alignment;
-        while index % align.as(u64) != 0u64 {
-            align /= 2u32;
-        }
-        addr_of(result).with_alignment(align)
+        let align = gcd_pow2(base.alignment, index);
+        addr_of(self.gep_inbounds(base, self.number(.integer(64u32), index), .alignment = align))
     }
 
     fn at_offset(*self, base: PtrRef, index: u32) -> PtrRef = self.at_offset_u64(base, index.as(u64));

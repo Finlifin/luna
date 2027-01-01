@@ -326,6 +326,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where use std.mem.alloc_binding 
         h.write_u32(self.non_direct_effect_verified.*.select(1u32, 0u32));
         h.write_u32(link.is_test.select(1u32, 0u32));
         h.write_u32(link.is_cold.select(1u32, 0u32));
+        h.write_u32(link.inline_hint.as(u32));
         h.write_u32(link.no_mangle.select(1u32, 0u32));
         h.write_u32(link.export_c.select(1u32, 0u32));
         h.write_u32(link.is_weak.select(1u32, 0u32));

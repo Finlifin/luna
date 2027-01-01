@@ -22,6 +22,9 @@ pub enum FunctionAttribute {
     noreturn,
     noinline,
     alwaysinline,
+    inlinehint,
+    argmem_read,
+    argmem_readwrite,
 }
 
 pub enum ParameterAttribute {
@@ -187,6 +190,8 @@ impl:function_properties Function {
     pub fn attribute(self, attr: FunctionAttribute) -> !LlvmErr void {
         attr match {
             .readnone => self.enum_attr(u32.MAX, "memory", 0u64),
+            .argmem_read => self.enum_attr(u32.MAX, "memory", 0x01u64),
+            .argmem_readwrite => self.enum_attr(u32.MAX, "memory", 0x03u64),
             .readonly => {
                 -- IRMemLocation uses two bits per location, Ref = 1.
                 -- LLVM 19..20 had 3 locations (0x15); LLVM 21..22 added ErrnoMem (0x55);

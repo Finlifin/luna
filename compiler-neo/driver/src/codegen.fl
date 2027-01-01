@@ -2894,6 +2894,13 @@ where
         var phase_d_scans = Vec<PhaseDScan>.with_capacity(wave_unit_count);
         if wave_unit_count > 0usize {
             let t_opt = timings.mark_opt(prof);
+            if opts.opt_level > 0u8 {
+                let _ = luna_iir.run_iir_opt_inline_effects_batch(
+                    units.as_slice(),
+                    fc.pool,
+                    opts.opt_level,
+                );
+            }
             let seen_opt: ?*HashSet<luna_pool.TermId> = if option_iface.is_some() {
                 options.seen.ref
             } else {

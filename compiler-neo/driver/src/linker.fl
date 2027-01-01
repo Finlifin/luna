@@ -110,9 +110,15 @@ impl Drop for Scratch {
 
 fn exit_code(status: ExitStatus) -> i32 = status.code().unwrap_or(128i32 + status.signal().unwrap_or(0i32));
 
-fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -> !DriverErr String {
+fn driver_name(
+    req: SemanticRequest,
+    target: luna_base.TargetSpec,
+    thin: bool,
+    .full_lto: bool = false,
+) -> !DriverErr String {
     return String.from_str(req.linker) while not req.linker.is_empty();
-    if target.arch == .aarch64 and target.os == .linux and not thin {
+    let use_lto = thin or full_lto;
+    if target.arch == .aarch64 and target.os == .linux and not use_lto {
         inline if not build.target.is_arch(.aarch64) {
             let cross = ["aarch64-linux-gnu-gcc", "aarch64-linux-gnu-cc"];
             for i in 0usize..cross.as_slice().len() {
@@ -126,7 +132,7 @@ fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -
             }
         }
     }
-    if thin {
+    if use_lto {
         return String.from_str("clang") while has_clang_available();
         return error DriverErr.LinkFailed;
     }
@@ -176,6 +182,7 @@ fn run_link_command(
     opt_level: u8,
     target_cpu: str,
     log: *String,
+    .full_lto: bool = false,
 ) -> !DriverErr std.process.Output {
     var command = Command.new(program);
     let _ = command.arg("-o").arg(result);
@@ -184,8 +191,8 @@ fn run_link_command(
         let _ = command.arg("-Wl,-z,now");
     }
 
-    if thin {
-        let _ = command.arg("-flto=thin").arg("-fuse-ld=lld");
+    if thin or full_lto {
+        let _ = command.arg(if thin { "-flto=thin" } else { "-flto=full" }).arg("-fuse-ld=lld");
         if opt_level > 0u8 {
             let level = opt_level.min(3u8);
             let opt_flag = std.fmt.format("-O{}", level);
@@ -203,10 +210,13 @@ fn run_link_command(
             }
         }
         let workers = requests.effective_workers(jobs)!;
-        let jobs_flag = std.fmt.format("-Wl,--thinlto-jobs={}", workers);
+        if thin {
+            let jobs_flag = std.fmt.format("-Wl,--thinlto-jobs={}", workers);
+            let _ = command.arg(jobs_flag.as_str());
+        }
         let threads_flag = std.fmt.format("-Wl,--threads={}", workers);
-        let _ = command.arg(jobs_flag.as_str()).arg(threads_flag.as_str());
-        if not cache_dir.is_empty() {
+        let _ = command.arg(threads_flag.as_str());
+        if thin and not cache_dir.is_empty() {
             let lto_cache = join_paths(cache_dir, "thinlto");
             if std.fs.create_dir_all(lto_cache.as_str()) is _! do {
                 let cache_flag = std.fmt.format("-Wl,--thinlto-cache-dir={}", lto_cache.as_str());
@@ -332,8 +342,9 @@ fn link(
     .opt_level: u8 = 0u8,
     .target_cpu: str = "",
     .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
+    .full_lto: bool = false,
 ) -> !DriverErr String {
-    let program = driver_name(req, target, thin)! {
+    let program = driver_name(req, target, thin, .full_lto = full_lto)! {
         _ => {
             log.push_str("luna: no compiler driver for native linking\n");
 
@@ -356,7 +367,8 @@ fn link(
         null
     }
 
-    let try_lld = not thin and req.linker.is_empty() and is_host_linux_elf(target) and has_lld_available();
+    let use_lto = thin or full_lto;
+    let try_lld = not use_lto and req.linker.is_empty() and is_host_linux_elf(target) and has_lld_available();
     var report =
         run_link_command(
             program.as_str(),
@@ -372,6 +384,7 @@ fn link(
             opt_level,
             target_cpu,
             log,
+            .full_lto = full_lto,
         )!;
 
     if not report.status.success() and try_lld {
@@ -432,6 +445,7 @@ fn publish(
     .cache_dir: str = "",
     .opt_level: u8 = 0u8,
     .target_cpu: str = "",
+    .full_lto: bool = false,
 ) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
@@ -447,6 +461,7 @@ fn publish(
             .cache_dir = cache_dir,
             .opt_level = opt_level,
             .target_cpu = target_cpu,
+            .full_lto = full_lto,
         )!;
     std.fs.rename(path.as_str(), output)! {
         _ => return error DriverErr.IoFailed,
@@ -463,6 +478,7 @@ fn execute(
     .cache_dir: str = "",
     .opt_level: u8 = 0u8,
     .target_cpu: str = "",
+    .full_lto: bool = false,
 ) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
@@ -478,6 +494,7 @@ fn execute(
             .cache_dir = cache_dir,
             .opt_level = opt_level,
             .target_cpu = target_cpu,
+            .full_lto = full_lto,
         )!;
     var command = Command.new(path.as_str());
     if req.run_args is args? do {
@@ -544,5 +561,18 @@ test thin_objects_go_directly_to_lld {
     std.panic.assert(report.status.success());
     let plan = report.stderr_str().unwrap();
     std.panic.assert(plan.contains("ld.lld") and not plan.contains("-cc1"));
+    std.panic.assert(plan.contains("--thinlto-jobs=2"));
     std.panic.assert(plan.contains(paths[0usize].as_str()) and plan.contains(paths[1usize].as_str()));
+
+    -- Full LTO passes `-flto=full -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3` without `--thinlto-jobs`.
+    let full_report = run_link_command(
+        "clang", result.as_str(), paths.as_slice(), null, req, opts.target,
+        false, false, 2u16, "", 3u8, "", log.ref, .full_lto = true,
+    ).unwrap();
+    std.panic.assert(full_report.status.success());
+    let full_plan = full_report.stderr_str().unwrap();
+    std.panic.assert(full_plan.contains("ld.lld") and not full_plan.contains("-cc1"));
+    std.panic.assert(full_plan.contains("--lto-O3") and full_plan.contains("--lto-CGO3"));
+    std.panic.assert(not full_plan.contains("--thinlto-jobs"));
+    std.panic.assert(full_plan.contains(paths[0usize].as_str()) and full_plan.contains(paths[1usize].as_str()));
 }

@@ -96,7 +96,7 @@ impl:memory_intrinsics IntrinsicCall {
             return error LlvmBackendErr.VerificationFailed while k != byte
                 or kind_of(index) != word
                 or kind_of(first) != .pointer;
-            return w.ir.load(byte, addr_of(w.ir.gep(addr_of(addr), index)));
+            return w.ir.load(byte, addr_of(w.ir.gep_inbounds(addr_of(addr), index)));
         }
 
         if op == .mem_ptr_read or op == .mem_ptr_write {
@@ -111,8 +111,14 @@ impl:memory_intrinsics IntrinsicCall {
             return null while k == .unit_type;
             if k.is_bytes() {
                 let bytes = k.byte_size(w.frame.module.*.bits());
-                let dst = w.ir.alloc_slot(k);
-                let src_align = if op == .mem_read_unaligned { 1u32 } else { addr_of(addr).alignment() }
+                let type_align = w.frame.module.*.layout(w.frame.core(self.id.*)!)!.align.max(1u32);
+                let dst = w.ir.alloc_slot_exact(k, type_align);
+                let src_ptr = if op == .mem_read_unaligned {
+                    addr_of(addr).with_alignment(1u32)
+                } else {
+                    addr_of(addr).with_min_alignment(type_align)
+                }
+                let src_align = src_ptr.alignment();
                 if op == .mem_volatile_read {
                     if bytes == 1u64 or bytes == 2u64 or bytes == 4u64 or bytes == 8u64 {
                         let word_k = LlvmTypeKind.integer(bytes.as(u32) * 8u32);
@@ -139,11 +145,15 @@ impl:memory_intrinsics IntrinsicCall {
                     }
                     return w.ir.slot_value(dst);
                 }
-                w.ir.copy_mem(dst.ptr, addr_of(addr).with_alignment(src_align), bytes);
+                w.ir.copy_mem(dst.ptr, src_ptr, bytes);
                 return w.ir.slot_value(dst);
             }
             let access = Access {
-                alignment: if op == .mem_read_unaligned { 1u32 } else { addr_of(addr).alignment() },
+                alignment: if op == .mem_read_unaligned {
+                    1u32
+                } else {
+                    w.ir.access_alignment(addr_of(addr), k)
+                },
                 is_volatile: op == .mem_volatile_read,
             }
             return w.ir.load_scalar(addr_of(addr), k, access);
@@ -161,7 +171,13 @@ impl:memory_intrinsics IntrinsicCall {
             if kind_of(other).is_bytes() {
                 let ok = kind_of(other);
                 let bytes = ok.byte_size(w.frame.module.*.bits());
-                let dst_align = if op == .mem_write_unaligned { 1u32 } else { addr_of(addr).alignment() }
+                let value_align = w.frame.module.*.layout(self.input_core(1usize)!)!.align.max(1u32);
+                let dst_ptr = if op == .mem_write_unaligned {
+                    addr_of(addr).with_alignment(1u32)
+                } else {
+                    addr_of(addr).with_min_alignment(value_align)
+                }
+                let dst_align = dst_ptr.alignment();
                 if op == .mem_volatile_write {
                     if bytes == 1u64 or bytes == 2u64 or bytes == 4u64 or bytes == 8u64 {
                         let word_k = LlvmTypeKind.integer(bytes.as(u32) * 8u32);
@@ -194,11 +210,15 @@ impl:memory_intrinsics IntrinsicCall {
                     }
                     return null;
                 }
-                w.ir.copy_mem(addr_of(addr).with_alignment(dst_align), w.ir.byte_ptr(other), bytes);
+                w.ir.copy_mem(dst_ptr, w.ir.byte_ptr(other), bytes);
                 return null;
             }
             let access = Access {
-                alignment: if op == .mem_write_unaligned { 1u32 } else { addr_of(addr).alignment() },
+                alignment: if op == .mem_write_unaligned {
+                    1u32
+                } else {
+                    w.ir.access_alignment(addr_of(addr), kind_of(other))
+                },
                 is_volatile: op == .mem_volatile_write,
             }
             w.ir.store_scalar(addr_of(addr), other, access, true)!;
@@ -235,7 +255,15 @@ impl:memory_intrinsics IntrinsicCall {
         let dst = w.ir.storage(addr_of(addr), byte);
         if op == .fill_memory {
             return error LlvmBackendErr.VerificationFailed while kind_of(other) != byte;
-            w.ir.builder.fill_bytes(dst, w.ir.resolve_value(other), w.ir.resolve_value(count))! {
+            w
+                .ir
+                .builder
+                .fill_bytes(
+                    dst,
+                    w.ir.resolve_value(other),
+                    w.ir.resolve_value(count),
+                    .alignment = addr_of(addr).alignment(),
+                )! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         } else {
@@ -249,6 +277,8 @@ impl:memory_intrinsics IntrinsicCall {
                     w.ir.storage(addr_of(src), byte),
                     w.ir.resolve_value(count),
                     .overlap = op == .move_memory,
+                    .dst_align = addr_of(addr).alignment(),
+                    .src_align = addr_of(src).alignment(),
                 )! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }

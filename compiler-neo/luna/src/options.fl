@@ -485,21 +485,25 @@ fn apply_mode_and_codegen(
             opts.opt_level.* = 0u8;
             opts.opt_size.* = 0u8;
             opts.thin_lto.* = false;
+            opts.lto_mode.* = .auto_lto;
         },
         .release_safe => {
             opts.opt_level.* = 2u8;
             opts.opt_size.* = 0u8;
             opts.thin_lto.* = false;
+            opts.lto_mode.* = .auto_lto;
         },
         .release_fast => {
             opts.opt_level.* = 3u8;
             opts.opt_size.* = 0u8;
             opts.thin_lto.* = true;
+            opts.lto_mode.* = .thin;
         },
         .release_small => {
             opts.opt_level.* = 2u8;
             opts.opt_size.* = 2u8;
             opts.thin_lto.* = false;
+            opts.lto_mode.* = .auto_lto;
         },
     }
 
@@ -537,8 +541,18 @@ fn apply_mode_and_codegen(
     -- Explicit `--lto` overrides only LTO; never mutates `build_mode`.
     if parsed.value("lto") is lto_val? do {
         lto_val match {
-            "off" => opts.thin_lto.* = false,
-            "thin" or "full" => opts.thin_lto.* = true,
+            "off" => {
+                opts.thin_lto.* = false;
+                opts.lto_mode.* = .off;
+            },
+            "thin" => {
+                opts.thin_lto.* = true;
+                opts.lto_mode.* = .thin;
+            },
+            "full" => {
+                opts.thin_lto.* = true;
+                opts.lto_mode.* = .full;
+            },
             _ => return error invalid_value(err, "--lto", lto_val, "off, thin, or full"),
         }
     }
@@ -650,6 +664,9 @@ fn build_session_options(
     var opts = SessionOptions.default_options();
     if target.target is t? do {
         opts.target = t;
+        if target.cpu.is_none() and t != TargetSpec.host() {
+            opts.target_cpu = if t.arch == .aarch64 { .armv8_a } else { .baseline }
+        }
     }
     if target.cpu is c? do {
         opts.target_cpu = c;
@@ -743,4 +760,70 @@ fn install_overlays(entries: *Vec<OverlayEntry>, engine: *DriverEngine, err: *Cl
             }
         }
     }
+}
+
+test lto_modes_and_default_native_cpu_policy {
+    let g = GlobalOpts {};
+    -- Default build targets native host CPU with auto LTO.
+    let def_opts = build_session_options(
+        g.ref,
+        DiagOpts {},
+        SessionOpts {},
+        TargetOpts {},
+    );
+    std.panic.assert(def_opts.target_cpu == .native_cpu);
+    std.panic.assert(def_opts.lto_mode == .auto_lto);
+
+    -- Cross-target without `--cpu` falls back to portable target baseline.
+    let cross_opts = build_session_options(
+        g.ref,
+        DiagOpts {},
+        SessionOpts {},
+        TargetOpts { target: TargetSpec.aarch64_apple_darwin() },
+    );
+    std.panic.assert(cross_opts.target_cpu == .armv8_a);
+
+    -- Explicit `--cpu baseline` overrides native default on host.
+    let base_opts = build_session_options(
+        g.ref,
+        DiagOpts {},
+        SessionOpts {},
+        TargetOpts { cpu: .baseline, cpu_name: "baseline" },
+    );
+    std.panic.assert(base_opts.target_cpu == .baseline);
+
+    -- Verify `--lto off | thin | full` parsing into `opts.lto_mode` and `opts.thin_lto`.
+    let tree = cli.build_tree().unwrap();
+    let z = ZFlags {};
+
+    let argv_off = cli_kit.ArgvList.from_cmdline("build app -O3 --lto off")! { _ => std.panic.panic("argv"), };
+    let .command(inv_off) = cli.parse_argv(tree.ref, argv_off.ref).unwrap() else {
+        std.panic.panic("expected build command for --lto off");
+    }
+    var o_off = SessionOptions.default_options();
+    var err_off = CliError {};
+    apply_mode_and_codegen(inv_off.ref.parsed, z.ref, .build_cmd(.native_object), o_off.ref, err_off.ref).unwrap();
+    std.panic.assert_eq(o_off.opt_level, 3u8);
+    std.panic.assert(o_off.lto_mode == .off);
+    std.panic.assert(not o_off.thin_lto);
+
+    let argv_thin = cli_kit.ArgvList.from_cmdline("build app -O0 --lto thin")! { _ => std.panic.panic("argv"), };
+    let .command(inv_thin) = cli.parse_argv(tree.ref, argv_thin.ref).unwrap() else {
+        std.panic.panic("expected build command for --lto thin");
+    }
+    var o_thin = SessionOptions.default_options();
+    var err_thin = CliError {};
+    apply_mode_and_codegen(inv_thin.ref.parsed, z.ref, .build_cmd(.native_object), o_thin.ref, err_thin.ref).unwrap();
+    std.panic.assert(o_thin.lto_mode == .thin);
+    std.panic.assert(o_thin.thin_lto);
+
+    let argv_full = cli_kit.ArgvList.from_cmdline("build app -O3 --lto full")! { _ => std.panic.panic("argv"), };
+    let .command(inv_full) = cli.parse_argv(tree.ref, argv_full.ref).unwrap() else {
+        std.panic.panic("expected build command for --lto full");
+    }
+    var o_full = SessionOptions.default_options();
+    var err_full = CliError {};
+    apply_mode_and_codegen(inv_full.ref.parsed, z.ref, .build_cmd(.native_object), o_full.ref, err_full.ref).unwrap();
+    std.panic.assert(o_full.lto_mode == .full);
+    std.panic.assert(o_full.thin_lto);
 }

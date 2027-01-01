@@ -22,6 +22,7 @@ pub use pipeline.{
     HostOperation,
     LtoMode,
     VerificationSite,
+    run_iir_opt_inline_effects_batch,
     run_iir_opt_passes,
     run_iir_opt_passes_tracked,
     verify_iir_callees,

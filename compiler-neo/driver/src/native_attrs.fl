@@ -227,8 +227,8 @@ fn resolve_cpu(options: SessionOptions) -> SessionOptions {
     return options while (not cpu_native and not tune_native) or options.backend == .wasm;
 
     var opts = options;
-    -- Cross-architecture `native` never probes host `/proc/cpuinfo` or leaks host features.
-    if options.target.arch != luna_base.TargetSpec.host().arch {
+    -- Cross-target `native` never probes host `/proc/cpuinfo` or leaks host features.
+    if options.target != luna_base.TargetSpec.host() {
         if cpu_native {
             opts.target_cpu = if options.target.arch == .aarch64 { .armv8_a } else { .baseline }
             opts.cpu_name = CpuName.from_str(

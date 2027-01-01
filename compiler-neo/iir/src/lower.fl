@@ -376,12 +376,63 @@ impl Lower {
             self.out.*.link_attrs.call_conv.* =
                 unit.CallConv.from_abi(name).ok_or(IirVerifyErr.MalformedTypeRef)!;
         }
+        if meta.attributes.merged is object? do {
+            if self.fc.*.pool.extra_word(object, 0usize) is raw_count? do {
+                let count = raw_count.as(usize);
+                let sym_always = self.fc.*.strings.lookup("__flurry_inline_always");
+                let sym_never = self.fc.*.strings.lookup("__flurry_inline_never");
+                let sym_hint = self.fc.*.strings.lookup("__flurry_inline_hint");
+                let sym_cold = self.fc.*.strings.lookup("__flurry_cold");
+                var want_always = false;
+                var want_never = false;
+                var want_hint = false;
+                for i in 0usize..count {
+                    let key_raw? = self.fc.*.pool.extra_word(object, 1usize + 2usize * i) else { continue; }
+                    let val_raw? = self.fc.*.pool.extra_word(object, 2usize + 2usize * i) else { continue; }
+                    let val? = TermId.from_raw(val_raw) else { continue; }
+                    continue while val != TermId.val_true;
+                    if sym_always is s? do {
+                        if key_raw == s.raw_u32() {
+                            want_always = true;
+                        }
+                    }
+                    if sym_never is s? do {
+                        if key_raw == s.raw_u32() {
+                            want_never = true;
+                        }
+                    }
+                    if sym_hint is s? do {
+                        if key_raw == s.raw_u32() {
+                            want_hint = true;
+                        }
+                    }
+                    if sym_cold is s? do {
+                        if key_raw == s.raw_u32() {
+                            self.out.*.link_attrs.is_cold.* = true;
+                        }
+                    }
+                }
+                when {
+                    want_never => {
+                        self.out.*.link_attrs.inline_hint.* = unit.FunctionLinkAttrs.INLINE_NEVER;
+                    },
+                    want_always => {
+                        self.out.*.link_attrs.inline_hint.* = unit.FunctionLinkAttrs.INLINE_ALWAYS;
+                    },
+                    want_hint => {
+                        self.out.*.link_attrs.inline_hint.* = unit.FunctionLinkAttrs.INLINE_HINT;
+                    },
+                    else => {},
+                }
+            }
+        }
 
         let flags = summary.flags;
         let body_flags = self.body.*.flags.*;
         self.out.*.verified_hash.* = summary.summary_hash;
         self.out.*.unsafe_function.* = flags.is_unsafe and summary.safety == 2u8;
         self.out.*.non_direct_effect_verified.* = flags.has_non_direct_effect;
+        self.out.*.memory_effect.* = summary.memory_effect;
         self.out.*.behavior.* = BehaviorAttributes {
             terminates: flags.terminates,
             no_trap_or_unwind: flags.no_trap_or_unwind,

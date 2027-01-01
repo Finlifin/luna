@@ -315,6 +315,7 @@ fn declaration(
         out.write_u32(link.export_c.select(1u32, 0u32));
         out.write_u32(link.no_mangle.select(1u32, 0u32));
         out.write_u32(link.is_cold.select(1u32, 0u32));
+        out.write_u32(link.inline_hint.as(u32));
         out.write_u32(link.is_weak.select(1u32, 0u32));
         out.write_u32(link.is_variadic.select(1u32, 0u32));
         out.write_u32(link.is_test.select(1u32, 0u32));

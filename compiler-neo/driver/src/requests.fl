@@ -39,6 +39,15 @@ pub enum HydrateMode {
 
 derive Clone, Copy, Eq, Debug for HydrateMode;
 
+pub enum SessionLtoMode {
+    auto_lto,
+    off,
+    thin,
+    full,
+}
+
+derive Clone, Copy, Eq, Debug for SessionLtoMode;
+
 pub enum TargetCpuProfile {
     baseline,
     x86_64_v3,
@@ -166,10 +175,11 @@ pub struct SessionOptions {
     pub opt_level: u8,
     pub opt_size: u8 = 0u8,
     pub thin_lto: bool = false,
+    pub lto_mode: SessionLtoMode = .auto_lto,
     pub backend: BackendKind = .llvm,
     pub hydrate_mode: HydrateMode = .auto_mode,
     pub hydrate_mem_budget: u64 = 0u64,
-    pub target_cpu: TargetCpuProfile = .baseline,
+    pub target_cpu: TargetCpuProfile = .native_cpu,
     pub cpu_name: CpuName = CpuName.EMPTY,
     pub tune_cpu: CpuName = CpuName.EMPTY,
     -- Preserves explicit `--cpu native` after `resolve_cpu` maps `target_cpu`

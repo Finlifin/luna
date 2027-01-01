@@ -221,7 +221,11 @@ impl:data Writer {
         let view = IirInstView<.unit = u> { id: id }
         view match {
             .local(slot) => self.frame.slot(slot.index())!.ptr,
-            .read_ptr(ptr) => addr_of(self.visit(ptr)!),
+            .read_ptr(ptr) => {
+                let base = addr_of(self.visit(ptr)!);
+                let align = self.frame.module.*.layout(self.frame.core(id)!)!.align.max(1u32);
+                base.with_min_alignment(align)
+            },
             .field(inner) or .anon_field(inner) => {
                 let base? = self.direct_place_ptr(inner.base, .vol = vol)! else { return null; }
                 let byte_off? =
@@ -243,6 +247,8 @@ impl:data Writer {
                 TermId
                     .from_raw(self.frame.module.*.pool.*.data_of(core))
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
+            let stored_align = self.frame.module.*.layout(stored)!.align.max(1u32);
+            let base_ptr = addr_of(value).with_min_alignment(stored_align);
             if p.variant is variant? do {
                 let m = self.frame.module.*;
                 let decl = m.nominal(stored).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -262,15 +268,15 @@ impl:data Writer {
                 }
                 let tag = self.variant_tag_at(value, stored)!;
                 let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
-                let addr = emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), byte_off));
+                let addr = emit_fn.pointer(self.ir.at_offset_u64(base_ptr, byte_off));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
             }
             if self.frame.field_byte_offset(stored, p.index.as(usize))! is byte_off? do {
-                return emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), byte_off));
+                return emit_fn.pointer(self.ir.at_offset_u64(base_ptr, byte_off));
             }
             let offset = self.frame.field_offset(stored, p.index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-            return emit_fn.pointer(self.ir.at_offset(addr_of(value), offset / 8u32));
+            return emit_fn.pointer(self.ir.at_offset(base_ptr, offset / 8u32));
         }
         -- Fast path: read the projected field directly from an addressable
         -- aggregate place without cloning the enclosing aggregate onto the stack.
@@ -475,12 +481,14 @@ impl:indexing Writer {
         return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(length) != RawTermTag.val_int;
         let n = m.pool.*.data_of(length);
         let item = m.child(core, 2usize)!;
-        let size = m.layout(item)!.size;
+        let item_layout = m.layout(item)!;
+        let size = item_layout.size;
         let pos = self.ir.cast(self.visit(index)!, .integer(64u32), false, false)!;
         let ok = self.ir.cmp(.ult, pos, self.ir.number(kind_of(pos), (n).as(u64)));
         self.emit_cond_trap(ok);
         let offset = self.ir.math(.mul, pos, self.ir.number(.integer(64u32), (size).as(u64)));
-        addr_of(self.ir.gep(ptr, offset))
+        let base = ptr.with_min_alignment(item_layout.align.max(1u32));
+        self.ir.gep_inbounds_strided(base, offset, size)
     }
 
     fn element(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {

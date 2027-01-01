@@ -391,6 +391,7 @@ impl CallConv {
 pub struct FunctionLinkAttrs {
     pub call_conv: CallConv,
     pub is_cold: bool,
+    pub inline_hint: u8 = 0u8,
     pub no_mangle: bool,
     pub export_c: bool,
     pub is_test: bool,
@@ -401,10 +402,16 @@ pub struct FunctionLinkAttrs {
 derive Clone, Copy, Eq, Debug for FunctionLinkAttrs;
 
 impl FunctionLinkAttrs {
+    pub const INLINE_NONE: u8 = 0u8;
+    pub const INLINE_ALWAYS: u8 = 1u8;
+    pub const INLINE_NEVER: u8 = 2u8;
+    pub const INLINE_HINT: u8 = 3u8;
+
     pub pure fn default_internal() -> Self {
         Self {
             call_conv: .flurry_fast,
             is_cold: false,
+            inline_hint: Self.INLINE_NONE,
             no_mangle: false,
             export_c: false,
             is_test: false,
@@ -488,6 +495,7 @@ where use std.mem.alloc_params
     pub effect_row: EffectRowId,
     pub effect_row_env: RuntimeEnvId,
     pub behavior: BehaviorAttributes,
+    pub memory_effect: ?u8 = null,
     pub unsafe_function: bool = false,
     pub non_direct_effect_verified: bool = false,
     pub link_attrs: FunctionLinkAttrs,

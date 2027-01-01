@@ -41,6 +41,7 @@ impl BlockRef {
 struct BlockTable {
     blocks: Vec<llvm_kit.BasicBlock>,
     incoming: Vec<bool>,
+    current: ?BlockRef = null,
 }
 
 impl BlockTable {
@@ -73,8 +74,16 @@ impl:branches Writer {
         }
     }
 
+    fn current_block(*self) -> &self llvm_kit.BasicBlock {
+        if self.ir.flow.current.* is label? do {
+            return self.ir.flow.block(label);
+        }
+        self.ir.f.*.entry()
+    }
+
     fn mark(*self, label: BlockRef) {
         self.ir.builder.* = self.ir.flow.block(label).builder();
+        self.ir.flow.current.* = label;
         if self.frame.source_range.*.is_some() {
             self.frame.set_source(self.ir, self.frame.position.*);
         }
@@ -173,9 +182,25 @@ impl:branches Writer {
 
     fn emit_cond_trap(*self, check: Operand) {
         return while self.ir.terminated.*;
+        let hinted = if self.frame.module.*.cfg.*.opt_level > 0u8 {
+            let i1_k = LlvmTypeKind.integer(1u32);
+            let sig = [i1_k, i1_k];
+            if self.frame.module.*.declare("llvm.expect.i1", i1_k, sig.as_slice(), .c) is f! do {
+                let inputs = [self.ir.resolve_value(check), self.ir.f.*.boolean(true)];
+                if self.ir.builder.call(f, inputs.as_slice()) is res! do {
+                    self.ir.keep(i1_k, res)
+                } else {
+                    check
+                }
+            } else {
+                check
+            }
+        } else {
+            check
+        }
         let yes = self.fresh();
         let no = self.fresh();
-        self.branch(check, yes, no);
+        self.branch(hinted, yes, no);
         self.mark(no);
         self.trap();
         self.mark(yes);
@@ -187,6 +212,29 @@ impl:branches Writer {
         let k = kind_of(a);
         let right = self.fresh();
         let end = self.fresh();
+        if k != .unit_type and not k.is_bytes() {
+            let left_ref = self.ir.flow.current.*;
+            self.branch(a, and_op.select(right, end), and_op.select(end, right));
+            self.mark(right);
+            let r = self.visit(b.right)!;
+            let right_alive = not self.ir.terminated.*;
+            let right_ref = self.ir.flow.current.*;
+            self.jump(end);
+            self.join(end);
+            return null while self.ir.terminated.*;
+            if right_alive {
+                let left_bb = if left_ref is r0? do { self.ir.flow.block(r0) } else { self.ir.f.*.entry() }
+                let right_bb = if right_ref is r1? do { self.ir.flow.block(r1) } else { self.ir.f.*.entry() }
+                let joined = self
+                    .ir
+                    .builder
+                    .phi_pair(left_bb, self.ir.resolve_value(a), right_bb, self.ir.resolve_value(r))! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return self.ir.keep(k, joined);
+            }
+            return a;
+        }
         let slot = self.ir.alloc_slot(k);
         self.ir.store_slot(slot, a);
         self.branch(a, and_op.select(right, end), and_op.select(end, right));
@@ -213,11 +261,69 @@ impl:branches Writer {
         return null while self.ir.terminated.*;
         let core = self.frame.core(id)!;
         let k = self.frame.kind(id)!;
-        let align = if k == .unit_type { 1u32 } else { self.frame.module.*.layout(core)!.align }
-        let slot = self.ir.alloc_slot_exact(k, align);
         let yes = self.fresh();
         let no = self.fresh();
         let end = self.fresh();
+        if k == .unit_type {
+            self.branch(cond, yes, no);
+            self.mark(yes);
+            let _ = self.visit(b.yes)!;
+            if not self.ir.terminated.* {
+                self.consume_local(b.yes);
+            }
+            self.jump(end);
+            self.mark(no);
+            if b.no is alt? do {
+                let _ = self.visit(alt)!;
+                if not self.ir.terminated.* {
+                    self.consume_local(alt);
+                }
+            }
+            self.jump(end);
+            self.join(end);
+            return null;
+        }
+        if not k.is_bytes() {
+            self.branch(cond, yes, no);
+            self.mark(yes);
+            let yes_val = self.visit(b.yes)!;
+            let yes_alive = not self.ir.terminated.*;
+            if yes_alive {
+                self.consume_local(b.yes);
+            }
+            let yes_ref = self.ir.flow.current.*;
+            self.jump(end);
+            self.mark(no);
+            var no_val: Operand = null;
+            if b.no is alt? do {
+                no_val = self.visit(alt)!;
+                if not self.ir.terminated.* {
+                    self.consume_local(alt);
+                }
+            }
+            let no_alive = not self.ir.terminated.*;
+            let no_ref = self.ir.flow.current.*;
+            self.jump(end);
+            self.join(end);
+            return null while self.ir.terminated.*;
+            if yes_alive and no_alive {
+                let yes_bb = if yes_ref is r0? do { self.ir.flow.block(r0) } else { self.ir.f.*.entry() }
+                let no_bb = if no_ref is r1? do { self.ir.flow.block(r1) } else { self.ir.f.*.entry() }
+                let joined = self
+                    .ir
+                    .builder
+                    .phi_pair(yes_bb, self.ir.resolve_value(yes_val), no_bb, self.ir.resolve_value(no_val))! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return self.ir.keep(k, joined);
+            }
+            if yes_alive {
+                return yes_val;
+            }
+            return no_val;
+        }
+        let align = self.frame.module.*.layout(core)!.align;
+        let slot = self.ir.alloc_slot_exact(k, align);
         self.branch(cond, yes, no);
         self.mark(yes);
         self.emit_join_input(b.yes, slot)!;

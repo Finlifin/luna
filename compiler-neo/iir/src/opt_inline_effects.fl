@@ -4,15 +4,35 @@
     A known function reference can be devirtualized without dropping
     callee evaluation. Arguments and environment bindings keep order.
 -}
-use luna_base.{DeclId, GlobalRuntimeId}
-use luna_body_ir.LocalIdx;
+use keys.PhysicalCodegenKey;
+use luna_base.{DeclId, GlobalRuntimeId, ItemRelSpan}
+use luna_body_ir.{LocalIdx, PatId, RawPatOp}
 use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use opt_eval.{evaluate, only_handler}
 use std.collections.HashMap;
-use std.mem.DefaultAllocator;
+use std.mem.{AllocErr, DefaultAllocator}
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
+
+pub spec fn opt_inline_effects_outcomes(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    allocator: *A,
+) -> MemoryEffect where use std.mem.alloc_binding =
+    std.mem.realloc_effect(
+        unit,
+        union_view(
+            unit.inst_view(),
+            unit.extra.buffer(),
+            unit.callees_view(),
+            unit.locals.buffer(),
+            unit.local_is_copy.buffer(),
+            unit.callsite_behaviors.storage_view(),
+        ),
+        allocator,
+    )
+        and read(.external)
+        and write(.external);
 
 -- Unwrap `effect_qualified` (`Computation`) and empty `error_qualified` wrappers
 -- before comparing representations of computations that return normally.
@@ -353,13 +373,1139 @@ fn compatible_direct_call(
     false
 }
 
+fn has_inst_side_table(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    id: IirInstId,
+) -> bool where use std.mem.alloc_binding {
+    for i in 0usize..unit.switch_tag_calls.len() {
+        let tag = unit.switch_tag_calls.get(i).unwrap();
+        return true while tag.switch_inst.is_none() or tag.switch_inst == id;
+    }
+    for i in 0usize..unit.match_leaf_drops.len() {
+        let leaf = unit.match_leaf_drops.get(i).unwrap();
+        return true while leaf.leaf_body == id or leaf.scrutinee == id;
+    }
+    false
+}
+
+fn fresh_local(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    ty: TypeRef,
+    is_copy: bool,
+) -> !AllocErr LocalIdx
+where
+    use std.mem.alloc_binding,
+    outcomes
+        std.mem.realloc_effect(
+        unit,
+        union_view(unit.locals.buffer(), unit.local_is_copy.buffer()),
+        alloc,
+    ),
+{
+    let idx = unit.locals.len();
+    let loc = LocalIdx.new(idx.as(u32)).ok_or(AllocErr.InvalidLayout)!;
+    unit.locals.try_push(ty)!;
+    if not unit.local_is_copy.is_empty() {
+        while unit.local_is_copy.len() < idx {
+            unit.local_is_copy.try_push(false)!;
+        }
+        unit.local_is_copy.try_push(is_copy)!;
+    }
+    loc
+}
+
+fn extract_simple_arm_bindings(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pattern: PatId,
+    out: *Vec<?LocalIdx>,
+) -> bool where use std.mem.alloc_binding {
+    return true while unit.matches_nullary(pattern);
+    return false while unit.pattern_op(pattern) != RawPatOp.tuple;
+    let packed? = unit.pattern_data(pattern) else { return false; }
+    let count = packed'bitvec[0..32].as(usize);
+    let start = packed'bitvec[32..64].as(usize);
+    for i in 0usize..count {
+        let raw? = unit.pattern_word(start + i) else { return false; }
+        let child? = PatId.new(raw) else { return false; }
+        let cop? = unit.pattern_op(child) else { return false; }
+        if cop == RawPatOp.wild {
+            out.push(null);
+            continue;
+        }
+        return false while cop != RawPatOp.binding;
+        let data? = unit.pattern_data(child) else { return false; }
+        let inner? = PatId.new(data'bitvec[32..64].as(u32)) else { return false; }
+        return false while unit.pattern_op(inner) != RawPatOp.wild;
+        let loc? = LocalIdx.new(data'bitvec[0..32].as(u32)) else { return false; }
+        out.push(loc);
+    }
+    true
+}
+
+fn subtree_is_clonable(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    allow_resume: bool,
+    fuel: *usize,
+) -> bool where use std.mem.alloc_binding {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    return false while op
+        matches .effect_handle
+        or .effect_run
+        or .effect_using
+        or .effect_computation
+        or .closure
+        or .let_pattern
+        or .match_op
+        or .error_elim;
+    return false while not allow_resume and op == .effect_resume;
+    return false while has_inst_side_table(unit, root);
+    let packet? = unit.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not subtree_is_clonable(unit, child, allow_resume, fuel);
+    }
+    true
+}
+
+fn arm_validate_single_shot(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    root: IirInstId,
+    req_ty: TypeId,
+    req_env: RuntimeEnvId,
+    fuel: *usize,
+    has_non_resume_exit: *bool,
+) -> bool where use std.mem.alloc_binding {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return false while has_inst_side_table(unit, root);
+    let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: root }
+    view match {
+        .effect_resume(val) => {
+            return false while inline_block_result(pool, unit.ty_of(val), req_ty).is_none();
+            return false while unit.env_of(val) != req_env;
+            subtree_is_clonable(unit, val, false, fuel)
+        },
+        .return_op(val_opt) => {
+            has_non_resume_exit.* = true;
+            if val_opt is v? do {
+                return subtree_is_clonable(unit, v, false, fuel);
+            }
+            true
+        },
+        .break_op(leave) => {
+            has_non_resume_exit.* = true;
+            if leave.result is v? do {
+                return subtree_is_clonable(unit, v, false, fuel);
+            }
+            true
+        },
+        .continue_op(_) => {
+            has_non_resume_exit.* = true;
+            true
+        },
+        .block(seq) => {
+            return false while seq.statements.is_empty();
+            let n = seq.statements.len();
+            for i in 0usize..(n - 1usize) {
+                let stmt? = unit.input(seq.statements, i) else { return false; }
+                return false while not subtree_is_clonable(unit, stmt, true, fuel);
+                -- Check any nested `effect_resume` inside earlier statements also has matching type.
+                return false while not arm_check_nested_resumes(
+                    unit,
+                    pool,
+                    stmt,
+                    req_ty,
+                    req_env,
+                    fuel,
+                    has_non_resume_exit,
+                );
+            }
+            let last? = unit.input(seq.statements, n - 1usize) else { return false; }
+            arm_validate_single_shot(unit, pool, last, req_ty, req_env, fuel, has_non_resume_exit)
+        },
+        .if_op(br) => {
+            return false while not subtree_is_clonable(unit, br.condition, false, fuel);
+            let alt? = br.no else { return false; }
+            arm_validate_single_shot(unit, pool, br.yes, req_ty, req_env, fuel, has_non_resume_exit)
+                and arm_validate_single_shot(unit, pool, alt, req_ty, req_env, fuel, has_non_resume_exit)
+        },
+        .unsafe_scope(inner) =>
+            arm_validate_single_shot(unit, pool, inner, req_ty, req_env, fuel, has_non_resume_exit),
+        .cleanup_scope(c) => {
+            for i in 0usize..c.drops.len() {
+                let d? = unit.input(c.drops, i) else { return false; }
+                return false while not subtree_is_clonable(unit, d, false, fuel);
+            }
+            arm_validate_single_shot(unit, pool, c.value, req_ty, req_env, fuel, has_non_resume_exit)
+        },
+        _ => {
+            let ty? = unit.ty_of(root) else { return false; }
+            ty.term() == TermId.ty_noreturn and subtree_is_clonable(unit, root, false, fuel)
+        },
+    }
+}
+
+fn arm_check_nested_resumes(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    root: IirInstId,
+    req_ty: TypeId,
+    req_env: RuntimeEnvId,
+    fuel: *usize,
+    has_non_resume_exit: *bool,
+) -> bool where use std.mem.alloc_binding {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    if op == .effect_resume {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: root }
+        let .effect_resume(val) = view else { return false; }
+        return false while inline_block_result(pool, unit.ty_of(val), req_ty).is_none();
+        return false while unit.env_of(val) != req_env;
+        return subtree_is_clonable(unit, val, false, fuel);
+    }
+    if op matches .return_op or .break_op or .continue_op {
+        has_non_resume_exit.* = true;
+    }
+    let packet? = unit.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not arm_check_nested_resumes(
+            unit,
+            pool,
+            child,
+            req_ty,
+            req_env,
+            fuel,
+            has_non_resume_exit,
+        );
+    }
+    true
+}
+
+fn collect_arm_bound_locals(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    out: *Vec<LocalIdx>,
+    fuel: *usize,
+) -> bool where use std.mem.alloc_binding {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    let packet? = unit.operands(root) else { return false; }
+    if op == .let_local or op == .loop_op {
+        let raw? = unit.extra.get(packet.aux.start_usize()) else { return false; }
+        let loc? = LocalIdx.new(raw) else { return false; }
+        out.push(loc);
+    }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not collect_arm_bound_locals(unit, child, out, fuel);
+    }
+    true
+}
+
+fn comp_validate_closed_for_handler(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    slot: effect_slots.EffectSlot,
+    bindings: Slice<?LocalIdx>,
+    in_cleanup: bool,
+    fuel: *usize,
+    match_count: *usize,
+    has_cleanup_request: *bool,
+    req_ty_out: *?TypeId,
+    req_env_out: *?RuntimeEnvId,
+) -> bool where use std.mem.alloc_binding {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    return false while has_inst_side_table(unit, root);
+    if op == .effect_request {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: root }
+        let .effect_request(req) = view else { return false; }
+        if req.operation == slot.operation and req.operation_arguments == slot.operation_arguments {
+            return false while req.abi != slot.abi
+                or req.signature != slot.signature
+                or req.arguments.len() != bindings.len();
+            if in_cleanup {
+                has_cleanup_request.* = true;
+            }
+            for j in 0usize..bindings.len() {
+                let arg? = unit.input(req.arguments, j) else { return false; }
+                if bindings[j].* is loc? do {
+                    let loc_tr? = unit.locals.get(loc.index()) else { return false; }
+                    let arg_ty? = unit.ty_of(arg) else { return false; }
+                    let arg_env? = unit.env_of(arg) else { return false; }
+                    return false while loc_tr.core != arg_ty.term() or loc_tr.env != arg_env;
+                }
+                return false while not comp_validate_closed_for_handler(
+                    unit,
+                    arg,
+                    slot,
+                    bindings,
+                    in_cleanup,
+                    fuel,
+                    match_count,
+                    has_cleanup_request,
+                    req_ty_out,
+                    req_env_out,
+                );
+            }
+            let rty? = unit.ty_of(root) else { return false; }
+            let renv? = unit.env_of(root) else { return false; }
+            if req_ty_out.* is prev_ty? do {
+                return false while prev_ty != rty or req_env_out.* != renv;
+            } else {
+                req_ty_out.* = rty;
+                req_env_out.* = renv;
+            }
+            match_count.* += 1usize;
+            return true;
+        }
+        for j in 0usize..req.arguments.len() {
+            let arg? = unit.input(req.arguments, j) else { return false; }
+            return false while not comp_validate_closed_for_handler(
+                unit,
+                arg,
+                slot,
+                bindings,
+                in_cleanup,
+                fuel,
+                match_count,
+                has_cleanup_request,
+                req_ty_out,
+                req_env_out,
+            );
+        }
+        return true;
+    }
+
+    -- Host/intrinsic/builtin ops never perform user algebraic effects;
+    -- arbitrary calls and nested handlers/closures are conservatively rejected.
+    return false while op
+        matches .call_direct
+        or .call_indirect
+        or .dyn_call
+        or .drop_call
+        or .drop_call_ptr
+        or .drop_trait_object
+        or .effect_handle
+        or .effect_run
+        or .effect_using
+        or .effect_computation
+        or .effect_resume
+        or .closure
+        or .let_pattern;
+
+    let next_cleanup = in_cleanup or op == .cleanup_scope;
+    let packet? = unit.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not comp_validate_closed_for_handler(
+            unit,
+            child,
+            slot,
+            bindings,
+            next_cleanup,
+            fuel,
+            match_count,
+            has_cleanup_request,
+            req_ty_out,
+            req_env_out,
+        );
+    }
+    true
+}
+
+fn remap_aux_local(op: RawIirOp, aux: *Vec<u32>, local_remap: *HashMap<LocalIdx, LocalIdx>) {
+    return while aux.is_empty();
+    let has_local_at_0 = op
+        matches .let_local
+        or .assign_local
+        or .assign_place
+        or .loop_op
+        or .break_op
+        or .continue_op
+        or .bit_assign
+        or .bit_update
+        or .drop_call
+        or .drop_trait_object;
+    return while not has_local_at_0;
+    let raw = aux.get(0usize).unwrap();
+    if LocalIdx.new(raw) is old_loc? do {
+        if local_remap.get(old_loc) is new_loc? do {
+            let _ = aux.set(0usize, new_loc.raw_u32());
+        }
+    }
+}
+
+fn clone_arm_same_unit(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    src_id: IirInstId,
+    local_remap: *HashMap<LocalIdx, LocalIdx>,
+    resume_label: LocalIdx,
+    noreturn_ty: TypeId,
+) -> !AllocErr IirInstId
+where
+    use std.mem.alloc_binding,
+    outcomes opt_inline_effects_outcomes(unit, alloc) and read(pool, local_remap),
+{
+    let op = unit.op_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let data = unit.raw_data_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let ty = unit.ty_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let env = unit.env_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let span = unit.span_of(src_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+    let is_vol = unit.is_volatile_access(src_id);
+    let callee_opt = unit.callee_for(src_id);
+    let cs_beh = unit.callsite_behavior(src_id);
+
+    if op == .effect_resume {
+        let packet = unit.operands(src_id).ok_or(AllocErr.InvalidLayout)!;
+        let child = unit.input(packet.inputs, 0usize).ok_or(AllocErr.InvalidLayout)!;
+        let cloned_val = clone_arm_same_unit(unit, pool, child, local_remap, resume_label, noreturn_ty)!;
+        let brk_inputs = [cloned_val];
+        let brk_aux = [resume_label.raw_u32()];
+        let brk_data = unit.try_encode(brk_inputs.as_slice(), brk_aux.as_slice())!;
+        return unit.try_append(RawIirOp.break_op, brk_data, noreturn_ty, RuntimeEnvId.empty, span);
+    }
+
+    if not op.is_packet() {
+        var new_data = data;
+        if op == .local {
+            if LocalIdx.new(data.as(u32)) is old_loc? do {
+                if local_remap.get(old_loc) is new_loc? do {
+                    new_data = new_loc.raw_u32().as(u64);
+                }
+            }
+        }
+        let new_id = unit.try_append(op, new_data, ty, env, span)!;
+        if is_vol {
+            unit.mark_volatile_access(new_id);
+        }
+        if callee_opt is target? do {
+            unit.try_bind_callee(new_id, target)!;
+        }
+        if cs_beh != 0u32 {
+            unit.try_set_callsite_behavior(new_id, cs_beh)!;
+        }
+        return new_id;
+    }
+
+    let packet = unit.operands(src_id).ok_or(AllocErr.InvalidLayout)!;
+    var old_inputs = Vec<IirInstId>.with_capacity(packet.inputs.len());
+    for i in 0usize..packet.inputs.len() {
+        old_inputs.push(unit.input(packet.inputs, i).ok_or(AllocErr.InvalidLayout)!);
+    }
+    var aux = Vec<u32>.with_capacity(packet.aux.len_usize());
+    for i in packet.aux.start_usize()..packet.aux.end_usize() {
+        aux.push(unit.extra.get(i).ok_or(AllocErr.InvalidLayout)!);
+    }
+    remap_aux_local(op, aux.ref, local_remap);
+
+    var new_inputs = Vec<IirInstId>.with_capacity(old_inputs.len());
+    for i in 0usize..old_inputs.len() {
+        new_inputs.push(
+            clone_arm_same_unit(unit, pool, old_inputs.get(i).unwrap(), local_remap, resume_label, noreturn_ty)!,
+        );
+    }
+    let encoded = unit.try_encode(new_inputs.as_slice(), aux.as_slice())!;
+    let new_id = unit.try_append(op, encoded, ty, env, span)!;
+    if is_vol {
+        unit.mark_volatile_access(new_id);
+    }
+    if callee_opt is target? do {
+        unit.try_bind_callee(new_id, target)!;
+    }
+    if cs_beh != 0u32 {
+        unit.try_set_callsite_behavior(new_id, cs_beh)!;
+    }
+    new_id
+}
+
+fn rewrite_comp_fusing_requests(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    src_id: IirInstId,
+    slot: effect_slots.EffectSlot,
+    arm_body: IirInstId,
+    bindings: Slice<?LocalIdx>,
+    arm_bound_locals: Slice<LocalIdx>,
+    noreturn_ty: TypeId,
+    unit_ty: TypeId,
+) -> !AllocErr IirInstId
+where
+    use std.mem.alloc_binding,
+    outcomes opt_inline_effects_outcomes(unit, alloc) and read(pool, bindings, arm_bound_locals),
+{
+    let op = unit.op_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let data = unit.raw_data_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let ty = unit.ty_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let env = unit.env_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let span = unit.span_of(src_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+    let is_vol = unit.is_volatile_access(src_id);
+    let callee_opt = unit.callee_for(src_id);
+    let cs_beh = unit.callsite_behavior(src_id);
+
+    if op == .effect_request {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: src_id }
+        if view is .effect_request(req) do {
+            if req.operation == slot.operation and req.operation_arguments == slot.operation_arguments {
+                -- Snapshot request arguments before mutating `unit`.
+                var old_args = Vec<IirInstId>.with_capacity(req.arguments.len());
+                for j in 0usize..req.arguments.len() {
+                    old_args.push(unit.input(req.arguments, j).ok_or(AllocErr.InvalidLayout)!);
+                }
+                var rewritten_args = Vec<IirInstId>.with_capacity(old_args.len());
+                for j in 0usize..old_args.len() {
+                    rewritten_args.push(
+                        rewrite_comp_fusing_requests(
+                            unit,
+                            pool,
+                            old_args.get(j).unwrap(),
+                            slot,
+                            arm_body,
+                            bindings,
+                            arm_bound_locals,
+                            noreturn_ty,
+                            unit_ty,
+                        )!,
+                    );
+                }
+
+                -- Hygienically bind arm parameters and inner arm locals.
+                var arm_remap = HashMap<LocalIdx, LocalIdx>.new();
+                var stmts = Vec<IirInstId>.with_capacity(bindings.len() + 1usize);
+                for j in 0usize..bindings.len() {
+                    let arg_val = rewritten_args.get(j).unwrap();
+                    if bindings[j].* is orig_loc? do {
+                        let loc_tr = unit.locals.get(orig_loc.index()).ok_or(AllocErr.InvalidLayout)!;
+                        let fresh_loc = fresh_local(unit, loc_tr, unit.is_local_copy(orig_loc.index()))!;
+                        let _ = arm_remap.insert(orig_loc, fresh_loc);
+                        let let_in = [arg_val];
+                        let let_aux = [fresh_loc.raw_u32()];
+                        let let_data = unit.try_encode(let_in.as_slice(), let_aux.as_slice())!;
+                        let let_id =
+                            unit.try_append(RawIirOp.let_local, let_data, unit_ty, RuntimeEnvId.empty, span)!;
+                        stmts.push(let_id);
+                    } else {
+                        let disc_in = [arg_val];
+                        let disc_data = unit.try_encode(disc_in.as_slice(), Slice<u32>.empty())!;
+                        let disc_id =
+                            unit.try_append(RawIirOp.discard_op, disc_data, unit_ty, RuntimeEnvId.empty, span)!;
+                        stmts.push(disc_id);
+                    }
+                }
+                for j in 0usize..arm_bound_locals.len() {
+                    let orig_loc = arm_bound_locals[j].*;
+                    continue while arm_remap.get(orig_loc).is_some();
+                    let loc_tr = unit.locals.get(orig_loc.index()).ok_or(AllocErr.InvalidLayout)!;
+                    let fresh_loc = fresh_local(unit, loc_tr, unit.is_local_copy(orig_loc.index()))!;
+                    let _ = arm_remap.insert(orig_loc, fresh_loc);
+                }
+
+                let resume_label = fresh_local(unit, TypeRef.pure_core(TermId.ty_void), true)!;
+                let cloned_arm =
+                    clone_arm_same_unit(unit, pool, arm_body, arm_remap.ref, resume_label, noreturn_ty)!;
+                let loop_in = [cloned_arm];
+                let loop_aux = [resume_label.raw_u32(), 0u32];
+                let loop_data = unit.try_encode(loop_in.as_slice(), loop_aux.as_slice())!;
+                let loop_id = unit.try_append(RawIirOp.loop_op, loop_data, ty, env, span)!;
+
+                return loop_id while stmts.is_empty();
+                stmts.push(loop_id);
+                let blk_aux = [1u32];
+                let blk_data = unit.try_encode(stmts.as_slice(), blk_aux.as_slice())!;
+                return unit.try_append(RawIirOp.block, blk_data, ty, env, span);
+            }
+        }
+    }
+
+    if not op.is_packet() {
+        return src_id;
+    }
+
+    let packet = unit.operands(src_id).ok_or(AllocErr.InvalidLayout)!;
+    var old_inputs = Vec<IirInstId>.with_capacity(packet.inputs.len());
+    for i in 0usize..packet.inputs.len() {
+        old_inputs.push(unit.input(packet.inputs, i).ok_or(AllocErr.InvalidLayout)!);
+    }
+    var aux = Vec<u32>.with_capacity(packet.aux.len_usize());
+    for i in packet.aux.start_usize()..packet.aux.end_usize() {
+        aux.push(unit.extra.get(i).ok_or(AllocErr.InvalidLayout)!);
+    }
+
+    var new_inputs = Vec<IirInstId>.with_capacity(old_inputs.len());
+    var any_changed = false;
+    for i in 0usize..old_inputs.len() {
+        let old_child = old_inputs.get(i).unwrap();
+        let new_child = rewrite_comp_fusing_requests(
+            unit,
+            pool,
+            old_child,
+            slot,
+            arm_body,
+            bindings,
+            arm_bound_locals,
+            noreturn_ty,
+            unit_ty,
+        )!;
+        if new_child != old_child {
+            any_changed = true;
+        }
+        new_inputs.push(new_child);
+    }
+    return src_id while not any_changed;
+
+    let encoded = unit.try_encode(new_inputs.as_slice(), aux.as_slice())!;
+    let new_id = unit.try_append(op, encoded, ty, env, span)!;
+    if is_vol {
+        unit.mark_volatile_access(new_id);
+    }
+    if callee_opt is target? do {
+        unit.try_bind_callee(new_id, target)!;
+    }
+    if cs_beh != 0u32 {
+        unit.try_set_callsite_behavior(new_id, cs_beh)!;
+    }
+    new_id
+}
+
+fn rebuild_root_replacing(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    cur: IirInstId,
+    target: IirInstId,
+    replacement: IirInstId,
+) -> !AllocErr IirInstId
+where
+    use std.mem.alloc_binding,
+    outcomes opt_inline_effects_outcomes(unit, alloc),
+{
+    return replacement while cur == target;
+    let op = unit.op_of(cur).ok_or(AllocErr.InvalidLayout)!;
+    return cur while not op.is_packet();
+    let ty = unit.ty_of(cur).ok_or(AllocErr.InvalidLayout)!;
+    let env = unit.env_of(cur).ok_or(AllocErr.InvalidLayout)!;
+    let span = unit.span_of(cur).unwrap_or(ItemRelSpan.SYNTHETIC);
+    let is_vol = unit.is_volatile_access(cur);
+    let callee_opt = unit.callee_for(cur);
+    let cs_beh = unit.callsite_behavior(cur);
+
+    let packet = unit.operands(cur).ok_or(AllocErr.InvalidLayout)!;
+    var old_inputs = Vec<IirInstId>.with_capacity(packet.inputs.len());
+    for i in 0usize..packet.inputs.len() {
+        old_inputs.push(unit.input(packet.inputs, i).ok_or(AllocErr.InvalidLayout)!);
+    }
+    var aux = Vec<u32>.with_capacity(packet.aux.len_usize());
+    for i in packet.aux.start_usize()..packet.aux.end_usize() {
+        aux.push(unit.extra.get(i).ok_or(AllocErr.InvalidLayout)!);
+    }
+
+    var new_inputs = Vec<IirInstId>.with_capacity(old_inputs.len());
+    var any_changed = false;
+    for i in 0usize..old_inputs.len() {
+        let old_child = old_inputs.get(i).unwrap();
+        let new_child = rebuild_root_replacing(unit, old_child, target, replacement)!;
+        if new_child != old_child {
+            any_changed = true;
+        }
+        new_inputs.push(new_child);
+    }
+    return cur while not any_changed;
+
+    let encoded = unit.try_encode(new_inputs.as_slice(), aux.as_slice())!;
+    let new_id = unit.try_append(op, encoded, ty, env, span)!;
+    if is_vol {
+        unit.mark_volatile_access(new_id);
+    }
+    if callee_opt is target_key? do {
+        unit.try_bind_callee(new_id, target_key)!;
+    }
+    if cs_beh != 0u32 {
+        unit.try_set_callsite_behavior(new_id, cs_beh)!;
+    }
+    new_id
+}
+
+fn try_fuse_resuming_single_arm_handler(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    handle_id: IirInstId,
+    h: payloads.Handler,
+) -> bool
+where
+    use std.mem.alloc_binding,
+    outcomes opt_inline_effects_outcomes(unit, alloc) and read(pool),
+{
+    let root? = unit.root.* else { return false; }
+    return false while h.stack_pool.is_some() or h.handlers.len() != 1usize or h.slots.len() != 12u32;
+    let slot? = unit.handler_slot(h, 0usize) else { return false; }
+    let arm? = unit.handler_arm(h, slot, 0usize) else { return false; }
+    return false while slot.abi == .capturing
+        or slot.abi == .async_request
+        or slot.fallback.is_some()
+        or arm.guard.is_some();
+
+    var comp = h.computation;
+    for _ in 0usize..16usize {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: comp }
+        if view is .effect_computation(c) do {
+            let start = c.slots.start_usize();
+            return false while c.slots.len() != 2u32
+                or unit.extra.get(start) != slot.operation.raw_u32()
+                or unit.extra.get(start + 1usize) != slot.operation_arguments;
+            comp = c.computation;
+        } else {
+            break;
+        }
+    }
+
+    let handle_ty = unit.ty_of(handle_id);
+    let comp_ty = unit.ty_of(comp);
+    let has_result? = inline_block_result(pool, comp_ty, handle_ty) else { return false; }
+    return false while unit.env_of(handle_id) != unit.env_of(comp);
+
+    var bindings = Vec<?LocalIdx>.new();
+    return false while not extract_simple_arm_bindings(unit, arm.pattern, bindings.ref);
+
+    var comp_fuel = 1024usize;
+    var match_count = 0usize;
+    var has_cleanup_request = false;
+    var req_ty_opt: ?TypeId = null;
+    var req_env_opt: ?RuntimeEnvId = null;
+    return false while not comp_validate_closed_for_handler(
+        unit,
+        comp,
+        slot,
+        bindings.as_slice(),
+        false,
+        comp_fuel.ref,
+        match_count.ref,
+        has_cleanup_request.ref,
+        req_ty_opt.ref,
+        req_env_opt.ref,
+    );
+    return false while match_count == 0usize;
+
+    let req_ty? = req_ty_opt else { return false; }
+    let req_env? = req_env_opt else { return false; }
+    var arm_fuel = 1024usize;
+    var has_non_resume_exit = false;
+    return false while not arm_validate_single_shot(
+        unit,
+        pool,
+        arm.body,
+        req_ty,
+        req_env,
+        arm_fuel.ref,
+        has_non_resume_exit.ref,
+    );
+    return false while has_non_resume_exit and has_cleanup_request;
+
+    var arm_bound = Vec<LocalIdx>.new();
+    var bound_fuel = 1024usize;
+    return false while not collect_arm_bound_locals(unit, arm.body, arm_bound.ref, bound_fuel.ref);
+
+    let noreturn_ty? = TypeId.from_term(pool, TermId.ty_noreturn) else { return false; }
+    let unit_ty? = TypeId.from_term(pool, TermId.ty_unit) else { return false; }
+
+    let fused_comp = rewrite_comp_fusing_requests(
+        unit,
+        pool,
+        comp,
+        slot,
+        arm.body,
+        bindings.as_slice(),
+        arm_bound.as_slice(),
+        noreturn_ty,
+        unit_ty,
+    )! {
+        _ => return false,
+    }
+
+    let handle_span = unit.span_of(handle_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+    let replacement = if has_result == 1u32 and unit.ty_of(fused_comp) == handle_ty {
+        fused_comp
+    } else {
+        let blk_in = [fused_comp];
+        let blk_meta = [has_result];
+        let blk_data = unit.try_encode(blk_in.as_slice(), blk_meta.as_slice())! {
+            _ => return false,
+        }
+        unit.try_append(RawIirOp.block, blk_data, handle_ty.unwrap(), unit.env_of(handle_id).unwrap(), handle_span)! {
+            _ => return false,
+        }
+    }
+
+    let new_root = rebuild_root_replacing(unit, root, handle_id, replacement)! {
+        _ => return false,
+    }
+    return false while new_root == root;
+    unit.root.* = new_root;
+    true
+}
+
+fn callee_subtree_inlineable(
+    callee: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    fuel: *usize,
+    has_return: *bool,
+) -> bool where use std.mem.alloc_binding {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = callee.op_of(root) else { return false; }
+    let env? = callee.env_of(root) else { return false; }
+    return false while not env.is_empty();
+    return true while not op.is_packet();
+    return false while has_inst_side_table(callee, root);
+    if op == .return_op {
+        has_return.* = true;
+    }
+    if op == .effect_request {
+        let view = IirInstView<.unit = callee, .A = A, .allocator = alloc> { id: root }
+        let .effect_request(req) = view else { return false; }
+        return false while req.abi == .capturing or req.abi == .async_request;
+    }
+    return false while op
+        matches .effect_handle
+        or .effect_run
+        or .effect_using
+        or .effect_computation
+        or .effect_resume
+        or .closure
+        or .let_pattern
+        or .match_op
+        or .error_elim
+        or .drop_call
+        or .drop_trait_object
+        or .drop_call_ptr;
+    let packet? = callee.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = callee.input(packet.inputs, i) else { return false; }
+        return false while not callee_subtree_inlineable(callee, child, fuel, has_return);
+    }
+    true
+}
+
+fn clone_from_callee(
+    caller: *IirUnit<.A = A, .allocator = alloc>,
+    callee: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    src_id: IirInstId,
+    local_remap: *HashMap<LocalIdx, LocalIdx>,
+    return_label: ?LocalIdx,
+    noreturn_ty: TypeId,
+) -> !AllocErr IirInstId
+where
+    use std.mem.alloc_binding,
+    outcomes opt_inline_effects_outcomes(caller, alloc) and read(callee, pool, local_remap),
+{
+    let op = callee.op_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let data = callee.raw_data_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let ty = callee.ty_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let env = callee.env_of(src_id).ok_or(AllocErr.InvalidLayout)!;
+    let span = callee.span_of(src_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+    let is_vol = callee.is_volatile_access(src_id);
+    let callee_opt = callee.callee_for(src_id);
+    let cs_beh = callee.callsite_behavior(src_id);
+
+    if op == .return_op {
+        if return_label is lbl? do {
+            let packet = callee.operands(src_id).ok_or(AllocErr.InvalidLayout)!;
+            let brk_aux = [lbl.raw_u32()];
+            if packet.inputs.len() == 1usize {
+                let child = callee.input(packet.inputs, 0usize).ok_or(AllocErr.InvalidLayout)!;
+                let cloned_val =
+                    clone_from_callee(caller, callee, pool, child, local_remap, return_label, noreturn_ty)!;
+                let brk_in = [cloned_val];
+                let brk_data = caller.try_encode(brk_in.as_slice(), brk_aux.as_slice())!;
+                return caller.try_append(RawIirOp.break_op, brk_data, noreturn_ty, RuntimeEnvId.empty, span);
+            }
+            let brk_data = caller.try_encode(Slice<IirInstId>.empty(), brk_aux.as_slice())!;
+            return caller.try_append(RawIirOp.break_op, brk_data, noreturn_ty, RuntimeEnvId.empty, span);
+        }
+    }
+
+    if not op.is_packet() {
+        var new_data = data;
+        if op == .local {
+            if LocalIdx.new(data.as(u32)) is old_loc? do {
+                if local_remap.get(old_loc) is new_loc? do {
+                    new_data = new_loc.raw_u32().as(u64);
+                }
+            }
+        }
+        let new_id = caller.try_append(op, new_data, ty, env, span)!;
+        if is_vol {
+            caller.mark_volatile_access(new_id);
+        }
+        if callee_opt is target? do {
+            caller.try_bind_callee(new_id, target)!;
+        }
+        if cs_beh != 0u32 {
+            caller.try_set_callsite_behavior(new_id, cs_beh)!;
+        }
+        return new_id;
+    }
+
+    let packet = callee.operands(src_id).ok_or(AllocErr.InvalidLayout)!;
+    var aux = Vec<u32>.with_capacity(packet.aux.len_usize());
+    for i in packet.aux.start_usize()..packet.aux.end_usize() {
+        aux.push(callee.extra.get(i).ok_or(AllocErr.InvalidLayout)!);
+    }
+    remap_aux_local(op, aux.ref, local_remap);
+
+    var new_inputs = Vec<IirInstId>.with_capacity(packet.inputs.len());
+    for i in 0usize..packet.inputs.len() {
+        let old_child = callee.input(packet.inputs, i).ok_or(AllocErr.InvalidLayout)!;
+        new_inputs.push(
+            clone_from_callee(caller, callee, pool, old_child, local_remap, return_label, noreturn_ty)!,
+        );
+    }
+    let encoded = caller.try_encode(new_inputs.as_slice(), aux.as_slice())!;
+    let new_id = caller.try_append(op, encoded, ty, env, span)!;
+    if is_vol {
+        caller.mark_volatile_access(new_id);
+    }
+    if callee_opt is target? do {
+        caller.try_bind_callee(new_id, target)!;
+    }
+    if cs_beh != 0u32 {
+        caller.try_set_callsite_behavior(new_id, cs_beh)!;
+    }
+    new_id
+}
+
+-- Cross-unit inline-effect callee fusion: inline `callee` into `caller` at
+-- `call_id` (a `call_direct` inside an `effect_handle` computation), then
+-- fuse any newly exposed closed resuming handlers in `caller`.
+pub fn fuse_inline_effect_call(
+    caller: *IirUnit<.A = A, .allocator = alloc>,
+    callee: *IirUnit<.A = A, .allocator = alloc>,
+    call_id: IirInstId,
+    pool: *SemanticPool,
+) -> bool
+where
+    use std.mem.alloc_binding,
+    outcomes opt_inline_effects_outcomes(caller, alloc) and read(callee, pool),
+{
+    return false while unsafe { caller.addr() == callee.addr() };
+    let caller_root? = caller.root.* else { return false; }
+    let callee_root? = callee.root.* else { return false; }
+    return false while caller.op_of(call_id) != RawIirOp.call_direct;
+    return false while not callee.env_params.is_empty();
+    return false while callee.inst_count() > 512usize;
+    for i in 0usize..callee.locals.len() {
+        return false while not callee.locals.get(i).unwrap().env.is_empty();
+    }
+
+    let call_view = IirInstView<.unit = caller, .A = A, .allocator = alloc> { id: call_id }
+    let .call_direct(call) = call_view else { return false; }
+    return false while call.arguments.len() != callee.params.len();
+
+    let call_ty? = caller.ty_of(call_id) else { return false; }
+    let call_env? = caller.env_of(call_id) else { return false; }
+    let has_result? = inline_block_result(pool, callee.return_ty.*, call_ty) else { return false; }
+    return false while callee.return_env.* != call_env;
+
+    var fuel = 1024usize;
+    var has_return = false;
+    return false while not callee_subtree_inlineable(callee, callee_root, fuel.ref, has_return.ref);
+
+    -- Allocate fresh locals in `caller` for all locals in `callee`.
+    var local_remap = HashMap<LocalIdx, LocalIdx>.new();
+    for i in 0usize..callee.locals.len() {
+        let old_loc? = LocalIdx.new(i.as(u32)) else { return false; }
+        let old_tr = callee.locals.get(i).unwrap();
+        let fresh_loc = fresh_local(caller, old_tr, callee.is_local_copy(i))! {
+            _ => return false,
+        }
+        let _ = local_remap.insert(old_loc, fresh_loc);
+    }
+
+    let noreturn_ty? = TypeId.from_term(pool, TermId.ty_noreturn) else { return false; }
+    let unit_ty? = TypeId.from_term(pool, TermId.ty_unit) else { return false; }
+    let call_span = caller.span_of(call_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+
+    var arg_ids = Vec<IirInstId>.with_capacity(call.arguments.len());
+    for i in 0usize..call.arguments.len() {
+        let arg? = caller.input(call.arguments, i) else { return false; }
+        arg_ids.push(arg);
+    }
+
+    var stmts = Vec<IirInstId>.with_capacity(callee.params.len() + 1usize);
+    for i in 0usize..callee.params.len() {
+        let param = callee.params.get(i).unwrap();
+        let arg_id = arg_ids.get(i).unwrap();
+        if param.local is old_loc? do {
+            let new_loc? = local_remap.get(old_loc) else { return false; }
+            let let_in = [arg_id];
+            let let_aux = [new_loc.raw_u32()];
+            let let_data = caller.try_encode(let_in.as_slice(), let_aux.as_slice())! {
+                _ => return false,
+            }
+            let let_id = caller.try_append(RawIirOp.let_local, let_data, unit_ty, RuntimeEnvId.empty, call_span)! {
+                _ => return false,
+            }
+            stmts.push(let_id);
+        } else {
+            let disc_in = [arg_id];
+            let disc_data = caller.try_encode(disc_in.as_slice(), Slice<u32>.empty())! {
+                _ => return false,
+            }
+            let disc_id = caller.try_append(RawIirOp.discard_op, disc_data, unit_ty, RuntimeEnvId.empty, call_span)! {
+                _ => return false,
+            }
+            stmts.push(disc_id);
+        }
+    }
+
+    let return_label: ?LocalIdx = if has_return {
+        fresh_local(caller, TypeRef.pure_core(TermId.ty_void), true)! {
+            _ => return false,
+        }
+    } else {
+        null
+    }
+
+    let cloned_body =
+        clone_from_callee(caller, callee, pool, callee_root, local_remap.ref, return_label, noreturn_ty)! {
+            _ => return false,
+        }
+
+    let body_expr = if return_label is lbl? do {
+        let brk_in = [cloned_body];
+        let brk_aux = [lbl.raw_u32()];
+        let brk_data = caller.try_encode(brk_in.as_slice(), brk_aux.as_slice())! {
+            _ => return false,
+        }
+        let tail_brk = caller.try_append(RawIirOp.break_op, brk_data, noreturn_ty, RuntimeEnvId.empty, call_span)! {
+            _ => return false,
+        }
+        let loop_in = [tail_brk];
+        let loop_aux = [lbl.raw_u32(), 0u32];
+        let loop_data = caller.try_encode(loop_in.as_slice(), loop_aux.as_slice())! {
+            _ => return false,
+        }
+        caller.try_append(RawIirOp.loop_op, loop_data, call_ty, call_env, call_span)! {
+            _ => return false,
+        }
+    } else {
+        cloned_body
+    }
+
+    stmts.push(body_expr);
+    let blk_meta = [has_result];
+    let blk_data = caller.try_encode(stmts.as_slice(), blk_meta.as_slice())! {
+        _ => return false,
+    }
+    let replacement = caller.try_append(RawIirOp.block, blk_data, call_ty, call_env, call_span)! {
+        _ => return false,
+    }
+
+    let new_root = rebuild_root_replacing(caller, caller_root, call_id, replacement)! {
+        _ => return false,
+    }
+    return false while new_root == caller_root;
+    caller.root.* = new_root;
+    let _ = inline_effects(caller, pool);
+    true
+}
+
+fn find_direct_call_in_subtree(
+    unit: *IirUnit,
+    root: IirInstId,
+    fuel: *usize,
+    out: *Vec<IirInstId>,
+) {
+    return while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return; }
+    return while not op.is_packet();
+    if op == .call_direct {
+        out.push(root);
+    }
+    let packet? = unit.operands(root) else { return; }
+    for i in 0usize..packet.inputs.len() {
+        if unit.input(packet.inputs, i) is child? do {
+            find_direct_call_in_subtree(unit, child, fuel, out);
+        }
+    }
+}
+
+-- Batch cross-unit inline-effect fusion over all lowered units in a session.
+pub fn optimize_inline_effects_batch(units: Slice<IirUnit>, pool: *SemanticPool) -> usize
+where
+    outcomes modify(units, units'reach) and kill(units'reach) and read(pool) and io_effect(),
+{
+    var fused = 0usize;
+    let n = units.len();
+    let pool_addr = unsafe { builtin.mem.ptr_addr(pool) };
+    -- Build an O(1) index of effectful callees (`effect_row != EMPTY`) so lookup is O(1) instead of O(N).
+    var effectful_callees = HashMap<PhysicalCodegenKey, usize>.new();
+    for cj in 0usize..n {
+        continue while units[cj].effect_row.* == luna_pool.EffectRowId.EMPTY;
+        let _ = effectful_callees.insert(units[cj].physical_key.*, cj);
+    }
+    return 0usize while effectful_callees.is_empty();
+    for ui in 0usize..n {
+        -- Check whether unit `ui` has a direct single-arm `effect_handle`.
+        var has_handle = false;
+        let ops = units[ui].ops_slice();
+        for k in 0usize..ops.len() {
+            if ops[k].* == RawIirOp.effect_handle {
+                has_handle = true;
+                break;
+            }
+        }
+        continue while not has_handle;
+
+        var call_ids = Vec<IirInstId>.new();
+        for k in 0usize..units[ui].inst_count() {
+            let id = IirInstId.new(k.as(u32)).unwrap();
+            continue while units[ui].op_of(id) != RawIirOp.effect_handle;
+            let u = units[ui];
+            let view = IirInstView<.unit = u> { id: id }
+            if view is .effect_handle(h) do {
+                continue while h.stack_pool.is_some() or h.handlers.len() != 1usize or h.slots.len() != 12u32;
+                var scan_fuel = 1024usize;
+                find_direct_call_in_subtree(units[ui], h.computation, scan_fuel.ref, call_ids.ref);
+            }
+        }
+
+        for ci in 0usize..call_ids.len() {
+            let call_id = call_ids.get(ci).unwrap();
+            let target_key? = units[ui].callee_for(call_id) else { continue; }
+            let cj? = effectful_callees.get(target_key) else { continue; }
+            continue while cj == ui;
+            -- `SemanticPool` storage is disjoint from per-unit `IirUnit` buffers.
+            let pool_ref = unsafe { builtin.mem.raw_ptr(SemanticPool, pool_addr) };
+            if fuse_inline_effect_call(units[ui], units[cj], call_id, pool_ref) {
+                fused += 1usize;
+            }
+        }
+    }
+    fused
+}
+
 pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
     use std.mem.alloc_binding,
-    outcomes unit.opt_callees_outcomes(alloc) and read(pool),
+    outcomes opt_inline_effects_outcomes(unit, alloc) and read(pool),
 {
     var changed = 0usize;
-    for i in 0usize..unit.inst_count() {
+    let initial_count = unit.inst_count();
+    for i in 0usize..initial_count {
         let id = IirInstId.new(i.as(u32)).unwrap();
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         view match {
@@ -430,8 +1576,17 @@ where
                             }
                             unit.rewrite(id, RawIirOp.block, packet);
                             changed += 1usize;
+                            continue;
                         }
                     }
+                }
+
+                -- Single-arm resuming `inline effect` handler (e.g. `#emit_item`):
+                -- splice the arm body at each matching `effect_request` inside a
+                -- one-shot breakable `loop_op` so `effect_resume(v)` becomes `break v`.
+                if try_fuse_resuming_single_arm_handler(unit, pool, id, h) {
+                    changed += 1usize;
+                    continue;
                 }
             },
 
@@ -628,4 +1783,60 @@ test effect_scans_follow_guards_and_switch_tag_calls {
             }
         );
     std.panic.assert(not expr_is_effect_free(ir.ref, switch, fuel.ref));
+}
+
+test resuming_single_arm_inline_effect_handler_fuses_and_verifies {
+    var pool = SemanticPool.new();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = tests.empty(u32_ty);
+
+    -- Local 0: accumulator `acc: u32`; Local 1: handler arm binding `item: u32`.
+    ir.locals.push(TypeRef.pure_core(u32_ty.term()));
+    ir.local_is_copy.push(true);
+    ir.locals.push(TypeRef.pure_core(u32_ty.term()));
+    ir.local_is_copy.push(true);
+
+    -- Pattern: `(item)` -> tuple of 1 binding (local 1) wrapping wild.
+    let wild_pat = ir.append_pattern(.wild, 0u64, tests.origin());
+    let bind_pat = ir.append_pattern(.binding, luna_body_ir.pack2(1u32, wild_pat.raw_u32()), tests.origin());
+    let pat_word_start = ir.append_pattern_words([bind_pat.raw_u32()].as_slice());
+    let tuple_pat = ir.append_pattern(.tuple, luna_body_ir.pack2(1u32, pat_word_start), tests.origin());
+
+    -- Operation 7: `fn(u32) -> ()` (direct ABI = 0).
+    let sig_words = [unit_ty.term().raw_u32(), 1u32, u32_ty.term().raw_u32()];
+    let sig = pool.intern(RawTermTag.function, 0u32, sig_words.as_slice()).raw_u32();
+    let direct_req_aux = [7u32, 0u32, 0u32, 0u32, sig, 0u32];
+    let slots = [1u32, 0u32, 7u32, 0u32, 0u32, u32.MAX, sig, 0u32, 1u32, tuple_pat.raw_u32(), u32.MAX, 1u32];
+    let row = [7u32, 0u32];
+    let target = pool.effect_result(u32_ty.term(), DeclId.new(7u32).unwrap(), Slice<TermId>.empty());
+    let comp_ty = TypeId.from_term(pool.ref, target).unwrap();
+
+    -- Computation: `perform #emit_item(5u32); acc`
+    let five = ir.append(.lit_u64, 5u64, u32_ty, env, tests.origin());
+    let req_data = ir.encode([five].as_slice(), direct_req_aux.as_slice());
+    let req = ir.append(.effect_request, req_data, unit_ty, env, tests.origin());
+    let read_acc = ir.append(.local, 0u64, u32_ty, env, tests.origin());
+    let body_blk = ir.append(.block, ir.encode([req, read_acc].as_slice(), [1u32].as_slice()), u32_ty, env, tests.origin());
+    let comp = ir.append(.effect_computation, ir.encode([body_blk].as_slice(), row.as_slice()), comp_ty, env, tests.origin());
+
+    -- Handler arm: `acc = acc + item; resume(())`
+    let acc_r = ir.append(.local, 0u64, u32_ty, env, tests.origin());
+    let item_r = ir.append(.local, 1u64, u32_ty, env, tests.origin());
+    let sum = ir.append(.int_binary, ir.encode([acc_r, item_r].as_slice(), [luna_body_ir.RawOp.int_add.code().as(u32), 0u32].as_slice()), u32_ty, env, tests.origin());
+    let assign = ir.append(.assign_local, ir.encode([sum].as_slice(), [0u32].as_slice()), unit_ty, env, tests.origin());
+    let noreturn_ty = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let unit_val = ir.append(.unit, 0u64, unit_ty, env, tests.origin());
+    let res = ir.append(.effect_resume, ir.encode([unit_val].as_slice(), Slice<u32>.empty()), noreturn_ty, env, tests.origin());
+    let arm_blk = ir.append(.block, ir.encode([assign, res].as_slice(), [1u32].as_slice()), noreturn_ty, env, tests.origin());
+
+    let handle = ir.append(.effect_handle, ir.encode([comp, arm_blk].as_slice(), slots.as_slice()), u32_ty, env, tests.origin());
+    ir.root = handle;
+
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
+    let new_root = ir.root.unwrap();
+    std.panic.assert(new_root != handle);
+    std.panic.assert(ir.op_of(new_root) != RawIirOp.effect_handle);
+    verify_iir.verify_iir_unit(ir.ref, pool.ref).unwrap();
 }

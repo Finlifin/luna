@@ -126,13 +126,23 @@ fn find_main(fc: *Fcu, pkg: PackageId) -> !DriverErr ?DeclId {
 fn build_mode_name(mode: BuildMode) -> str = mode'tag_name;
 
 -- Match Stage-0 `fcu_default_lto_mode`: automatically engage ThinLTO on -O2/-O3
--- native Linux ELF executable builds when `clang` + `ld.lld` are available, so
--- cross-CGU inlining works across module and package boundaries.
-fn effective_thin_lto(req: SemanticRequest, opts: SessionOptions) -> bool {
-    return true while opts.thin_lto;
-    return false while opts.opt_level < 2u8;
-    linker.supports_thin_lto(req, opts.target)
+-- native Linux ELF executable builds when `clang` + `ld.lld` are available, while
+-- strictly honoring explicit `--lto off`, `--lto thin`, and `--lto full`.
+fn effective_lto_mode(req: SemanticRequest, opts: SessionOptions) -> requests.SessionLtoMode {
+    opts.lto_mode match {
+        .off => .off,
+        .thin => .thin,
+        .full => .full,
+        .auto_lto => {
+            return .thin while opts.thin_lto;
+            return .off while opts.opt_level < 2u8;
+            if linker.supports_thin_lto(req, opts.target) { .thin } else { .off }
+        },
+    }
 }
+
+fn effective_thin_lto(req: SemanticRequest, opts: SessionOptions) -> bool =
+    effective_lto_mode(req, opts) == .thin;
 
 impl Native {
     fn resolved_llvm_target(*self) -> !DriverErr Tuple<String, String> {
@@ -194,11 +204,16 @@ impl Native {
             _ => return error DriverErr.CompilationFailed,
         }
         let (cpu_owned, feat_str) = self.resolved_llvm_target()!;
+        let cfg_lto: luna_iir.LtoMode = opts.lto_mode match {
+            .thin => .thin_lto,
+            .full or .off => .none,
+            .auto_lto => if opts.thin_lto { .thin_lto } else { .none },
+        }
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,
             opt_size: opts.opt_size,
-            lto: if opts.thin_lto { .thin_lto } else { .none },
+            lto: cfg_lto,
             debug: opts.debug,
             separate_debug: opts.separate_debug,
             include_runtime: single,
@@ -230,11 +245,14 @@ impl Native {
     }
 
     fn objects(*self, id: DeclId) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
+        let emit_bitcode = self.options.lto_mode.* == .thin
+            or self.options.lto_mode.* == .full
+            or (self.options.lto_mode.* == .auto_lto and self.options.thin_lto.*);
         self
             .products<fc>(
                 id,
                 id,
-                if self.options.thin_lto.* { .thinlto_bitcode } else { .native_object },
+                if emit_bitcode { .thinlto_bitcode } else { .native_object },
                 false,
             )
     }
@@ -351,8 +369,11 @@ where
 
         return error DriverErr.CompilationFailed;
     }
-    let thin = effective_thin_lto(req, opts);
-    build.options.thin_lto = thin;
+    let lto_mode = effective_lto_mode(req, opts);
+    let thin = lto_mode == .thin;
+    let full_lto = lto_mode == .full;
+    build.options.lto_mode = lto_mode;
+    build.options.thin_lto = thin or full_lto;
     let (link_cpu, _) = build.resolved_llvm_target()!;
     let bytes = build.objects<fc>(id)!;
     timings.analysis_boundary("link");
@@ -369,6 +390,7 @@ where
                 .cache_dir = cache.as_str(),
                 .opt_level = opts.opt_level,
                 .target_cpu = link_cpu.as_str(),
+                .full_lto = full_lto,
             );
     }
 
@@ -385,6 +407,7 @@ where
             .cache_dir = cache.as_str(),
             .opt_level = opts.opt_level,
             .target_cpu = link_cpu.as_str(),
+            .full_lto = full_lto,
         )!;
     0i32
 }
@@ -406,16 +429,31 @@ test debug_subprograms_use_source_map_coordinates {
 
 test native_cpu_resolution_and_default_thin_lto_policy {
     let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/error.fl" }
+    -- Default options target the native host CPU (matching Stage-0) without requiring `--cpu native`.
     var opts = SessionOptions.default_options();
     opts.backend = .llvm;
     opts.opt_level = 3u8;
-    opts.target_cpu = .native_cpu;
     opts.no_cache = true;
 
     let resolved = native_attrs.resolve_cpu(opts);
     std.panic.assert(resolved.native_cpu_requested);
     let (llvm_cpu, _) = native_attrs.llvm_target_features_for(resolved);
     std.panic.assert_eq(llvm_cpu, "native");
+
+    -- Explicit `--cpu baseline` stays portable generic, and cross-targets never leak host CPU.
+    var baseline_opts = opts;
+    baseline_opts.target_cpu = .baseline;
+    let baseline_resolved = native_attrs.resolve_cpu(baseline_opts);
+    std.panic.assert(not baseline_resolved.native_cpu_requested);
+    let (baseline_cpu, _) = native_attrs.llvm_target_features_for(baseline_resolved);
+    std.panic.assert_eq(baseline_cpu, "");
+
+    var cross_opts = opts;
+    cross_opts.target = luna_base.TargetSpec.aarch64_apple_darwin();
+    let cross_resolved = native_attrs.resolve_cpu(cross_opts);
+    std.panic.assert(not cross_resolved.native_cpu_requested);
+    let (cross_cpu, _) = native_attrs.llvm_target_features_for(cross_resolved);
+    std.panic.assert(cross_cpu != "native");
 
     var driver = engine.DriverEngine.new(opts);
     let dump = driver.execute_semantic(.dump_cmd(.llvm), req).unwrap();
@@ -428,22 +466,41 @@ test native_cpu_resolution_and_default_thin_lto_policy {
         std.panic.assert(ir.contains("\"target-features\"=\""));
     }
 
+    -- Auto LTO policy on O0/O1/O3, gcc, and non-Linux targets.
     var o0 = opts;
     o0.opt_level = 0u8;
     o0.thin_lto = false;
-    std.panic.assert(not effective_thin_lto(req, o0));
+    o0.lto_mode = .auto_lto;
+    std.panic.assert(effective_lto_mode(req, o0) == .off);
     var o1 = o0;
     o1.opt_level = 1u8;
-    std.panic.assert(not effective_thin_lto(req, o1));
+    std.panic.assert(effective_lto_mode(req, o1) == .off);
     var o3 = o0;
     o3.opt_level = 3u8;
     if linker.supports_thin_lto(req, o3.target) {
-        std.panic.assert(effective_thin_lto(req, o3));
+        std.panic.assert(effective_lto_mode(req, o3) == .thin);
     }
     var gcc_req = req;
     gcc_req.linker = "gcc";
-    std.panic.assert(not effective_thin_lto(gcc_req, o3));
+    std.panic.assert(effective_lto_mode(gcc_req, o3) == .off);
     var darwin = o3;
     darwin.target = luna_base.TargetSpec.aarch64_apple_darwin();
-    std.panic.assert(not effective_thin_lto(req, darwin));
+    std.panic.assert(effective_lto_mode(req, darwin) == .off);
+
+    -- Explicit `--lto off` on -O3 is NEVER overridden back to ThinLTO.
+    var explicit_off = o3;
+    explicit_off.lto_mode = .off;
+    std.panic.assert(effective_lto_mode(req, explicit_off) == .off);
+    std.panic.assert(not effective_thin_lto(req, explicit_off));
+
+    -- Explicit `--lto thin` and `--lto full` are honored faithfully.
+    var explicit_thin = o0;
+    explicit_thin.lto_mode = .thin;
+    std.panic.assert(effective_lto_mode(req, explicit_thin) == .thin);
+    std.panic.assert(effective_thin_lto(req, explicit_thin));
+
+    var explicit_full = o3;
+    explicit_full.lto_mode = .full;
+    std.panic.assert(effective_lto_mode(req, explicit_full) == .full);
+    std.panic.assert(not effective_thin_lto(req, explicit_full));
 }
