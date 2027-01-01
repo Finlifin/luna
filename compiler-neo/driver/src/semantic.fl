@@ -2417,9 +2417,13 @@ fn process_request(
         }
     }
 
+    let cache_dir_owned = effective_cache_dir(req, opts).unwrap_or(String.new());
+    let cache_dir = cache_dir_owned.as_str();
+    let cache_req = artifact_request(req, cache_dir);
     let cache =
         not opts.no_cache
-            and not req.cache_dir.is_empty()
+            and not editor
+            and not cache_dir.is_empty()
             and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
     let checkable = not opts.no_cache and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
 
@@ -2473,9 +2477,9 @@ fn process_request(
         } else {
             null
         }
-        if cached_from(image.ref, req, project.key, cmd, .jobs = opts.jobs, .tier = tier)! is hot? do {
+        if cached_from(image.ref, cache_req, project.key, cmd, .jobs = opts.jobs, .tier = tier)! is hot? do {
             -- Validate any persisted `.flobs` build observations before accepting.
-            let obs_path = std.fmt.format("{}/{}.flobs", req.cache_dir, upstream_hex(project.key).as_str());
+            let obs_path = std.fmt.format("{}/{}.flobs", cache_dir, upstream_hex(project.key).as_str());
             var obs_valid = true;
             var loaded_obs = Vec<luna_elab.BuildObservation>.new();
             if std.fs.path_exists(obs_path.as_str()) {
@@ -2525,7 +2529,7 @@ fn process_request(
             -- history. An editor never serializes an adopted revision.
             if shared.begin_revision(req, project.ref, .checked, vfs) is old? do {
                 let epoch = shared.epochs.remove(old).unwrap();
-                if not cache or editor {
+                if req.cache_dir.is_empty() or not cache or editor {
                     resident
                         .adopt(
                             epoch,
@@ -2631,7 +2635,7 @@ fn process_request(
     let allow_upstream_mount =
         edit.warm_revisions == 0usize
             and not editor
-            and (state.is_none() or not req.cache_dir.is_empty() or native);
+            and not opts.no_cache;
     let overlay_sysroot_only =
         vfs.is_some()
             and allow_upstream_mount
@@ -2663,44 +2667,42 @@ fn process_request(
                 var mount_tier = tier;
                 var mount_dir = String.from_str(udir.as_str());
                 var mount_ro = false;
+                let has_extra_upstream =
+                    project.sysroot_count > 0usize and tier.upstream_count > project.sysroot_count;
                 if not has_upstream_pair(udir.as_str(), tier.key) {
-                    if
-                        project.sysroot_count > 0usize
-                            and tier.upstream_count > project.sysroot_count
-                            and has_upstream_pair(udir.as_str(), project.sysroot_key)
-                    {
-                        mount_tier = UpstreamTier {
-                            upstream_count: project.sysroot_count,
-                            key: project.sysroot_key,
+                    if not has_extra_upstream {
+                        if explicit_prebuilt is pdir? do {
+                            if prepared_tier(project.ref, tier, udir.as_str(), pdir.as_str()) is pt? do {
+                                mount_tier = pt;
+                                mount_dir = String.from_str(pdir.as_str());
+                                mount_ro = true;
+                            }
                         }
-                    } else {
-                    if explicit_prebuilt is pdir? do {
-                        if prepared_tier(project.ref, tier, udir.as_str(), pdir.as_str()) is pt? do {
-                            mount_tier = pt;
+                        if not mount_ro and not sys_dir.is_empty() {
+                            if prepared_tier(project.ref, tier, udir.as_str(), sys_dir.as_str()) is st? do {
+                                mount_tier = st;
+                                mount_dir = String.from_str(sys_dir.as_str());
+                                mount_ro = true;
+                            }
+                        }
+                        if
+                            not mount_ro
+                                and use_p13_stack
+                                and not req.cache_dir.is_empty()
+                                and project.sysroot_count != 0usize
+                        {
+                            let legacy_dir = default_flimg_cache_dir();
+                            if prepared_tier(project.ref, tier, udir.as_str(), legacy_dir.as_str()) is lt? do {
+                                mount_tier = lt;
+                                mount_dir = legacy_dir;
+                                mount_ro = true;
+                            }
+                        }
+                    } else if explicit_prebuilt is pdir? do {
+                        if has_upstream_pair(pdir.as_str(), tier.key) {
                             mount_dir = String.from_str(pdir.as_str());
                             mount_ro = true;
                         }
-                    }
-                    if not mount_ro and not sys_dir.is_empty() {
-                        if prepared_tier(project.ref, tier, udir.as_str(), sys_dir.as_str()) is st? do {
-                            mount_tier = st;
-                            mount_dir = String.from_str(sys_dir.as_str());
-                            mount_ro = true;
-                        }
-                    }
-                    if
-                        not mount_ro
-                            and use_p13_stack
-                            and not req.cache_dir.is_empty()
-                            and project.sysroot_count != 0usize
-                    {
-                        let legacy_dir = default_flimg_cache_dir();
-                        if prepared_tier(project.ref, tier, udir.as_str(), legacy_dir.as_str()) is lt? do {
-                            mount_tier = lt;
-                            mount_dir = legacy_dir;
-                            mount_ro = true;
-                        }
-                    }
                     }
                 }
                 let first_try = compile_mounted(
@@ -2782,8 +2784,8 @@ fn process_request(
                                 published_ro = true;
                             }
                         }
-                        if not published {
-                            published =
+                        if not published or has_extra_upstream {
+                            if
                                 publish_upstream_cache(
                                     project.ref,
                                     sources.ref,
@@ -2793,7 +2795,13 @@ fn process_request(
                                     tier,
                                     udir.as_str(),
                                     .cancel = cancel,
-                                );
+                                )
+                            {
+                                published = true;
+                                published_tier = tier;
+                                published_dir = String.from_str(udir.as_str());
+                                published_ro = false;
+                            }
                         }
                         prof.upstream_publish_us += timings.PhaseTimings.elapsed_us(t_upstream);
                         if published {
@@ -3233,14 +3241,19 @@ fn process_request(
         let _ = publish_cache_entry(
             fc.ref,
             project.primary,
-            req.cache_dir,
+            cache_dir,
             project.key,
             .jobs = opts.jobs.as(usize),
         )! {
-            _ => return error DriverErr.IoFailed,
+            _ => {
+                if not req.cache_dir.is_empty() {
+                    return error DriverErr.IoFailed;
+                }
+                luna_base.Digest256.ZERO
+            },
         }
         if not recorded_build_obs.is_empty() {
-            let obs_path = std.fmt.format("{}/{}.flobs", req.cache_dir, upstream_hex(project.key).as_str());
+            let obs_path = std.fmt.format("{}/{}.flobs", cache_dir, upstream_hex(project.key).as_str());
             let obs_bytes = luna_elab.encode_observations(recorded_build_obs.as_slice());
             native_pipeline_hydrate.publish_file_atomic(obs_path.as_str(), obs_bytes.as_slice(), false)! {
                 _ => {},

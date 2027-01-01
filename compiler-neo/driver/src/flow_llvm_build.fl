@@ -17,9 +17,9 @@ use luna_backend_llvm.{
     LlvmBackend,
     LlvmBackendErr,
 }
-use luna_base.{CompilerDiag, DeclId, DiagSpan, PackageId, SymId, diag_codes}
-use luna_fcu.Fcu;
-use luna_iir.{ArtifactKind, CodegenConfig}
+use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagSpan, Digest128, Digest256, PackageId, SymId, diag_codes}
+use luna_fcu.{Fcu, compiler_abi_hash}
+use luna_iir.{ArtifactKind, CodegenBackend, CodegenConfig}
 use luna_pipeline.AtomicCguSet;
 use luna_pool.TermId;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
@@ -28,12 +28,12 @@ use std.collections.HashMap;
 use std.prelude.*;
 use std.sync.{OnceLock, Send}
 
-const TARGET_NODES_PER_CGU: usize = 12_000usize;
 const MAX_CODE_CGUS: usize = 128usize;
 
 struct FlowProduct {
     bytes: Vec<u8> = Vec<u8>.new(),
     fault: ?LlvmBackendErr = null,
+    write_failed: bool = false,
 }
 
 unsafe impl Send for FlowProduct {}
@@ -44,6 +44,9 @@ struct FlowCompileBatch {
     rodata_view: *FlowRodataView,
     cfg: *CodegenConfig,
     slots: Vec<OnceLock<FlowProduct>>,
+    cache_dir: str,
+    backend_abi: Digest128,
+    compiler_abi: Digest128,
 }
 
 struct FlowCompileTask {
@@ -54,15 +57,180 @@ struct FlowCompileTask {
 -- All borrowed CGUs, FlowGraphs, rodata, and config outlive `ThreadPool.run_lpt`.
 unsafe impl Send for FlowCompileTask {}
 
+fn write_len_str(h: *Blake3Hasher, s: str) {
+    h.write_u64(s.len().as(u64));
+    h.write_str(s);
+}
+
+fn compute_flow_cgu_digest(
+    cgu: *FlowLlvmCgu,
+    rodata_view: *FlowRodataView,
+    cfg: *CodegenConfig,
+    backend_abi: Digest128,
+    compiler_abi: Digest128,
+) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.flow_llvm.cgu.v1");
+    let b_bytes = backend_abi.bytes;
+    h.write_bytes(b_bytes.as_slice());
+    let c_bytes = compiler_abi.bytes;
+    h.write_bytes(c_bytes.as_slice());
+
+    -- Target and codegen configuration affecting emitted object/bitcode bytes.
+    write_len_str(h.ref, cfg.target.arch.*'tag_name);
+    write_len_str(h.ref, cfg.target.os.*'tag_name);
+    write_len_str(h.ref, cfg.target.env.*'tag_name);
+    write_len_str(h.ref, cfg.target.object_format.*'tag_name);
+    write_len_str(h.ref, cfg.target.endian.*'tag_name);
+    h.write_u32(cfg.target.pointer_bits.*.as(u32));
+    write_len_str(h.ref, cfg.target_cpu.*);
+    write_len_str(h.ref, cfg.target_features.*);
+    h.write_u32(cfg.opt_level.*.as(u32));
+    h.write_u32(cfg.opt_size.*.as(u32));
+    write_len_str(h.ref, cfg.lto.*'tag_name);
+    write_len_str(h.ref, cfg.debug.*'tag_name);
+    h.write_u32(if cfg.separate_debug.* { 1u32 } else { 0u32 });
+    write_len_str(h.ref, cfg.artifact.*'tag_name);
+    h.write_u32(if cfg.include_runtime.* { 1u32 } else { 0u32 });
+    h.write_u32(if cfg.test_wrappers.* { 1u32 } else { 0u32 });
+    write_len_str(h.ref, cfg.build_mode.*);
+
+    -- CGU-level metadata and runtime/entry flags.
+    let strings = rodata_view.strings.*;
+    write_len_str(h.ref, cgu.name.as_str());
+    h.write_u32(if cgu.emit_rodata.* { 1u32 } else { 0u32 });
+    h.write_u32(if cgu.emit_cont_rt.* { 1u32 } else { 0u32 });
+    h.write_u32(if cgu.emit_evidence_lookup.* { 1u32 } else { 0u32 });
+    if cgu.entry_sym.* is esym? do {
+        h.write_u32(1u32);
+        write_len_str(h.ref, strings.get(esym).unwrap_or(""));
+        h.write_u32(if cgu.entry_returns_i32.* { 1u32 } else { 0u32 });
+    } else {
+        h.write_u32(0u32);
+    }
+
+    -- Lowered FlowIR units in this CGU.
+    let n_units = cgu.units.len();
+    h.write_u64(n_units.as(u64));
+    for i in 0usize..n_units {
+        let u = cgu.units[i];
+        write_len_str(h.ref, strings.get(u.sym.*).unwrap_or(""));
+        write_len_str(h.ref, u.inline_hint.*'tag_name);
+        h.write_u32(if u.is_cold.* { 1u32 } else { 0u32 });
+        h.write_u32(if u.is_weak.* { 1u32 } else { 0u32 });
+        h.write_u32(if u.is_entry.* { 1u32 } else { 0u32 });
+        h.write_u32(if u.takes_ctx.* { 1u32 } else { 0u32 });
+
+        let gd = u.graph.*.structural_digest().bytes;
+        h.write_bytes(gd.as_slice());
+
+        let imps = u.import_syms.*;
+        h.write_u64(imps.len().as(u64));
+        for ii in 0usize..imps.len() {
+            write_len_str(h.ref, strings.get(imps[ii].*).unwrap_or(""));
+        }
+
+        if u.unit.* is iu? do {
+            h.write_u32(1u32);
+            write_len_str(h.ref, iu.link_attrs.call_conv.*'tag_name);
+            h.write_u32(if iu.link_attrs.export_c.* { 1u32 } else { 0u32 });
+            h.write_u32(if iu.link_attrs.no_mangle.* { 1u32 } else { 0u32 });
+            h.write_u32(iu.return_ty.*.term().raw_u32());
+            let is_test = iu.link_attrs.is_test.*;
+            h.write_u32(if is_test { 1u32 } else { 0u32 });
+            if cfg.test_wrappers.* and is_test {
+                h.write_u32(iu.error_row.*.term().raw_u32());
+                let tsym = CodegenConfig.test_symbol(iu.key.decl.*);
+                write_len_str(h.ref, tsym.as_str());
+            }
+        } else {
+            h.write_u32(0u32);
+        }
+    }
+
+    -- RodataTable entries & section placements when this CGU emits rodata.
+    if cgu.emit_rodata.* {
+        let table = rodata_view.rodata.*;
+        let n_ro = table.entries.len();
+        h.write_u64(n_ro.as(u64));
+        for i in 0usize..n_ro {
+            let entry = table.entries[i];
+            write_len_str(h.ref, strings.get(entry.sym.*).unwrap_or(""));
+            let rd = entry.digest.*.bytes;
+            h.write_bytes(rd.as_slice());
+            h.write_u64(entry.bytes.len().as(u64));
+            h.write_u32(entry.align_bytes.*);
+            h.write_u32(if entry.is_mutable.* { 1u32 } else { 0u32 });
+            h.write_u64(entry.relocs.len().as(u64));
+            for ri in 0usize..entry.relocs.len() {
+                let r = entry.relocs[ri];
+                h.write_u32(r.byte_off.*);
+                write_len_str(h.ref, strings.get(r.target_sym.*).unwrap_or(""));
+            }
+            if rodata_view.placements.* is pmap? do {
+                if pmap.get(entry.sym.*) is pl? do {
+                    h.write_u32(1u32);
+                    h.write_u32(pl.alignment);
+                    if pl.section is sec_sym? do {
+                        h.write_u32(1u32);
+                        write_len_str(h.ref, strings.get(sec_sym).unwrap_or(""));
+                    } else {
+                        h.write_u32(0u32);
+                    }
+                } else {
+                    h.write_u32(0u32);
+                }
+            } else {
+                h.write_u32(0u32);
+            }
+        }
+    }
+
+    h.finish_256()
+}
+
+impl FlowCompileTask {
+    fn generate(*self) -> FlowProduct {
+        let view = self.batch.*;
+        let cgu = view.cgus.*[self.index.*];
+        let cache_enabled = not view.cache_dir.*.is_empty()
+            and (view.cfg.*.artifact.* == .native_object or view.cfg.*.artifact.* == .thinlto_bitcode);
+        var key = Digest256.ZERO;
+        var path = String.new();
+        if cache_enabled {
+            key =
+                compute_flow_cgu_digest(
+                    cgu,
+                    view.rodata_view.*,
+                    view.cfg.*,
+                    view.backend_abi.*,
+                    view.compiler_abi.*,
+                );
+            path = codegen_cache.location(view.cache_dir.*, key, view.cfg.*.artifact.*);
+            if codegen_cache.read(path.as_str(), key) is hit? do {
+                return FlowProduct { bytes: hit }
+            }
+        }
+
+        let bytes = view.host.*.compile_flow_cgu(cgu, view.rodata_view.*, view.cfg.*)! {
+            e => return FlowProduct { fault: e },
+        }
+        let failed = if not path.is_empty() {
+            codegen_cache.publish(path.as_str(), key, bytes.ref) match {
+                _! => false,
+                error _ => true,
+            }
+        } else {
+            false
+        }
+        FlowProduct { bytes: bytes, write_failed: failed }
+    }
+}
+
 impl Task for FlowCompileTask {
     fn run(self, worker: usize) -> Control {
         let _ = worker;
-        let view = self.batch;
-        let cgu = view.cgus.*[self.index];
-        let product = view.host.*.compile_flow_cgu(cgu, view.rodata_view.*, view.cfg.*) match {
-            bytes! => FlowProduct { bytes: bytes },
-            error e => FlowProduct { fault: e },
-        }
+        let product = self.ref.generate();
         let slots = self.batch.slots;
         let slot = slots[slots.len() - 1usize - self.index];
         slot.set(product)! {
@@ -111,6 +279,8 @@ fn compile_flow_cgus(
     rodata_view: *FlowRodataView,
     cfg: *CodegenConfig,
     jobs: u16,
+    cache_dir: str,
+    explicit_cache: bool,
 ) -> !DriverErr Vec<Vec<u8>> {
     let count = cgus.len();
     return error DriverErr.InvalidRequest while count == 0usize;
@@ -120,12 +290,17 @@ fn compile_flow_cgus(
         slots.push(OnceLock<FlowProduct>.new());
     }
 
+    let backend_abi = host.backend_abi_id();
+    let compiler_abi = compiler_abi_hash(cfg.target.*);
     var work = FlowCompileBatch {
         host: host,
         cgus: cgus,
         rodata_view: rodata_view,
         cfg: cfg,
         slots: slots,
+        cache_dir: cache_dir,
+        backend_abi: backend_abi,
+        compiler_abi: compiler_abi,
     }
     dispatch_flow_cgus(work.ref, workers)!;
 
@@ -139,6 +314,7 @@ fn compile_flow_cgus(
             fc.report(CompilerDiag.new(diag_codes.E8200, .error_sev, DiagSpan.unlocated(), message.as_str()));
             return error DriverErr.CompilationFailed;
         }
+        return error DriverErr.IoFailed while explicit_cache and product.write_failed;
         return error DriverErr.CompilationFailed while product.bytes.is_empty();
         outputs.push(product.bytes);
     }
@@ -146,9 +322,19 @@ fn compile_flow_cgus(
 }
 
 struct ModuleCluster {
+    key: u64,
+    owner_pkg: u32,
+    owner_module: u32,
     units: Vec<FlowLlvmUnit>,
-    total_nodes: usize,
     has_entry: bool,
+}
+
+fn stable_bucket(key: u64, cap: usize) -> usize {
+    var x = key;
+    x = builtin.math.bit_xor(x, x.wrapping_shr(30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64);
+    x = builtin.math.bit_xor(x, x.wrapping_shr(27u32)).wrapping_mul(0x94d049bb133111ebu64);
+    x = builtin.math.bit_xor(x, x.wrapping_shr(31u32));
+    (x % cap.as(u64)).as(usize)
 }
 
 fn owner_pkg_mod_for_decl(fc: *Fcu, decl: DeclId, fallback_pkg: u32, fallback_mod: u32) -> Tuple<u32, u32> {
@@ -253,13 +439,10 @@ fn partition_flow_cgus(
     var clusters = Vec<ModuleCluster>.new();
     var cluster_index = HashMap<u64, usize>.new();
     var decl_to_cluster = HashMap<DeclId, usize>.new();
-    var total_nodes = 0usize;
 
     for i in 0usize..session.lowered.len() {
         let is_entry = entry_lowered_idx == i;
         let flu = build_lowered_unit(fc, session, i, is_entry);
-        let nodes = flu.graph.*.node_count();
-        total_nodes += nodes;
         let key = cluster_key(flu.owner_pkg, flu.owner_module);
         let cidx = if cluster_index.get(key) is existing? do {
             existing
@@ -267,8 +450,10 @@ fn partition_flow_cgus(
             let idx = clusters.len();
             clusters.push(
                 ModuleCluster {
+                    key: key,
+                    owner_pkg: flu.owner_pkg,
+                    owner_module: flu.owner_module,
                     units: Vec<FlowLlvmUnit>.new(),
-                    total_nodes: 0usize,
                     has_entry: false,
                 },
             );
@@ -276,7 +461,6 @@ fn partition_flow_cgus(
             idx
         }
         clusters[cidx].units.push(flu);
-        clusters[cidx].total_nodes.* += nodes;
         if is_entry {
             clusters[cidx].has_entry.* = true;
         }
@@ -284,17 +468,19 @@ fn partition_flow_cgus(
         let _ = decl_to_cluster.insert(decl, cidx);
     }
 
-    -- LPT bin-packing of module clusters into balanced code CGUs (~12,000 nodes/CGU, max 128).
+    -- Deterministic CGU partitioning by stable `(owner_pkg, owner_module)` identity,
+    -- independent of mutable `node_count` so a 1-line edit never reshuffles untouched
+    -- modules or busts per-CGU / ThinLTO caches.
     var order = Vec<usize>.with_capacity(clusters.len());
     for i in 0usize..clusters.len() {
         order.push(i);
     }
-    -- Insertion sort descending by `total_nodes` (cluster count is small: <= module count).
+    -- Insertion sort ascending by stable `cluster.key`.
     for i in 1usize..order.len() {
         let cur = order.get(i).unwrap();
-        let cur_nodes = clusters[cur].total_nodes.*;
+        let cur_key = clusters[cur].key.*;
         var j = i;
-        while j > 0usize and clusters[order.get(j - 1usize).unwrap()].total_nodes.* < cur_nodes {
+        while j > 0usize and clusters[order.get(j - 1usize).unwrap()].key.* > cur_key {
             order.set(j, order.get(j - 1usize).unwrap());
             j -= 1usize;
         }
@@ -307,45 +493,79 @@ fn partition_flow_cgus(
     }
 
     if not clusters.is_empty() {
-        let desired = ((total_nodes + TARGET_NODES_PER_CGU - 1usize) / TARGET_NODES_PER_CGU).max(1usize);
-        let num_code_cgus = desired.min(clusters.len()).min(MAX_CODE_CGUS).max(1usize);
-        var loads = Vec<usize>.with_capacity(num_code_cgus);
-        for bi in 0usize..num_code_cgus {
-            loads.push(0usize);
-            cgus.push(
-                FlowLlvmCgu {
-                    name: std.fmt.format("luna_flow_cgu_{}", bi),
-                    units: Vec<FlowLlvmUnit>.new(),
-                    emit_rodata: false,
-                    emit_cont_rt: false,
-                    emit_evidence_lookup: false,
-                    entry_sym: null,
-                    entry_returns_i32: false,
-                },
-            );
-        }
-
         var entry_placed = false;
-        for oi in 0usize..order.len() {
-            let cidx = order.get(oi).unwrap();
-            var best = 0usize;
-            var best_load = loads.get(0usize).unwrap();
-            for bi in 1usize..num_code_cgus {
-                let load = loads.get(bi).unwrap();
-                if load < best_load {
-                    best = bi;
-                    best_load = load;
+        if clusters.len() <= MAX_CODE_CGUS {
+            for oi in 0usize..order.len() {
+                let cidx = order.get(oi).unwrap();
+                let cluster = clusters[cidx];
+                let cgu_idx = cgus.len();
+                cluster_to_cgu.set(cidx, cgu_idx);
+                cgus.push(
+                    FlowLlvmCgu {
+                        name: std.fmt.format("luna_flow_cgu_{}_{}", cluster.owner_pkg.*, cluster.owner_module.*),
+                        units: Vec<FlowLlvmUnit>.new(),
+                        emit_rodata: false,
+                        emit_cont_rt: false,
+                        emit_evidence_lookup: false,
+                        entry_sym: null,
+                        entry_returns_i32: false,
+                    },
+                );
+            }
+        } else {
+            var bucket_non_empty = Vec<bool>.with_capacity(MAX_CODE_CGUS);
+            var bucket_to_cgu = Vec<usize>.with_capacity(MAX_CODE_CGUS);
+            var cluster_bucket = Vec<usize>.with_capacity(clusters.len());
+            for _ in 0usize..MAX_CODE_CGUS {
+                bucket_non_empty.push(false);
+                bucket_to_cgu.push(0usize);
+            }
+            for _ in 0usize..clusters.len() {
+                cluster_bucket.push(0usize);
+            }
+            for oi in 0usize..order.len() {
+                let cidx = order.get(oi).unwrap();
+                let cluster = clusters[cidx];
+                let bi = stable_bucket(cluster.key.*, MAX_CODE_CGUS);
+                cluster_bucket.set(cidx, bi);
+                if not cluster.units.is_empty() {
+                    bucket_non_empty.set(bi, true);
                 }
             }
-            cluster_to_cgu.set(cidx, best);
+            for bi in 0usize..MAX_CODE_CGUS {
+                continue while not bucket_non_empty.get(bi).unwrap();
+                let cgu_idx = cgus.len();
+                bucket_to_cgu.set(bi, cgu_idx);
+                cgus.push(
+                    FlowLlvmCgu {
+                        name: std.fmt.format("luna_flow_bucket_{}", bi),
+                        units: Vec<FlowLlvmUnit>.new(),
+                        emit_rodata: false,
+                        emit_cont_rt: false,
+                        emit_evidence_lookup: false,
+                        entry_sym: null,
+                        entry_returns_i32: false,
+                    },
+                );
+            }
+            for oi in 0usize..order.len() {
+                let cidx = order.get(oi).unwrap();
+                let bi = cluster_bucket.get(cidx).unwrap();
+                continue while not bucket_non_empty.get(bi).unwrap();
+                cluster_to_cgu.set(cidx, bucket_to_cgu.get(bi).unwrap());
+            }
+        }
+
+        for oi in 0usize..order.len() {
+            let cidx = order.get(oi).unwrap();
+            let cgu_idx = cluster_to_cgu.get(cidx).unwrap();
             let cluster = clusters[cidx];
             for ui in 0usize..cluster.units.len() {
-                cgus[best].units.push(cluster.units[ui].*);
+                cgus[cgu_idx].units.push(cluster.units[ui].*);
             }
-            loads.set(best, best_load + cluster.total_nodes.*);
             if cluster.has_entry.* {
-                cgus[best].entry_sym.* = entry_sym;
-                cgus[best].entry_returns_i32.* = entry_returns_i32;
+                cgus[cgu_idx].entry_sym.* = entry_sym;
+                cgus[cgu_idx].entry_returns_i32.* = entry_returns_i32;
                 entry_placed = true;
             }
         }
@@ -447,12 +667,15 @@ fn build_products(
     cpu_owned: str,
     feat_str: str,
     .tests: Slice<DeclId> = Slice<DeclId>.empty(),
+    .cache_dir: str = "",
+    .no_cache: bool = false,
 ) -> !DriverErr Vec<Vec<u8>>
 where
     quote fc: *Fcu,
     requires separated(fc, bindings),
 {
-    let _ = req;
+    let effective_cache: str = if no_cache { "" } else { cache_dir }
+    let explicit_cache = not req.cache_dir.is_empty();
     let has_tests = not tests.is_empty();
     timings.analysis_boundary("flow_lower");
     var atom_set = AtomicCguSet.new();
@@ -539,5 +762,14 @@ where
     }
 
     timings.analysis_boundary("llvm_flow_codegen");
-    compile_flow_cgus(host, fc, cgus.ref, rodata_view.ref, cfg.ref, opts.jobs)
+    compile_flow_cgus(
+        host,
+        fc,
+        cgus.ref,
+        rodata_view.ref,
+        cfg.ref,
+        opts.jobs,
+        effective_cache,
+        explicit_cache,
+    )
 }

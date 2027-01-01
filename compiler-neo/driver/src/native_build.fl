@@ -192,6 +192,8 @@ impl Native {
                     cpu_owned.as_str(),
                     feat_str.as_str(),
                     .tests = tests,
+                    .cache_dir = self.cache.*,
+                    .no_cache = opts.no_cache,
                 );
         }
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
