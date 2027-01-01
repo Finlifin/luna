@@ -630,12 +630,12 @@ fn try_forward_frame_values(
                         let lo_ok =
                             lo.src.role == .imm32
                                 or (lo.src.role == .use_vreg
-                                    and lo.src.reg_class == .gpr64
+                                    and (lo.src.reg_class == .gpr64 or lo.src.reg_class == .vec128)
                                     and not lo.src.is_kill());
                         let hi_ok =
                             hi.src.role == .imm32
                                 or (hi.src.role == .use_vreg
-                                    and hi.src.reg_class == .gpr64
+                                    and (hi.src.reg_class == .gpr64 or hi.src.reg_class == .vec128)
                                     and not hi.src.is_kill());
                         if lo_ok and hi_ok {
                             let next_uses_flags = if pos + 1usize < range.end_usize() {
@@ -684,7 +684,9 @@ fn try_forward_frame_values(
                                 }
                                 combined_ok = true;
                             } else if lo.src.role == .use_vreg and hi.src.role == .imm32 and hi.src.payload == 0u32 {
-                                let zop = if zero_extended(func, lo.src, 4u32) {
+                                let zop = if lo.src.reg_class == .vec128 {
+                                    X86MachOp.vmovd_ry
+                                } else if zero_extended(func, lo.src, 4u32) {
                                     X86MachOp.mov_rr64
                                 } else {
                                     X86MachOp.mov_rr32
@@ -710,10 +712,15 @@ fn try_forward_frame_values(
                                         if func.try_new_vreg(RegClass.gpr64) is tmp_lo! and func.try_new_vreg(RegClass.gpr64) is tmp_hi! do {
                                             let pool_idx = func.imm64_pool.len().as(u32);
                                             func.imm64_pool.try_push(hi.src.payload.as(u64).wrapping_shl(32u32))!;
+                                            let lo_op = if lo.src.reg_class == .vec128 {
+                                                X86MachOp.vmovd_ry
+                                            } else {
+                                                X86MachOp.mov_rr32
+                                            }
                                             let r_lo =
                                                 func
                                                     .try_push_inst(
-                                                        X86MachOp.mov_rr32.code(),
+                                                        lo_op.code(),
                                                         [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
                                                             .as_slice(),
                                                     );
@@ -755,12 +762,17 @@ fn try_forward_frame_values(
                                         }
                                     } else if hi.src.role == .use_vreg {
                                         var cflags = MachInstFlags.empty();
-                                        cflags.is_copy = true;
+                                        let hi_op = if hi.src.reg_class == .vec128 {
+                                            X86MachOp.vmovd_ry
+                                        } else {
+                                            cflags.is_copy = true;
+                                            X86MachOp.mov_rr64
+                                        }
                                         if func.try_new_vreg(RegClass.gpr64) is tmp_hcp! do {
                                             let r_hcp =
                                                 func
                                                     .try_push_inst(
-                                                        X86MachOp.mov_rr64.code(),
+                                                        hi_op.code(),
                                                         [MachOperand.def_reg(tmp_hcp, RegClass.gpr64), hi.src]
                                                             .as_slice(),
                                                         .flags = cflags,
@@ -806,9 +818,14 @@ fn try_forward_frame_values(
                                                             .flags = rfl,
                                                         )
                                                 } else {
+                                                    let lo_op = if lo.src.reg_class == .vec128 {
+                                                        X86MachOp.vmovd_ry
+                                                    } else {
+                                                        X86MachOp.mov_rr32
+                                                    }
                                                     func
                                                         .try_push_inst(
-                                                            X86MachOp.mov_rr32.code(),
+                                                            lo_op.code(),
                                                             [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
                                                                 .as_slice(),
                                                         )

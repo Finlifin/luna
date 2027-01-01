@@ -630,7 +630,14 @@ where
                 continue;
             }
         }
-        let alignment = func.spill_slots.get(i).unwrap().align_bytes;
+        let slot_desc = func.spill_slots.get(i).unwrap();
+        let raw_alignment = slot_desc.align_bytes;
+        let alignment =
+            if target.rbp_is_allocable() and not policy.positive_offsets and slot_desc.kind == .spill {
+                raw_alignment.min(policy.stack_align_bytes)
+            } else {
+                raw_alignment
+            }
         if alignment > policy.stack_align_bytes {
             return error MachErr.UnsupportedTargetOp while builtin.math.bit_and(alignment, alignment - 1u32)
                 != 0u32;
@@ -678,7 +685,12 @@ where
         var desc = func.spill_slots.get(slot_i).unwrap();
 
         let sz = if desc.size_bytes == 0u32 { 8u32 } else { desc.size_bytes }
-        let al = if desc.align_bytes == 0u32 { 8u32 } else { desc.align_bytes }
+        let raw_al = if desc.align_bytes == 0u32 { 8u32 } else { desc.align_bytes }
+        let al = if target.rbp_is_allocable() and not policy.positive_offsets and desc.kind == .spill {
+            raw_al.min(policy.stack_align_bytes)
+        } else {
+            raw_al
+        }
 
         -- Check the actual displacement. Hot-slot repacking also consults
         -- every alias before it can move this owner.

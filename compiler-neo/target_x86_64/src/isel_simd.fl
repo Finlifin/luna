@@ -4691,6 +4691,12 @@ where use std.mem.alloc_binding
                         mem_chain,
                     )!;
             } else {
+                if width_b == 64u32 and not hot.flags.is_volatile {
+                    let zeroed = self.try_emit_local_zero64(graph, insts, ptr_v, vec_v, disp, mem_chain)!;
+                    if zeroed {
+                        return;
+                    }
+                }
                 let vec_r = self.try_get_cached_vec256(insts, vec_v, .width_bytes = width_b)!;
                 self.try_emit_simd_store_addr(insts, ptr_v, vec_r, disp, width_b, mode == 3u32, mem_chain)!;
             }

@@ -897,6 +897,16 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
         or has_non_noop_edit_at(func, index, b_id, jcc_pos, false)
         or has_non_noop_edit_at(func, index, b_id, jmp_pos, true);
 
+    -- Do not hoist a cold/loop-exit edge's copies (especially stack reloads) into
+    -- a hotter loop body where they would execute on every iteration.
+    let cur_meta = func.blocks.get(b_id.index()).unwrap();
+    let taken_meta = func.blocks.get(taken_bb.index()).unwrap();
+    let fall_meta = func.blocks.get(fall_bb.index()).unwrap();
+    let taken_is_colder =
+        taken_meta.loop_depth < cur_meta.loop_depth
+            or (taken_meta.is_cold and not cur_meta.is_cold);
+    return BranchPlan.ordinary while taken_is_colder and fall_meta.loop_depth >= cur_meta.loop_depth;
+
     var taken_dst_gpr = 0u16;
     var taken_dst_vec = 0u32;
     var taken_src_gpr = 0u16;
@@ -3055,13 +3065,7 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     for si in 0usize..func.spill_slots.len() {
         let slot = func.spill_slots.get(si).unwrap();
-        return false while slot.align_bytes > 16u32;
-    }
-    for vi in 0usize..func.vreg_count() {
-        let v = VReg.new(vi.as(u32)).unwrap();
-        if func.vreg_class(v) is cls? do {
-            return false while cls == .vec256 or cls == .vec512;
-        }
+        return false while slot.kind != .spill and slot.align_bytes > 16u32;
     }
     for ii in 0usize..func.inst_count() {
         let iid? = MachInstId.from_index(ii) else { continue; }

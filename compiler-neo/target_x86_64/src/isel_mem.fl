@@ -996,6 +996,80 @@ where use std.mem.alloc_binding
         }
     }
 
+    -- Avoid 64-byte ZMM zeroing stores to local stack slots (e.g. effect frames),
+    -- which trigger ~18-cycle partial Store-To-Load Forwarding stalls on Zen 4/5
+    -- when immediately followed by 4B/8B scalar field reads.
+    fn try_emit_local_zero64(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        ptr_v: FlowValId,
+        val_v: FlowValId,
+        extra_disp: i32,
+        mem_chain: u16,
+    ) -> ![AllocErr, X86CodegenErr] bool
+    where use std.mem.alloc_binding as { A = FA, alloc = fa }
+    {
+        return false while val_v.is_region_arg() or ptr_v.is_region_arg();
+        let vnid = FlowNodeId.from_index(val_v.slot_index()).unwrap();
+        return false while graph.op_of(vnid) != .simd_op;
+        let vpkt? = graph.decode_packet(vnid) else { return false; }
+        return false while graph.packet_aux(vpkt, 0usize) != 0u32;
+        let s0? = graph.packet_val_in(vpkt, 0usize) else { return false; }
+        return false while self.node_const_u64_of(s0) != 0u64;
+
+        let pnid = FlowNodeId.from_index(ptr_v.slot_index()).unwrap();
+        let pop = graph.op_of(pnid);
+        let is_local_slot = if pop == .stack_slot {
+            true
+        } else if pop == .ptr_field {
+            if graph.decode_packet(pnid) is ppkt? do {
+                if graph.packet_val_in(ppkt, 0usize) is bv? do {
+                    not bv.is_region_arg()
+                        and graph.op_of(FlowNodeId.from_index(bv.slot_index()).unwrap()) == .stack_slot
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        return false while not is_local_slot;
+        let ptr_slot = ptr_v.slot_index();
+        let (base_r, total_disp) = if self.ptr_field_base_of(ptr_v) is pb? do {
+            if checked_add_disp(self.node_ptr_field_disp.get(ptr_slot).unwrap(), extra_disp) is nd? do {
+                (pb, nd)
+            } else {
+                (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+            }
+        } else {
+            (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+        }
+        return false while checked_add_disp(total_disp, 56i32).is_none();
+        var vf = MachInstFlags.empty();
+        vf.has_mem_write = true;
+        for k in 0i32..8i32 {
+            let zid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_mi64.code(),
+                    [
+                        MachOperand.use_reg(base_r, RegClass.gpr64),
+                        MachOperand.imm_i32(0i32),
+                        MachOperand.imm_i32(total_disp + k * 8i32),
+                    ].as_slice(),
+                    .flags = vf,
+                    .mem_chain = mem_chain,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+        }
+        true
+    }
+
     fn try_lower_mem_store(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1080,6 +1154,16 @@ where use std.mem.alloc_binding
                             { (pb, nd) } else { (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp) }
                         } else {
                             (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+                        }
+                        -- Avoid 64-byte ZMM zeroing stores to local stack slots (e.g. effect frames),
+                        -- which trigger ~18-cycle partial Store-To-Load Forwarding stalls on Zen 4/5
+                        -- when immediately followed by 4B/8B scalar field reads.
+                        if width_hint == 64u32 and vcls == RegClass.vec512 and not hot.flags.is_volatile {
+                            let zeroed =
+                                self.try_emit_local_zero64(graph, insts, ptr_v, val_v, extra_disp, mem_chain)!;
+                            if zeroed {
+                                return;
+                            }
                         }
                         let vop = when {
                             width_hint == 64u32 => X86MachOp.vmovdqu8_mz,
