@@ -1307,3 +1307,172 @@ test public_call_capture_bits_ignore_sibling_certificate_publication_order {
         _ => {},
     }
 }
+
+test private_returned_view_projection_prunes_inherited_empty_default_and_keeps_override {
+    let target = TargetSpec.host_x86_64_linux();
+    var unit = Fcu.new(target);
+    let fc = unit.ref;
+    let pool = fc.pool;
+
+    let clone_name = fc.strings.intern("CloneLike").unwrap();
+    let view_name = fc.strings.intern("clone_view").unwrap();
+    let owned_name = fc.strings.intern("OwnedHandle").unwrap();
+    let borrowed_name = fc.strings.intern("BorrowedHandle").unwrap();
+
+    let clone_tr = fc.decls.add(.name = clone_name, .exported = true);
+    let clone_view = fc.decls.add(.name = view_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(clone_tr, [clone_view].as_slice()));
+    std.panic.assert(fc.decls.set_contract(clone_view, Slice<u32>.empty(), .proved_empty = true));
+
+    let owned_decl = fc.decls.add(.name = owned_name, .exported = true);
+    let owned_ty = pool.alloc_term(RawTermTag.nominal_nullary, owned_decl.raw_u32());
+    let ptr_owned = pool.alloc_term(RawTermTag.pointer, owned_ty.raw_u32());
+    std.panic.assert(fc.decls.set_fields(owned_decl, [TermId.ty_usize].as_slice()));
+
+    let borrowed_decl = fc.decls.add(.name = borrowed_name, .exported = true);
+    let borrowed_ty = pool.alloc_term(RawTermTag.nominal_nullary, borrowed_decl.raw_u32());
+    let ptr_borrowed = pool.alloc_term(RawTermTag.pointer, borrowed_ty.raw_u32());
+    std.panic.assert(fc.decls.set_fields(borrowed_decl, [ptr_owned].as_slice()));
+
+    -- `impl CloneLike for OwnedHandle` does NOT override `clone_view` (inherits empty default).
+    let impl_owned = fc.decls.add();
+    -- `impl CloneLike for BorrowedHandle` overrides `clone_view` to non-empty `self`.
+    let impl_borrowed = fc.decls.add();
+    let borrowed_view = fc.decls.add(.name = view_name);
+    std.panic.assert(fc.decls.set_associated(impl_borrowed, [borrowed_view].as_slice()));
+    var non_empty_words = Vec<u32>.new();
+    places.Fact {
+        action: .returned,
+        place: places.Place { root: .param, ordinal: 0u32 },
+    }
+        .encode(non_empty_words.ref);
+    std.panic.assert(fc.decls.set_contract(borrowed_view, non_empty_words.as_slice()));
+
+    var idx = luna_fcu.ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: impl_owned,
+                        trait_decl: clone_tr,
+                        subject: owned_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: impl_borrowed,
+                        trait_decl: clone_tr,
+                        subject: borrowed_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx.freeze();
+
+    -- Private generic helper certificate with `read(param 0)` in footprint
+    -- and projected `returned(param 0, clone_view)` in reachability.
+    let helper = fc.decls.add(.exported = false);
+    let helper_facts = [
+        places.Fact { action: .read, place: places.Place { root: .param, ordinal: 0u32 } },
+        places.Fact {
+            action: .returned,
+            place: places.Place { root: .param, ordinal: 0u32, projection: clone_view },
+        },
+    ];
+    var words = Vec<u32>.new();
+    var members = Vec<u32>.new();
+    var header = luna_fcu.FnVerificationSummary.new(
+        luna_pool.ErrorRowId.EMPTY,
+        luna_pool.EffectRowId.EMPTY,
+    );
+    header.contract_boundary = 0u8;
+    header.footprint =
+        pipeline.encoded_facts(words.ref, helper_facts.as_slice(), false, .members = members.ref).unwrap();
+    let footprint_facts = header.footprint.len_usize() / places.Fact.WIDTH;
+    header.reachability =
+        pipeline
+            .encoded_facts(
+                words.ref,
+                helper_facts.as_slice(),
+                true,
+                .members = members.ref,
+                .index_offset = footprint_facts,
+            )
+            .unwrap();
+    let sealed = header.seal(pool, words.as_slice()).unwrap();
+    let rec = luna_fcu.VerificationRecord {
+        decl: helper,
+        summary: sealed,
+        words: words.as_slice(),
+        effect_members: members.as_slice(),
+    }
+    std.panic.assert(fc.decls.publish_verified(pool, [rec].as_slice()));
+
+    -- Positive: `pub fn ok_caller(x: *OwnedHandle) -> OwnedHandle { helper(x) }`
+    let ok_caller = fc.decls.add(.exported = true);
+    let ok_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [owned_ty.raw_u32(), 1u32, ptr_owned.raw_u32(), 0u32].as_slice(),
+            );
+    std.panic.assert(fc.decls.set_signature(ok_caller, TypeId.from_term(pool, ok_sig).unwrap()));
+    var ok_b = BodyIrBuilder.new(ok_caller);
+    let ok_p = ok_b.push_local(param(TypeRef.pure_core(ptr_owned))).unwrap();
+    let ok_r = ok_b.local_read(ok_p).unwrap();
+    let ok_f = ok_b.push_expr(RawOp.function, helper.raw_u32().as(u64), TypeRef.pure_core(owned_ty));
+    let ok_c = ok_b.call(ok_f, [ok_r].as_slice(), TypeRef.pure_core(owned_ty)).unwrap();
+    let ok_body = ok_b.finish(ok_c).unwrap();
+
+    -- Negative: `pub fn bad_caller(x: *BorrowedHandle) -> BorrowedHandle { helper(x) }`
+    let bad_caller = fc.decls.add(.exported = true);
+    let bad_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [borrowed_ty.raw_u32(), 1u32, ptr_borrowed.raw_u32(), 0u32].as_slice(),
+            );
+    std.panic.assert(fc.decls.set_signature(bad_caller, TypeId.from_term(pool, bad_sig).unwrap()));
+    var bad_b = BodyIrBuilder.new(bad_caller);
+    let bad_p = bad_b.push_local(param(TypeRef.pure_core(ptr_borrowed))).unwrap();
+    let bad_r = bad_b.local_read(bad_p).unwrap();
+    let bad_f = bad_b.push_expr(RawOp.function, helper.raw_u32().as(u64), TypeRef.pure_core(borrowed_ty));
+    let bad_c = bad_b.call(bad_f, [bad_r].as_slice(), TypeRef.pure_core(borrowed_ty)).unwrap();
+    let bad_body = bad_b.finish(bad_c).unwrap();
+
+    var local_oracle = oracle.Oracle {}
+    let reloaded = local_oracle.ref.resolve(fc, ok_caller, helper).unwrap();
+    var saw_projected_return = false;
+    for i in 0usize..reloaded.facts.len() {
+        let f = reloaded.facts.get(i).unwrap();
+        if f.action == .returned and f.place.projection == clone_view {
+            saw_projected_return = true;
+        }
+    }
+    std.panic.assert(saw_projected_return);
+
+    var pt = PerThread<fc>.new(0u16);
+    var overlay = ImplOverlay.new();
+    let _ = verify_fn_unit(pt.ref, ok_caller, ok_body.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("inherited empty default clone_view should prune returned borrow"),
+    }! {
+        _ => std.panic.panic("ok_caller should succeed"),
+    };
+
+    let bad_res = verify_fn_unit(pt.ref, bad_caller, bad_body.ref, overlay.ref)# {
+        emit_diag(_) => {},
+    };
+    std.panic.assert(bad_res matches error VerifyErr.UndeclaredReachability(_));
+}

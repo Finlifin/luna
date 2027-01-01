@@ -50,7 +50,9 @@ fn prepare(
     .assumptions: ?*BodyAssumptions = null,
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     var sig = Signature.read(fc, body.owner.*)!;
-    specialize_return_views(pt, body, overlay, sig.ref)!;
+    let active_overlay = if assumptions is scope? do { scope.overlay } else { overlay }
+    let active_ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
+    specialize_return_views(pt, body, active_overlay, sig.ref, .ptc = active_ptc)!;
     let graph = build_cfg(body, .pool = fc.pool)!;
     let comptime_proof = comptime_purity.check(fc, overlay, body, graph.ref, sig.ref)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
@@ -77,9 +79,16 @@ fn prepare(
             or body.flags.*.has_async_effect
             or flow_slots.non_direct_row(fc, sig.effects);
     affine_cleanup.plan_root_cleanup(fc, body, sig.effects, cleanup.ref, has_non_direct);
-    var views = select_empty_views(pt, body, overlay)!;
-    select_drop_empty_views(pt, body, overlay, cleanup.sites.as_slice(), views.ref)!;
-    select_drop_empty_views(pt, body, overlay, cleanup.drop_calls.sites.as_slice(), views.ref)!;
+    var views = select_empty_views(pt, body, active_overlay, .ptc = active_ptc)!;
+    select_drop_empty_views(pt, body, active_overlay, cleanup.sites.as_slice(), views.ref, .ptc = active_ptc)!;
+    select_drop_empty_views(
+        pt,
+        body,
+        active_overlay,
+        cleanup.drop_calls.sites.as_slice(),
+        views.ref,
+        .ptc = active_ptc,
+    )!;
     let clone_trait = overlay.lookup(.resource(.clone));
     let drop_trait = overlay.lookup(.resource(.drop));
     LocalEvidence {
@@ -162,6 +171,7 @@ fn encoded_facts(
     facts: Slice<Fact>,
     reach: bool,
     .members: ?*Vec<u32> = null,
+    .index_offset: usize = 0usize,
 ) -> !VerifyErr ExtraSlice {
     let start = out.len();
     for i in 0usize..facts.len() {
@@ -170,7 +180,7 @@ fn encoded_facts(
             var emitted_place = false;
             var emitted_target = false;
             if members is projections? do {
-                let index = ((out.len() - start) / Fact.WIDTH).as(u32);
+                let index = (index_offset + (out.len() - start) / Fact.WIDTH).as(u32);
                 if item.action.supports_place_projection() {
                     if item.place.projection is member? do {
                         projections.push(index);
@@ -467,7 +477,9 @@ fn publish(
     var words = Vec<u32>.new();
     var projections = Vec<u32>.new();
     header.footprint = encoded_facts(words.ref, facts, false, .members = projections.ref)!;
-    header.reachability = encoded_facts(words.ref, facts, true)!;
+    let footprint_facts = header.footprint.len_usize() / Fact.WIDTH;
+    header.reachability =
+        encoded_facts(words.ref, facts, true, .members = projections.ref, .index_offset = footprint_facts)!;
 
     let unknown_escape = f.has_dynamic_call or f.conservative_fallback or effectful or has_ptr_addr;
     var parameters =
@@ -978,9 +990,11 @@ fn view_override(
     iface: DeclId,
     member: DeclId,
     .trait_args: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr ?DeclId where quote fc: *Fcu {
     var inf = luna_pool.InferenceArena.new();
-    var solver = luna_resolution.PtcSolver.new();
+    var fresh = luna_resolution.PtcSolver.new();
+    let solver = if ptc is existing? do { existing } else { fresh.ref }
     let choice =
         luna_resolution
             .select_trait_impl(
@@ -991,7 +1005,7 @@ fn view_override(
                 .runtime_phase,
                 overlay,
                 inf.ref,
-                solver.ref,
+                solver,
             );
     let .selected(witness) = choice else { return null; }
     let owner = witness.kind match {
@@ -1008,7 +1022,8 @@ fn view_override(
         continue while conformance.member_for(fc, owner, iface, candidate)! != member;
         return candidate;
     }
-    null
+    -- Concrete impls that do not override `member` inherit the trait's default body.
+    member
 }
 
 fn empty_override(
@@ -1018,8 +1033,9 @@ fn empty_override(
     iface: DeclId,
     member: DeclId,
     .trait_args: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr bool where quote fc: *Fcu {
-    let candidate? = view_override(pt, overlay, subject, iface, member, .trait_args = trait_args)! else {
+    let candidate? = view_override(pt, overlay, subject, iface, member, .trait_args = trait_args, .ptc = ptc)! else {
         return false;
     }
     let paths_opt = fc.forwarded_views(candidate)! {
@@ -1064,6 +1080,7 @@ fn specialize_return_views_into(
     overlay: *ImplOverlay,
     returns: *Vec<Place>,
     sig: *Signature,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr void where quote fc: *Fcu {
     var idx = 0usize;
     while idx < returns.len() and idx < 256usize {
@@ -1101,6 +1118,7 @@ fn specialize_return_views_into(
                 iface,
                 member,
                 .trait_args = args.as_slice(),
+                .ptc = ptc,
             )! else {
                 break;
             }
@@ -1135,11 +1153,12 @@ fn specialize_return_views(
     body: *BodyIr,
     overlay: *ImplOverlay,
     sig: *Signature,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr void where quote fc: *Fcu {
-    specialize_return_views_into(pt, body, overlay, sig.returns, sig)!;
+    specialize_return_views_into(pt, body, overlay, sig.returns, sig, .ptc = ptc)!;
     if (conformance.requirement(fc, body.owner.*)!) is required? do {
         var iface = Signature.read(fc, required, .implementation = body.owner.*)!;
-        specialize_return_views_into(pt, body, overlay, iface.returns.ref, sig)!;
+        specialize_return_views_into(pt, body, overlay, iface.returns.ref, sig, .ptc = ptc)!;
     }
 }
 
@@ -1435,6 +1454,27 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
     null
 }
 
+fn pointer_subject_with_env(fc: *Fcu, ty: luna_pool.TypeRef) -> ?luna_pool.TypeRef {
+    var carrier = memory_flow.argument_carrier(fc.pool, ty.core)! {
+        _ => return null,
+    }
+    if fc.pool.tag_of(carrier) == luna_pool.RawTermTag.lift_op {
+        let lifted = TermId.from_raw(fc.pool.data_of(carrier))?;
+        carrier = memory_flow.argument_carrier(fc.pool, lifted)! {
+            _ => return null,
+        }
+    }
+    return null while fc.pool.tag_of(carrier) != luna_pool.RawTermTag.pointer;
+    let inner = TermId.from_raw(fc.pool.data_of(carrier))?;
+    if ty.env.is_empty() {
+        return luna_pool.TypeRef.pure_core(inner);
+    }
+    fc
+        .pool
+        .try_instantiate(luna_pool.TypeRef.with_env(inner, ty.env), Slice<luna_pool.TypeRef>.empty())
+        .unwrap()
+}
+
 fn pointer_subject(fc: *Fcu, ty: TermId) -> ?luna_pool.TypeRef {
     var carrier = memory_flow.argument_carrier(fc.pool, ty)! {
         _ => return null,
@@ -1587,7 +1627,7 @@ fn site_receiver_subject(
             if k < site.environments.len_usize() {
                 let actual = extra_expr(body, site.environments, k)!;
                 let ty? = body.ty_of(actual) else { return null; }
-                return pointer_subject(fc, ty.core);
+                return pointer_subject_with_env(fc, ty);
             }
             if site.witness is wi? do {
                 if wi.index() < body.witnesses_slice().len() {
@@ -1606,7 +1646,7 @@ fn site_receiver_subject(
             let actual = site.argument(body, slot)!;
             let ty? = body.ty_of(actual) else { return null; }
             if place.depth == 0u32 {
-                return pointer_subject(fc, ty.core);
+                return pointer_subject_with_env(fc, ty);
             }
             let receiver? = signatures.project_place_type(fc, ty, place) else { return null; }
             signatures.pointer_subject_ref(fc, receiver)
@@ -1653,8 +1693,9 @@ fn check_empty_view_fact(
     member: DeclId,
     iface: DeclId,
     out: *EmptyViews,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr void where quote fc: *Fcu {
-    return while not (fact.action matches .read or .write or .kill or .connect);
+    return while not (fact.action matches .read or .write or .kill or .connect or .returned);
     return while fact.place.depth != 0u32 and fact.place.root != .param;
     var receiver = fact.place;
     receiver.projection = member;
@@ -1665,7 +1706,7 @@ fn check_empty_view_fact(
         let applied? = site.interface_instance(fc.pool, body, term, false)! else { return; }
         return while not append_interface_args(pt, iface, applied, args.ref)!;
     }
-    if (empty_override(pt, overlay, subject, iface, member, .trait_args = args.as_slice())!) {
+    if (empty_override(pt, overlay, subject, iface, member, .trait_args = args.as_slice(), .ptc = ptc)!) {
         out.add(id, receiver, member);
     }
 }
@@ -1676,6 +1717,7 @@ fn refresh_empty_views(
     overlay: *ImplOverlay,
     oracle: *Oracle,
     out: *EmptyViews,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr void where quote fc: *Fcu {
     return while oracle.source().indices.is_empty();
     for i in 0usize..body.expr_count() {
@@ -1695,7 +1737,7 @@ fn refresh_empty_views(
             let fact = draft.facts.get(j).ok_or(VerifyErr.CfgMalformed)!;
             let member? = fact.place.projection else { continue; }
             let iface? = owning_trait(fc, member) else { continue; }
-            check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;
+            check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out, .ptc = ptc)!;
         }
     }
 }
@@ -1708,6 +1750,7 @@ fn select_private_empty_views(
     site: calls.Call,
     callee: DeclId,
     out: *EmptyViews,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr bool where quote fc: *Fcu {
     let cert = fc.certificate(callee)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -1717,13 +1760,22 @@ fn select_private_empty_views(
     return false while boundary(fc, callee) and s.contract_boundary != 0u8;
     return true while value.effect_members.is_empty();
     let physical = s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    let reachability = s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!;
     var draft = oracle.Draft.seed();
-    draft.decode(physical, .views = value.effect_members.ref)!;
+    var view_cursor = 0usize;
+    draft.decode(physical, .views = value.effect_members.ref, .view_cursor = view_cursor.ref)!;
+    draft.decode(
+        reachability,
+        .views = value.effect_members.ref,
+        .index_offset = physical.len() / Fact.WIDTH,
+        .view_cursor = view_cursor.ref,
+    )!;
+    return error VerifyErr.CfgMalformed while view_cursor != value.effect_members.len();
     for j in 0usize..draft.facts.len() {
         let fact = draft.facts.get(j).unwrap();
         let member? = fact.place.projection else { continue; }
         let iface? = owning_trait(fc, member) else { continue; }
-        check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;
+        check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out, .ptc = ptc)!;
     }
     true
 }
@@ -1739,6 +1791,7 @@ fn select_effect(
     site: calls.Call,
     fact: Fact,
     out: *EmptyViews,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr void where quote fc: *Fcu {
     return while not (fact.place.root matches .param or .impl_quote or .env_param)
         or (fact.place.root != .param and fact.place.depth != 0u32)
@@ -1761,6 +1814,7 @@ fn select_effect(
         iface,
         member,
         .trait_args = args.as_slice(),
+        .ptc = ptc,
     )! else {
         return;
     }
@@ -1799,6 +1853,7 @@ fn select_empty_views(
     pt: *PerThread<fc>,
     body: *BodyIr,
     overlay: *ImplOverlay,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr EmptyViews where quote fc: *Fcu {
     var result = EmptyViews {}
     for i in 0usize..body.expr_count() {
@@ -1828,7 +1883,7 @@ fn select_empty_views(
                 and (oracle.published_scope(fc, body.owner.*, callee)!);
 
         let handled_private = if use_private_cert {
-            select_private_empty_views(pt, body, overlay, id, site, callee, result.ref)!
+            select_private_empty_views(pt, body, overlay, id, site, callee, result.ref, .ptc = ptc)!
         } else {
             false
         }
@@ -1841,12 +1896,12 @@ fn select_empty_views(
             for j in 0usize..draft.facts.len() {
                 let fact = draft.facts.get(j).unwrap();
                 if fact.action == .trait_effect {
-                    select_effect(pt, body, overlay, id, site, fact, result.ref)!;
+                    select_effect(pt, body, overlay, id, site, fact, result.ref, .ptc = ptc)!;
                     continue;
                 }
                 let member? = fact.place.projection else { continue; }
                 let iface? = owning_trait(fc, member) else { continue; }
-                check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, result.ref)!;
+                check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, result.ref, .ptc = ptc)!;
             }
         }
     }
@@ -1897,6 +1952,7 @@ fn select_drop_empty_views(
     overlay: *ImplOverlay,
     sites: Slice<CleanupSite>,
     out: *EmptyViews,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr void where quote fc: *Fcu {
     let records = body.witnesses_slice();
     for i in 0usize..sites.len() {
@@ -1940,7 +1996,7 @@ fn select_drop_empty_views(
                 let applied = drop_effects.drop_application(fc.pool, body, w, term)!;
                 continue while not append_interface_args(pt, iface, applied, args.ref)!;
             }
-            if (empty_override(pt, overlay, subject, iface, member, .trait_args = args.as_slice())!) {
+            if (empty_override(pt, overlay, subject, iface, member, .trait_args = args.as_slice(), .ptc = ptc)!) {
                 out.add_drop(wi, env, receiver, member);
             }
         }

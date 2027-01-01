@@ -457,6 +457,7 @@ impl Action {
             or .kill
             or .move
             or .connect
+            or .returned
             or .separated
             or .sub_view
             or .capability;

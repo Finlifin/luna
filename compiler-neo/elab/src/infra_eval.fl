@@ -134,7 +134,8 @@ fn publish_result(
     var materialized_generated = returned_idx.is_none();
     for i in 0usize..staged_len {
         var def = snapshot[first + i].*;
-        continue while def.key.kind != .structure;
+        continue while not (def.key.kind
+            matches .structure or .new_type or .enumeration or .union_def or .trait_def);
         let is_target = returned_idx == i;
         if not local_map.is_empty() {
             if def.packet is packet? do {
@@ -142,31 +143,42 @@ fn publish_result(
                 snapshot.set(first + i, def);
             }
         }
-        let descriptor? = def.structure(fc.pool) else {
-            return error ElabErr.FreezeFailed while is_target;
-            continue;
-        }
-        var offsets = Vec<u64>.new();
-        let layout = if descriptor.alignment == 0u32 {
-            null
-        } else {
-            infra_reflect
-                .aligned_layout(fc, descriptor.fields.as_slice(), descriptor.alignment, offsets.ref)
-                .ok_or(ElabErr.FreezeFailed)!
-        }
-
         let single = [def];
-        let materialized =
-            fc
-                .decls
-                .publish_structure(
-                    fc.pool,
-                    single.as_slice(),
-                    0usize,
-                    .layout = layout,
-                    .offsets = offsets,
-                )
-                .ok_or(ElabErr.FreezeFailed)!;
+        let materialized = def.key.kind match {
+            .structure => {
+                let descriptor? = def.structure(fc.pool) else {
+                    return error ElabErr.FreezeFailed while is_target;
+                    continue;
+                }
+                var offsets = Vec<u64>.new();
+                let layout = if descriptor.alignment == 0u32 {
+                    null
+                } else {
+                    infra_reflect
+                        .aligned_layout(fc, descriptor.fields.as_slice(), descriptor.alignment, offsets.ref)
+                        .ok_or(ElabErr.FreezeFailed)!
+                }
+                fc
+                    .decls
+                    .publish_structure(
+                        fc.pool,
+                        single.as_slice(),
+                        0usize,
+                        .layout = layout,
+                        .offsets = offsets,
+                    )
+                    .ok_or(ElabErr.FreezeFailed)!
+            },
+            .new_type =>
+                fc.decls.publish_newtype(fc.pool, single.as_slice(), 0usize).ok_or(ElabErr.FreezeFailed)!,
+            .enumeration =>
+                fc.decls.publish_enumeration(fc.pool, single.as_slice(), 0usize).ok_or(ElabErr.FreezeFailed)!,
+            .union_def =>
+                fc.decls.publish_union(fc.pool, single.as_slice(), 0usize).ok_or(ElabErr.FreezeFailed)!,
+            .trait_def =>
+                fc.decls.publish_trait(fc.pool, single.as_slice(), 0usize).ok_or(ElabErr.FreezeFailed)!,
+            _ => continue,
+        }
         local_map.push((i.as(u32), materialized));
         if is_target {
             value = materialized;
@@ -175,12 +187,13 @@ fn publish_result(
     }
     return error ElabErr.FreezeFailed while not materialized_generated;
     if not local_map.is_empty() {
-        if returned_idx.is_none() and fc.pool.sort(value) == .ty {
+        if returned_idx.is_none() {
             value = synth_methods.remap_staged(fc.pool, value, local_map.as_slice(), 0u32)!;
         }
         for i in 0usize..staged_len {
             var def = snapshot[first + i].*;
-            continue while def.key.kind == .structure;
+            continue while def.key.kind
+                matches .structure or .new_type or .enumeration or .union_def or .trait_def;
             if def.packet is packet? do {
                 def.packet = synth_methods.remap_staged(fc.pool, packet, local_map.as_slice(), 0u32)!;
                 snapshot.set(first + i, def);

@@ -16558,3 +16558,243 @@ test verify_parity_group3_callback_io_effect_and_soundness_negatives {
         std.panic.assert(res matches error VerifyErr.FootprintExceeded(_));
     };
 }
+
+test private_call_summary_does_not_self_invalidate_fresh_return_views {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let cache_decl = fc.decls.add(.exported = true);
+    let cache_ty = pool.alloc_term(RawTermTag.nominal_nullary, cache_decl.raw_u32());
+    std.panic.assert(fc.decls.set_fields(cache_decl, [ptr_u32.core, ptr_u32.core].as_slice()));
+    let ptr_cache = ptr_of(fc, cache_ty);
+
+    let p0 = Place { root: .param, ordinal: 0u32 }
+    let p1 = Place { root: .param, ordinal: 1u32 }
+    let self_nodes = p0.project(0u32, site).unwrap();
+    let self_nodes_buf = self_nodes.pointee(site).unwrap();
+    let self_index = p0.project(1u32, site).unwrap();
+    let self_index_buf = self_index.pointee(site).unwrap();
+
+    -- 1. Positive (`s3_fifo.fl:132` `evict_main` -> `self.evict` shape):
+    --    Private verified helper with projected view return `self.nodes[buf]` and
+    --    sibling projected kill `self.index[buf]` must not self-invalidate its return.
+    let buf_view_a = fc.decls.add(.exported = true);
+    let buf_view_b = fc.decls.add(.exported = true);
+    var ret_nodes_view = self_nodes;
+    ret_nodes_view.projection = buf_view_a;
+    var kill_index_view = self_index;
+    kill_index_view.projection = buf_view_b;
+
+    let evict_sig = make_fn_sig_exact(fc, [ptr_cache.core].as_slice(), ptr_u32.core);
+    let evict_fn = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(evict_fn, TypeId.from_term(pool, evict_sig).unwrap()));
+    var evict_sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    evict_sum.contract_boundary = 0u8;
+    var evict_fp = Vec<u32>.new();
+    Fact { action: .write, place: self_nodes }.encode(evict_fp.ref);
+    Fact { action: .write, place: self_index }.encode(evict_fp.ref);
+    Fact { action: .kill, place: kill_index_view }.encode(evict_fp.ref);
+    Fact { action: .kill, place: ret_nodes_view }.encode(evict_fp.ref);
+    var evict_reach = Vec<u32>.new();
+    Fact { action: .returned, place: ret_nodes_view }.encode(evict_reach.ref);
+    var evict_extra = Vec<u32>.new();
+    evict_extra.extend_from_slice(evict_fp.as_slice());
+    evict_sum.footprint = ExtraSlice.new(0u32, evict_fp.len().as(u32)).unwrap();
+    evict_extra.extend_from_slice(evict_reach.as_slice());
+    evict_sum.reachability = ExtraSlice.new(evict_fp.len().as(u32), evict_reach.len().as(u32)).unwrap();
+    var evict_views = Vec<u32>.new();
+    evict_views.push(2u32);
+    evict_views.push(buf_view_b.raw_u32());
+    evict_views.push(3u32);
+    evict_views.push(buf_view_a.raw_u32());
+    evict_views.push(4u32);
+    evict_views.push(buf_view_a.raw_u32());
+    var evict_out = VerifyOutput {
+        summary: evict_sum,
+        effect_members: evict_views,
+        extra_words: evict_extra,
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, evict_fn, evict_out.ref);
+
+    do {
+        let caller = fc.decls.add(.exported = false);
+        var b = BodyIrBuilder.new(caller);
+        let c = b.push_local(param_meta(ptr_cache)).unwrap();
+        let rc = b.local_read(c).unwrap();
+        let fref = b.push_expr(RawOp.function, evict_fn.raw_u32().as(u64), ty(evict_sig));
+        let call = b.call(fref, [rc].as_slice(), ptr_u32).unwrap();
+        let deref = b.push_expr(RawOp.read_ptr, call.raw_u32().as(u64), ty(TermId.ty_u32));
+        let body = b.finish(deref).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res1 = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        res1 match {
+            error _ => std.panic.panic("case1_evict_positive_failed"),
+            _ => {},
+        }
+    };
+
+    -- 2. Negative control A: a PRIOR view created BEFORE `self.evict(...)` MUST STILL fail `UseAfterKill`.
+    do {
+        let caller = fc.decls.add(.exported = false);
+        var b = BodyIrBuilder.new(caller);
+        let c = b.push_local(param_meta(ptr_cache)).unwrap();
+        let old_l = b.push_local(local_meta(ptr_u32)).unwrap();
+        let rc1 = b.local_read(c).unwrap();
+        let f1 = b.push_expr(RawOp.function, evict_fn.raw_u32().as(u64), ty(evict_sig));
+        let call1 = b.call(f1, [rc1].as_slice(), ptr_u32).unwrap();
+        let bind_old = b.push_expr(RawOp.let_op, pack2(old_l.raw_u32(), call1.raw_u32()), ty(TermId.ty_void));
+        let rc2 = b.local_read(c).unwrap();
+        let f2 = b.push_expr(RawOp.function, evict_fn.raw_u32().as(u64), ty(evict_sig));
+        let call2 = b.call(f2, [rc2].as_slice(), ptr_u32).unwrap();
+        let r_old = b.local_read(old_l).unwrap();
+        let deref = b.push_expr(RawOp.read_ptr, r_old.raw_u32().as(u64), ty(TermId.ty_u32));
+        let root = b.block([bind_old, call2].as_slice(), deref, ty(TermId.ty_u32)).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.UseAfterKill(_) => {},
+            _ => std.panic.panic("case2_evict_prior_view_must_fail"),
+        }
+    };
+
+    -- 3. Positive (`lru.fl:96` `put_internal_raw` -> `replace_value` shape):
+    --    Private verified helper returning both `p0.0.*` and `p1.*` (open `K` param)
+    --    while killing `p0.0.*` must not self-invalidate the returned `key` view.
+    let open_k = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let p1_deref = p1.pointee(site).unwrap();
+    let rep_sig = make_fn_sig_exact(fc, [ptr_cache.core, open_k].as_slice(), open_k);
+    let rep_fn = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(rep_fn, TypeId.from_term(pool, rep_sig).unwrap()));
+    var rep_sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    rep_sum.contract_boundary = 0u8;
+    var rep_fp = Vec<u32>.new();
+    Fact { action: .write, place: self_nodes }.encode(rep_fp.ref);
+    Fact { action: .kill, place: self_nodes_buf }.encode(rep_fp.ref);
+    var rep_reach = Vec<u32>.new();
+    Fact { action: .returned, place: self_nodes_buf }.encode(rep_reach.ref);
+    Fact { action: .returned, place: p1_deref }.encode(rep_reach.ref);
+    var rep_extra = Vec<u32>.new();
+    rep_extra.extend_from_slice(rep_fp.as_slice());
+    rep_sum.footprint = ExtraSlice.new(0u32, rep_fp.len().as(u32)).unwrap();
+    rep_extra.extend_from_slice(rep_reach.as_slice());
+    rep_sum.reachability = ExtraSlice.new(rep_fp.len().as(u32), rep_reach.len().as(u32)).unwrap();
+    var rep_out = VerifyOutput {
+        summary: rep_sum,
+        effect_members: Vec<u32>.new(),
+        extra_words: rep_extra,
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, rep_fn, rep_out.ref);
+
+    do {
+        let caller = fc.decls.add(.exported = false);
+        var b = BodyIrBuilder.new(caller);
+        let c = b.push_local(param_meta(ptr_cache)).unwrap();
+        let k = b.push_local(param_meta(ty(open_k))).unwrap();
+        let rc = b.local_read(c).unwrap();
+        let rk = b.local_read(k).unwrap();
+        let fref = b.push_expr(RawOp.function, rep_fn.raw_u32().as(u64), ty(rep_sig));
+        let call = b.call(fref, [rc, rk].as_slice(), ty(open_k)).unwrap();
+        let body = b.finish(call).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res3 = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        res3 match {
+            error _ => std.panic.panic("case3_replace_value_positive_failed"),
+            _ => {},
+        }
+    };
+
+    -- 4. Negative control B (`bad_fn(x: *u32, v: *Cache) -> *u32 { kill(v.0.*); x }`):
+    --    Cross-formal bare depth-0 pointer return with concrete pointer params MUST STILL fail `UseAfterKill`.
+    let bad_sig = make_fn_sig_exact(fc, [ptr_u32.core, ptr_cache.core].as_slice(), ptr_u32.core);
+    let bad_fn = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(bad_fn, TypeId.from_term(pool, bad_sig).unwrap()));
+    var bad_sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    bad_sum.contract_boundary = 0u8;
+    var bad_fp = Vec<u32>.new();
+    let p1_f0 = p1.project(0u32, site).unwrap();
+    let p1_f0_buf = p1_f0.pointee(site).unwrap();
+    Fact { action: .write, place: p1_f0 }.encode(bad_fp.ref);
+    Fact { action: .kill, place: p1_f0_buf }.encode(bad_fp.ref);
+    var bad_reach = Vec<u32>.new();
+    Fact { action: .returned, place: p0 }.encode(bad_reach.ref);
+    var bad_extra = Vec<u32>.new();
+    bad_extra.extend_from_slice(bad_fp.as_slice());
+    bad_sum.footprint = ExtraSlice.new(0u32, bad_fp.len().as(u32)).unwrap();
+    bad_extra.extend_from_slice(bad_reach.as_slice());
+    bad_sum.reachability = ExtraSlice.new(bad_fp.len().as(u32), bad_reach.len().as(u32)).unwrap();
+    var bad_out = VerifyOutput {
+        summary: bad_sum,
+        effect_members: Vec<u32>.new(),
+        extra_words: bad_extra,
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, bad_fn, bad_out.ref);
+
+    do {
+        let caller = fc.decls.add(.exported = false);
+        var b = BodyIrBuilder.new(caller);
+        let p = b.push_local(param_meta(ptr_u32)).unwrap();
+        let c = b.push_local(param_meta(ptr_cache)).unwrap();
+        let rp = b.local_read(p).unwrap();
+        let rc = b.local_read(c).unwrap();
+        let fref = b.push_expr(RawOp.function, bad_fn.raw_u32().as(u64), ty(bad_sig));
+        let call = b.call(fref, [rp, rc].as_slice(), ptr_u32).unwrap();
+        let deref = b.push_expr(RawOp.read_ptr, call.raw_u32().as(u64), ty(TermId.ty_u32));
+        let body = b.finish(deref).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.UseAfterKill(_) => {},
+            _ => std.panic.panic("case4_bad_fn_cross_formal_must_fail"),
+        }
+    };
+
+    -- 5. Negative control C (bare depth-0 self-kill `write(p0) + kill(p0) + returned(p0)`):
+    --    MUST STILL fail `UseAfterKill`.
+    let free_sig = make_fn_sig_exact(fc, [ptr_u32.core].as_slice(), ptr_u32.core);
+    let free_fn = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(free_fn, TypeId.from_term(pool, free_sig).unwrap()));
+    var free_sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    free_sum.contract_boundary = 0u8;
+    var free_fp = Vec<u32>.new();
+    Fact { action: .write, place: p0 }.encode(free_fp.ref);
+    Fact { action: .kill, place: p0 }.encode(free_fp.ref);
+    var free_reach = Vec<u32>.new();
+    Fact { action: .returned, place: p0 }.encode(free_reach.ref);
+    var free_extra = Vec<u32>.new();
+    free_extra.extend_from_slice(free_fp.as_slice());
+    free_sum.footprint = ExtraSlice.new(0u32, free_fp.len().as(u32)).unwrap();
+    free_extra.extend_from_slice(free_reach.as_slice());
+    free_sum.reachability = ExtraSlice.new(free_fp.len().as(u32), free_reach.len().as(u32)).unwrap();
+    var free_out = VerifyOutput {
+        summary: free_sum,
+        effect_members: Vec<u32>.new(),
+        extra_words: free_extra,
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, free_fn, free_out.ref);
+
+    do {
+        let caller = fc.decls.add(.exported = false);
+        var b = BodyIrBuilder.new(caller);
+        let p = b.push_local(param_meta(ptr_u32)).unwrap();
+        let rp = b.local_read(p).unwrap();
+        let fref = b.push_expr(RawOp.function, free_fn.raw_u32().as(u64), ty(free_sig));
+        let call = b.call(fref, [rp].as_slice(), ptr_u32).unwrap();
+        let deref = b.push_expr(RawOp.read_ptr, call.raw_u32().as(u64), ty(TermId.ty_u32));
+        let body = b.finish(deref).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.UseAfterKill(_) => {},
+            _ => std.panic.panic("case5_free_fn_self_kill_must_fail"),
+        }
+    };
+}

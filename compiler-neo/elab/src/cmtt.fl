@@ -517,6 +517,16 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         ty(t)
     }
 
+    fn is_error_gradual_result(*self, t: TypeRef) -> bool {
+        let base = self.value_operand(t).unwrap_or(t);
+        fc.pool.tag_of(base.core) == RawTermTag.error_qualified
+            and self.operand_type(base) == ty(TermId.ty_any)
+    }
+
+    fn is_gradual_result(*self, t: TypeRef) -> bool {
+        t == ty(TermId.ty_any) or self.is_error_gradual_result(t)
+    }
+
     fn port_name(*self, t: TermId, i: usize) -> !ElabErr SymId {
         let word? = fc.pool.extra_word(t, 2usize + i * 2usize) else { return error ElabErr.InvalidType; }
         SymId.new(word).ok_or(ElabErr.InvalidType)
@@ -815,9 +825,15 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             BodyOperand.pat(p)
         } else {
-            -- A gradual result describes the code container. The fragment
-            -- still needs an independently inferred runtime type.
-            let gradual = target == ty(TermId.ty_any);
+            -- A gradual result describes the code container (bare `Any` or
+            -- error-qualified `!E Any`). The fragment still needs an
+            -- independently inferred concrete runtime type.
+            let error_gradual = if target is t? do {
+                self.is_error_gradual_result(t)
+            } else {
+                false
+            }
+            let gradual = target == ty(TermId.ty_any) or error_gradual;
             let checked = self.check(source, if gradual { null } else { target })!;
             -- A returned reachability path is in the callee's namespace.
             -- The code interface describes the operand, while the original
@@ -835,11 +851,24 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if gradual {
                 let actual = self.value_type(value);
                 let _ = self.runtime_port(actual.core)!;
+                let deferred = reflection_projections.deferred(self.unit.*.body.body, value);
 
-                -- Only a checked splice dependency can postpone this test.
-                -- copy_fragment validates its inserted result in the destination.
-                return error ElabErr.InvalidType while actual.core == TermId.ty_any
-                    and not reflection_projections.deferred(self.unit.*.body.body, value);
+                if error_gradual {
+                    let actual_base = self.value_operand(actual).ok_or(ElabErr.InvalidType)!;
+                    if fc.pool.tag_of(actual_base.core) == RawTermTag.error_qualified {
+                        self.accepts_row(target, actual_base)!;
+                        let payload = self.operand_type(actual_base).ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidType while payload.core == TermId.ty_any
+                            and not deferred;
+                    } else {
+                        return error ElabErr.InvalidType while actual_base.core == TermId.ty_any
+                            and not deferred;
+                    }
+                } else {
+                    -- Only a checked splice dependency can postpone this test.
+                    -- copy_fragment validates its inserted result in the destination.
+                    return error ElabErr.InvalidType while actual.core == TermId.ty_any and not deferred;
+                }
             }
 
             if want is expected? do {
@@ -999,7 +1028,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.local(ports[i].local.*));
         }
         var result = inferred.unwrap_or(self.runtime_port(self.signature_term(t.core, 0usize)!)!);
-        if self.checking_inline.* and result == ty(TermId.ty_any) {
+        if self.checking_inline.* and self.is_gradual_result(result) {
             result = self.observed_result(code).unwrap_or(result);
         }
         self.packet(n, RawOp.splice_expr, .expr(code), words.as_slice(), result)
@@ -1824,6 +1853,42 @@ test comptime_any_code_joins_value_as_and_inherited_quote_context {
         .panic
         .assert(
             expr_tests.program(bad_generic, diag.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test error_qualified_gradual_quotes_preserve_concrete_result_and_check_rows {
+    var diag = 0u16;
+    let ok =
+        "pub typealias Any = .Any'builtin; "
+        "error ParseErr { Bad, } "
+        "fn run_peg(input: str) -> !ParseErr void { return error ParseErr.Bad while false; } "
+        "comptime fn build() -> <input: str |- !ParseErr Any> { "
+        "    let code: <input: str |- !ParseErr Any> = '(run_peg(input)); "
+        "    code "
+        "} "
+        "fn main(s: str) -> !ParseErr void { ~[input = s]<build()> }";
+    let body = expr_tests.program(ok, diag.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("error-qualified gradual quote failed {} {}", diag, err'tag_name),
+    }
+    std.panic.assert_eq(diag, 0u16);
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+
+    diag = 0u16;
+    let bad_row =
+        "pub typealias Any = .Any'builtin; "
+        "error ParseErr { Bad, } "
+        "error OtherErr { Oops, } "
+        "fn run_other(input: str) -> !OtherErr void { return error OtherErr.Oops while false; } "
+        "comptime fn build() -> <input: str |- !ParseErr Any> { "
+        "    let code: <input: str |- !ParseErr Any> = '(run_other(input)); "
+        "    code "
+        "}";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_row, diag.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 }

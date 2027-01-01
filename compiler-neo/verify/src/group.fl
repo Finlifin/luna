@@ -144,8 +144,9 @@ impl Member {
             return;
         }
         let proof? = self.proof else { return error VerifyErr.CfgMalformed; }
-        refresh_empty_views(pt, body, overlay, oracle, proof.empty_views)!;
+        let active_overlay = if self.facts.* is scope? do { scope.overlay } else { overlay }
         let ptc: ?*luna_resolution.PtcSolver = if self.facts.* is scope? do { scope.ptc } else { null }
+        refresh_empty_views(pt, body, active_overlay, oracle, proof.empty_views, .ptc = ptc)!;
         var pending = callbacks.CallbackChecks.new();
         let checks = if step == .seal and defer_checks { pending.ref } else { null }
         let result =

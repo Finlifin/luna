@@ -683,8 +683,22 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 -- checking the actual origins at the return site.
                 let source = self.operand_type(actual).ok_or(ElabErr.InvalidType)!;
                 let value = self.value_operand(source).ok_or(ElabErr.InvalidType)!;
-                return error ElabErr.TypeMismatch while self.value_operand(child) != value
-                    and value.core != TermId.ty_noreturn;
+                let expected_child = self.value_operand(child);
+                if expected_child == ty(TermId.ty_any) {
+                    if self.phase() == .runtime_phase and (self.needs_transfer(value)!) {
+                        return error self
+                            .reject(
+                                .InvalidType,
+                                luna_base.diag_codes.E2237,
+                                "cannot erase a Linear value into Any",
+                            );
+                    }
+                    return error ElabErr.InvalidType while self.phase() == .comptime_phase
+                        and value.has_runtime_env();
+                } else {
+                    return error ElabErr.TypeMismatch while expected_child != value
+                        and value.core != TermId.ty_noreturn;
+                }
 
                 return self.emit(n, RawOp.error_convert, pack_sub(2u8, e.raw_u32()), target);
             }

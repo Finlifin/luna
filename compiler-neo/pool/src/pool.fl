@@ -1037,6 +1037,40 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         }
     }
 
+    fn error_row_subset(*self, actual: TermId, expected: TermId) -> bool {
+        let alen = self.extra_len(actual);
+        let elen = self.extra_len(expected);
+        for i in 2usize..alen {
+            let aw = self.extra_word(actual, i).unwrap_or(0u32);
+            var found = false;
+            for j in 2usize..elen {
+                if self.extra_word(expected, j).unwrap_or(0u32) == aw {
+                    found = true;
+                    break;
+                }
+            }
+            return false while not found;
+        }
+        true
+    }
+
+    fn code_result_assignable(*self, actual: TermId, expected: TermId) -> bool {
+        return true while actual == expected;
+        return true while expected == TermId.ty_any;
+        if
+            self.tag_of(expected) == RawTermTag.error_qualified
+                and self.extra_word(expected, 0usize) == TermId.ty_any.raw_u32()
+        {
+            -- Bare `Any` carries no error-row guarantee and cannot satisfy `!E Any`.
+            return false while actual == TermId.ty_any;
+            if self.tag_of(actual) == RawTermTag.error_qualified {
+                return self.error_row_subset(actual, expected);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn code_expr_assignable(*self, actual: TermId, expected: TermId) -> bool {
         return true while actual == expected;
         return false while self.tag_of(actual) != RawTermTag.contextual_code
@@ -1045,8 +1079,14 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
         let n = self.extra_len(actual);
         return false while n != self.extra_len(expected)
             or self.code_port_count(actual) != self.code_port_count(expected);
-        for i in 0usize..n {
-            continue while i == 1usize;
+        let actual_res? = TermId.from_raw(self.extra_word(actual, 0usize).unwrap_or(0u32)) else {
+            return false;
+        }
+        let expected_res? = TermId.from_raw(self.extra_word(expected, 0usize).unwrap_or(0u32)) else {
+            return false;
+        }
+        return false while not self.code_result_assignable(actual_res, expected_res);
+        for i in 2usize..n {
             return false while self.extra_word(actual, i) != self.extra_word(expected, i);
         }
         true
@@ -1058,12 +1098,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn code_capture_accepts(*self, actual: TermId, expected: TermId) -> bool {
         return false while self.tag_of(actual) != RawTermTag.contextual_code
             or self.tag_of(expected) != RawTermTag.contextual_code;
-        return true while self.code_expr_assignable(actual, expected);
-        self.extra_len(expected) == 2usize
-            and self.extra_word(expected, 0usize) == TermId.ty_any.raw_u32()
-            and self.extra_word(expected, 1usize) == 0u32
-            and self.extra_len(actual) == 2usize
-            and self.extra_word(actual, 1usize) == 0u32
+        self.code_expr_assignable(actual, expected)
     }
 
     pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId
@@ -1164,4 +1199,80 @@ test local_slab_rolls_across_16k_chunks_and_high_virtual_offsets {
             .ref
             .try_intern(RawTermTag.nominal_nullary, 999999u32, Slice<u32>.empty(), .local = exhausted.ref);
     std.panic.assert(full matches error AllocErr.OutOfMemory);
+}
+
+test code_expr_assignable_handles_error_qualified_gradual_any {
+    var pool = SemanticPool.new();
+    let sym = luna_base.SymId.new(7u32).unwrap();
+    let err_a = pool.ref.alloc_term(RawTermTag.nominal_nullary, 100u32);
+    let err_b = pool.ref.alloc_term(RawTermTag.nominal_nullary, 101u32);
+    let err_c = pool.ref.alloc_term(RawTermTag.nominal_nullary, 102u32);
+
+    let err_a_void = pool.ref.error_result(TermId.ty_void, [err_a].as_slice());
+    let err_a_any = pool.ref.error_result(TermId.ty_any, [err_a].as_slice());
+    let err_ab_any = pool.ref.error_result(TermId.ty_any, [err_a, err_b].as_slice());
+    let err_c_void = pool.ref.error_result(TermId.ty_void, [err_c].as_slice());
+
+    let code_err_a_void =
+        pool
+            .ref
+            .intern(
+                RawTermTag.contextual_code,
+                0u32,
+                [err_a_void.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_str.raw_u32()].as_slice(),
+            );
+    let code_err_a_any =
+        pool
+            .ref
+            .intern(
+                RawTermTag.contextual_code,
+                0u32,
+                [err_a_any.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_str.raw_u32()].as_slice(),
+            );
+    let code_err_ab_any =
+        pool
+            .ref
+            .intern(
+                RawTermTag.contextual_code,
+                0u32,
+                [err_ab_any.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_str.raw_u32()].as_slice(),
+            );
+    let code_err_c_void =
+        pool
+            .ref
+            .intern(
+                RawTermTag.contextual_code,
+                0u32,
+                [err_c_void.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_str.raw_u32()].as_slice(),
+            );
+    let code_void =
+        pool
+            .ref
+            .intern(
+                RawTermTag.contextual_code,
+                0u32,
+                [TermId.ty_void.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_str.raw_u32()].as_slice(),
+            );
+    let code_any =
+        pool
+            .ref
+            .intern(
+                RawTermTag.contextual_code,
+                0u32,
+                [TermId.ty_any.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_str.raw_u32()].as_slice(),
+            );
+
+    -- `!E T` assigns to `!E Any`, `![E, E2] Any`, and bare `Any`; plain `T` assigns to `!E Any`.
+    std.panic.assert(pool.ref.code_expr_assignable(code_err_a_void, code_err_a_any));
+    std.panic.assert(pool.ref.code_expr_assignable(code_err_a_void, code_err_ab_any));
+    std.panic.assert(pool.ref.code_expr_assignable(code_err_a_any, code_err_ab_any));
+    std.panic.assert(pool.ref.code_expr_assignable(code_void, code_err_a_any));
+    std.panic.assert(pool.ref.code_expr_assignable(code_err_a_void, code_any));
+    std.panic.assert(pool.ref.code_expr_assignable(code_err_a_any, code_any));
+
+    -- Disjoint error row, bare `Any` -> `!E Any`, and `!E Any` -> `!E T` are rejected.
+    std.panic.assert(not pool.ref.code_expr_assignable(code_err_c_void, code_err_a_any));
+    std.panic.assert(not pool.ref.code_expr_assignable(code_any, code_err_a_any));
+    std.panic.assert(not pool.ref.code_expr_assignable(code_err_a_any, code_err_a_void));
+    std.panic.assert(not pool.ref.code_expr_assignable(code_err_ab_any, code_err_a_any));
 }

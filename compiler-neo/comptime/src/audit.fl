@@ -68,17 +68,28 @@ impl Boundary<A, alloc> where use std.mem.alloc_binding {
         }
     }
 
-    fn inspect(*self, v: ComptimeVal, depth: usize) -> !ComptimeErr void {
+    fn inspect(
+        *self,
+        v: ComptimeVal,
+        depth: usize,
+        .predecessors: ?reflection.Predecessors = null,
+    ) -> !ComptimeErr void {
         return error ComptimeErr.EscapingReference while depth > 512usize;
         if v.as_term_id() is term? do {
-            return self.term(term, 0usize);
+            return self.term(term, 0usize, .predecessors = predecessors);
+        }
+
+        if v.as_abstract_param() is site? do {
+            let active? = predecessors else { return error ComptimeErr.EscapingReference; }
+            return error ComptimeErr.EscapingReference while not active.contains(site)
+                or site >= 0x8000_0000u32;
+            return;
         }
 
         return error ComptimeErr.EscapingReference while v.as_slot_ref().is_some()
-            or v.as_code().is_some()
-            or v.as_abstract_param().is_some();
+            or v.as_code().is_some();
         if v.null_type() is ty? do {
-            self.term(ty, 0usize)!;
+            self.term(ty, 0usize, .predecessors = predecessors)!;
             return error ComptimeErr.InvalidValue while self.pool.*.tag_of(ty) != RawTermTag.optional;
         }
 
@@ -99,7 +110,7 @@ impl Boundary<A, alloc> where use std.mem.alloc_binding {
                     TermId
                         .from_raw(self.arena.*.data.get(r.words + r.count + j).unwrap())
                         .ok_or(ComptimeErr.InvalidValue)!;
-                self.term(domain, 0usize)!;
+                self.term(domain, 0usize, .predecessors = predecessors)!;
                 return error ComptimeErr.InvalidValue while self.pool.*.sort(domain) != .ty;
             }
         }
@@ -107,18 +118,18 @@ impl Boundary<A, alloc> where use std.mem.alloc_binding {
         return error ComptimeErr.InvalidValue while (r.kind == ArenaObjKind.OPTIONAL
             or r.kind == ArenaObjKind.ERROR_RESULT)
             and r.count != 1usize;
-        self.term(r.ty, 0usize)!;
+        self.term(r.ty, 0usize, .predecessors = predecessors)!;
 
         if r.kind == ArenaObjKind.ERROR_RESULT and r.aux != u32.MAX {
             let tag? = TermId.from_raw(r.aux) else { return error ComptimeErr.InvalidValue; }
-            self.term(tag, 0usize)!;
+            self.term(tag, 0usize, .predecessors = predecessors)!;
         }
 
         for j in 0usize..r.count {
             let child? = self.arena.*.fields.get(r.fields + j).unwrap() else {
                 return error ComptimeErr.EscapingReference;
             }
-            self.inspect(child, depth + 1usize)!;
+            self.inspect(child, depth + 1usize, .predecessors = predecessors)!;
         }
 
         let _ = self.valid.try_insert(v)! {
@@ -126,10 +137,26 @@ impl Boundary<A, alloc> where use std.mem.alloc_binding {
         }
     }
 
-    fn freeze(*self, value: ComptimeVal, ty: TermId, depth: usize) -> !ComptimeErr TermId {
+    fn freeze(
+        *self,
+        value: ComptimeVal,
+        ty: TermId,
+        depth: usize,
+        .predecessors: ?reflection.Predecessors = null,
+    ) -> !ComptimeErr TermId {
         return error ComptimeErr.EscapingReference while depth > 512usize;
         if value.as_term_id() is term? do {
             return self.arena.*.checked(self.pool.*, term);
+        }
+
+        if value.as_abstract_param() is site? do {
+            let active? = predecessors else { return error ComptimeErr.EscapingReference; }
+            return error ComptimeErr.EscapingReference while not active.contains(site)
+                or site >= 0x8000_0000u32;
+            return self
+                .pool
+                .*
+                .alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.local.*);
         }
 
         if value.as_bool() is b? do {
@@ -180,7 +207,7 @@ impl Boundary<A, alloc> where use std.mem.alloc_binding {
                 or obj.ty == TermId.ty_any
                 or self.pool.*.sort(obj.ty) != .ty;
             let child = self.arena.*.field(value, 0usize)!;
-            let frozen = self.freeze(child, obj.ty, depth + 1usize)!;
+            let frozen = self.freeze(child, obj.ty, depth + 1usize, .predecessors = predecessors)!;
             let fields = [TermId.ty_any.raw_u32(), 0u32, 2u32, obj.ty.raw_u32(), frozen.raw_u32()];
             return self
                 .pool
@@ -260,7 +287,7 @@ impl Boundary<A, alloc> where use std.mem.alloc_binding {
                 child.null_type().unwrap_or(TermId.ty_any)
             }
 
-            let frozen = self.freeze(child, field_ty, depth + 1usize)!;
+            let frozen = self.freeze(child, field_ty, depth + 1usize, .predecessors = predecessors)!;
             words.push(frozen.raw_u32());
         }
 

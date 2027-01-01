@@ -186,13 +186,16 @@ impl Draft {
         words: Slice<u32>,
         .spec_projection: bool = false,
         .views: ?*Vec<u32> = null,
+        .index_offset: usize = 0usize,
+        .view_cursor: ?*usize = null,
     ) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
         var decoded = Vec<Fact>.with_capacity(words.len() / Fact.WIDTH);
         var required = Vec<callbacks.Requirement>.new();
-        var at = 0usize;
+        var at = if view_cursor is cursor? do { cursor.* } else { 0usize }
         let width = spec_projection.select(3usize, 2usize);
         for i in 0usize..words.len() / Fact.WIDTH {
+            let expected_idx = (index_offset + i).as(u32);
             let (base_fact, place_marked, target_marked) =
                 Fact.decode_with_projection_markers(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
             var fact = base_fact;
@@ -203,7 +206,7 @@ impl Draft {
                 let list? = views else { return error VerifyErr.CfgMalformed; }
                 if place_marked {
                     return error VerifyErr.CfgMalformed while at + width > list.len()
-                        or list.get(at) != i.as(u32);
+                        or list.get(at) != expected_idx;
                     let raw = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                     fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
                     at += width;
@@ -217,7 +220,7 @@ impl Draft {
                 }
                 if target_marked {
                     return error VerifyErr.CfgMalformed while at + width > list.len()
-                        or list.get(at) != i.as(u32);
+                        or list.get(at) != expected_idx;
                     let other = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                     fact.target.projection = DeclId.new(other).ok_or(VerifyErr.CfgMalformed)!;
                     at += width;
@@ -230,7 +233,7 @@ impl Draft {
                     }
                 }
             } else if views is list? do {
-                if list.get(at) == i.as(u32) {
+                if list.get(at) == expected_idx {
                     return error VerifyErr.CfgMalformed while at + width > list.len();
                     let raw = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                     fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
@@ -242,7 +245,7 @@ impl Draft {
                             luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
                         at += width;
                     }
-                    if fact.action.supports_target_projection() and list.get(at) == i.as(u32) {
+                    if fact.action.supports_target_projection() and list.get(at) == expected_idx {
                         return error VerifyErr.CfgMalformed while at + width > list.len();
                         let other = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                         fact.target.projection = DeclId.new(other).ok_or(VerifyErr.CfgMalformed)!;
@@ -277,7 +280,9 @@ impl Draft {
             continue while spec_projection and fact.action == .returned;
             decoded.push(fact);
         }
-        if views is list? do {
+        if view_cursor is cursor? do {
+            cursor.* = at;
+        } else if views is list? do {
             return error VerifyErr.CfgMalformed while at != list.len();
         }
         -- Publish only after validating every input and projection.
@@ -589,8 +594,9 @@ impl Draft {
     -- formal such as `body_or_load` / `Condvar.wait_while`). A bare
     -- depth-0 `kill(param)` (`free(p)`) never acquires a new generation.
     fn replaces(*self, path: Place) -> bool {
-        return false while path.root != .param or path.projection.is_some();
-        let indirect_target = builtin.math.bit_and(path.indirect, 1u32) != 0u32;
+        return false while path.root != .param;
+        let indirect_target =
+            builtin.math.bit_and(path.indirect, 1u32) != 0u32 or path.projection.is_some();
 
         var write_owner = false;
         var kill_target = false;
@@ -601,6 +607,7 @@ impl Draft {
                     and (fact.place == path
                         or path.reached_through(fact.place)
                         or fact.place.covers(path)
+                        or (path.projection.is_some() and path.covers(fact.place))
                         or (path.carried
                             and fact.place.root == path.root
                             and fact.place.ordinal == path.ordinal
@@ -615,8 +622,9 @@ impl Draft {
                             or path.reached_through(fact.place)
                             or (fact.place.root == path.root
                                 and fact.place.ordinal == path.ordinal
-                                and fact.place.indirect != 0u32
-                                and not fact.place.disjoint(path))
+                                and (fact.place.indirect != 0u32 or fact.place.projection.is_some())
+                                and (not fact.place.disjoint(path)
+                                    or (fact.place.projection.is_some() and path.projection.is_some())))
                     {
                         kill_target = true;
                     }
@@ -741,22 +749,24 @@ impl Draft {
     -- storage before returning a view into that formal renews the
     -- returned view against its own kill.
     fn collect_private_renewals(*self) {
-        var private_returns = Vec<Place>.new();
+        var owner: ?u32 = null;
+        var replaced = Vec<Place>.new();
         for i in 0usize..self.facts.len() {
             let fact = self.facts.get(i).unwrap();
             continue while fact.action != .returned;
-            private_returns.push(fact.place);
-        }
-        return while private_returns.is_empty();
-        let first = private_returns.get(0usize).unwrap();
-        for i in 0usize..private_returns.len() {
-            let ret = private_returns.get(i).unwrap();
-            return while ret.root != .param or ret.ordinal != first.ordinal or not self.replaces(ret);
-            for j in 0usize..i {
-                return while ret.overlaps(private_returns.get(j).unwrap());
+            let ret = fact.place;
+            continue while not self.replaces(ret);
+            if owner is prev? do {
+                return while prev != ret.ordinal;
+            } else {
+                owner = ret.ordinal;
             }
+            for j in 0usize..replaced.len() {
+                return while ret.overlaps(replaced.get(j).unwrap());
+            }
+            replaced.push(ret);
         }
-        self.renewed_results.extend_from_slice(private_returns.as_slice());
+        self.renewed_results.extend_from_slice(replaced.as_slice());
     }
 
     fn add_returns(*self, sig: *Signature) {
@@ -912,8 +922,17 @@ impl Oracle {
                         }
                         let physical =
                             s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
-                        d.decode(physical, .views = value.ref.effect_members)!;
-                        d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
+                        let reachability =
+                            s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                        var view_cursor = 0usize;
+                        d.decode(physical, .views = value.ref.effect_members, .view_cursor = view_cursor.ref)!;
+                        d.decode(
+                            reachability,
+                            .views = value.ref.effect_members,
+                            .index_offset = physical.len() / Fact.WIDTH,
+                            .view_cursor = view_cursor.ref,
+                        )!;
+                        return error VerifyErr.CfgMalformed while view_cursor != value.ref.effect_members.len();
                         if s.contract_boundary == 0u8 and s.reachability.len() != 0u32 {
                             d.restore_projection(fc, id)!;
                             d.restore_private_elements(fc, ct_sig.ref, caller, id)!;

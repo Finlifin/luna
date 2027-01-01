@@ -37,6 +37,34 @@ test staged_type_references_require_an_earlier_same_owner_definition {
     std.panic.assert(arena.freeze_to_term(pool.ref, v, TermId.ty_type) matches error .EscapingReference);
 }
 
+test staged_newtype_handle_freezes_inside_compound_value_with_predecessors {
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new();
+    let opt_ty = pool.alloc_term(RawTermTag.optional, TermId.ty_type.raw_u32());
+    let token = ComptimeVal.from_abstract_param(0u32);
+    let some_token = arena.aggregate(ArenaObjKind.OPTIONAL, opt_ty, u32.MAX, [token].as_slice()).unwrap();
+    let wrapped = arena
+        .aggregate(ArenaObjKind.STRUCT, TermId.ty_any, u32.MAX, [some_token].as_slice())
+        .unwrap();
+    std.panic.assert(arena.freeze_to_term(pool.ref, wrapped, TermId.ty_any) matches error .EscapingReference);
+    var entries = Vec<reflection.Staged>.new();
+    let key = luna_fcu.SynthDeclKey {
+        owner_unit_id: 11u32,
+        site_seq: 0u32,
+        kind: .new_type,
+        canonical_hash: luna_base.Digest128.hash_str("MuScope"),
+    }
+    let def = luna_fcu.SynthDefinition { key: key, packet: TermId.val_unit }
+    entries.push(reflection.Staged { key: token, payload: ComptimeVal.UNIT, definition: def });
+    let active = reflection.Predecessors { entries: entries.ref, owner: 11u32, before: 1usize }
+    let frozen = arena.freeze_with_staged(pool.ref, wrapped, TermId.ty_any, active).unwrap();
+    let opt_term = TermId.from_raw(pool.extra_word(frozen, 3usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(opt_term), RawTermTag.val_opt_some);
+    let inner = TermId.from_raw(pool.extra_word(opt_term, 1usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(inner), RawTermTag.rigid_type);
+    std.panic.assert_eq(pool.data_of(inner), 0x8000_0000u32);
+}
+
 test slot_cow_and_budget {
     var pool = SemanticPool.new();
     var arena = ComptimeArena.new();

@@ -2683,6 +2683,7 @@ impl Analysis {
         .result_view: bool = false,
         .callee_no_sync: bool = true,
         .inferred_connection: bool = false,
+        .deferred_returns: ?*Vec<DeferredReturn> = null,
     ) -> !VerifyErr void {
         return while f.action == .empty;
         if self.empty_views.* is evidence? do {
@@ -2823,7 +2824,11 @@ impl Analysis {
                         graph.projected_result(.register(input), p, .whole_element = true)
                             and (forwards_payload(self.fc.*, self.body.*, site, f.place.ordinal)!);
                 }
-                self.return_path(graph, id, path, 4u32, .elements = moved, .result_view = result_view)!;
+                if deferred_returns is out? do {
+                    out.push(DeferredReturn { formal: f.place, path: path, moved: moved });
+                } else {
+                    self.return_path(graph, id, path, 4u32, .elements = moved, .result_view = result_view)!;
+                }
                 continue;
             }
 
@@ -3412,8 +3417,11 @@ impl Analysis {
 
         -- Resolve every formal against the entry generation. Two kills
         -- in a single footprint may designate overlapping actuals.
+        let verified_private = not d.declared_bound and not d.default_bound;
         var previous = Vec<Fact>.new();
         var results = Vec<Place>.new();
+        var deferred_returns = Vec<DeferredReturn>.new();
+        var call_kills = Vec<RelocatedKill>.new();
         for i in 0usize..d.renewed_results.len() {
             let formal = d.renewed_results.get(i).unwrap();
             if d.renewed_results.len() > 1usize {
@@ -3531,7 +3539,19 @@ impl Analysis {
                 if d.renewed_results.as_slice().contains(fact.place.ref) {
                     continue while fact.action == .returned;
                     if fact.action == .kill {
+                        let before = previous.len();
                         self.relocate(graph, site, id, fact, previous.ref)!;
+                        if verified_private {
+                            for ki in before..previous.len() {
+                                call_kills
+                                    .push(
+                                        RelocatedKill {
+                                            formal: fact.place,
+                                            place: previous.get(ki).unwrap().place,
+                                        },
+                                    );
+                            }
+                        }
                         continue;
                     }
                 } else if
@@ -3540,12 +3560,25 @@ impl Analysis {
                             or (fact.place.root == .param
                                 and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
                                 and (fact.place.indirect != 0u32
+                                    or fact.place.projection.is_some()
                                     or d.renewed_results.get(0usize).unwrap().reached_through(fact.place)
                                     or (d.renewed_results.get(0usize).unwrap().covers(fact.place)
                                         and fact.place.depth
                                             > d.renewed_results.get(0usize).unwrap().depth))))
                 {
+                    let before = previous.len();
                     self.relocate(graph, site, id, fact, previous.ref)!;
+                    if verified_private {
+                        for ki in before..previous.len() {
+                            call_kills
+                                .push(
+                                    RelocatedKill {
+                                        formal: fact.place,
+                                        place: previous.get(ki).unwrap().place,
+                                    },
+                                );
+                        }
+                    }
                     continue;
                 }
             }
@@ -3556,6 +3589,7 @@ impl Analysis {
                     inferred_connection = contract.default_bound;
                 }
             }
+            let pending_before = pending.len();
             self
                 .relocate(
                     graph,
@@ -3567,6 +3601,7 @@ impl Analysis {
                     .elements = d.transports_return(fact),
                     .result_view = result_view,
                     .callee_no_sync = behavior.flags.no_sync,
+                    .deferred_returns = if verified_private { deferred_returns.ref } else { null },
                 )! {
                 err => {
                     let via =
@@ -3575,9 +3610,51 @@ impl Analysis {
                     return error with_projection(err, via);
                 },
             }
+            if verified_private and (fact.action matches .kill or .move) {
+                for ki in pending_before..pending.len() {
+                    let rel = pending.get(ki).unwrap();
+                    if rel.action matches .kill or .move {
+                        call_kills.push(RelocatedKill { formal: fact.place, place: rel.place });
+                    }
+                }
+            }
         }
 
         self.propagate_container_writes(graph, id, site, d.ref, pending.ref)!;
+
+        -- For a verified private callee, attach any deferred returns that could
+        -- still be invalidated by a cross-formal aliasing kill or bare depth-0
+        -- self-kill before applying kills; attach the rest after kills so the
+        -- callee's own verified effects invalidate prior live views without
+        -- self-invalidating its freshly returned view.
+        var post_kill_returns = Vec<DeferredReturn>.new();
+        if not deferred_returns.is_empty() {
+            let scope = self.output.resources.scope.*;
+            for i in 0usize..deferred_returns.len() {
+                let dr = deferred_returns.get(i).unwrap();
+                if
+                    must_attach_return_before_kills(
+                        dr,
+                        call_kills.as_slice(),
+                        self.fc.*,
+                        self.body.*,
+                        .scope = scope,
+                    )
+                {
+                    self
+                        .return_path(
+                            graph,
+                            id,
+                            dr.path,
+                            4u32,
+                            .elements = dr.moved,
+                            .result_view = result_view,
+                        )!;
+                } else {
+                    post_kill_returns.push(dr);
+                }
+            }
+        }
 
         -- Include newly connected dependencies in invalidation.
         -- The callee checks its own returned value for liveness. Attach
@@ -3634,6 +3711,18 @@ impl Analysis {
                         .ptc = self.ptc.*,
                     )!;
             }
+        }
+        for i in 0usize..post_kill_returns.len() {
+            let dr = post_kill_returns.get(i).unwrap();
+            self
+                .return_path(
+                    graph,
+                    id,
+                    dr.path,
+                    4u32,
+                    .elements = dr.moved,
+                    .result_view = result_view,
+                )!;
         }
         if
             site.callee.is_some()
@@ -3824,6 +3913,58 @@ impl Analysis {
             }
         }
     }
+}
+
+struct DeferredReturn {
+    formal: Place,
+    path: Place,
+    moved: bool = false,
+}
+
+derive Clone, Copy for DeferredReturn;
+
+struct RelocatedKill {
+    formal: Place,
+    place: Place,
+}
+
+derive Clone, Copy for RelocatedKill;
+
+fn is_open_by_value_root(
+    fc: *Fcu,
+    body: *BodyIr,
+    place: Place,
+    .scope: ?graphs.ClosureScope = null,
+) -> bool {
+    return false while place.root != .param;
+    let base = Place { root: .param, ordinal: place.ordinal }
+    alias_domain.param_is_open_by_value(fc, body, base, .scope = scope)
+}
+
+fn must_attach_return_before_kills(
+    dr: DeferredReturn,
+    kills: Slice<RelocatedKill>,
+    fc: *Fcu,
+    body: *BodyIr,
+    .scope: ?graphs.ClosureScope = null,
+) -> bool {
+    for i in 0usize..kills.len() {
+        let k = kills.get(i).unwrap();
+        let same_formal = k.formal.root == dr.formal.root and k.formal.ordinal == dr.formal.ordinal;
+        if same_formal {
+            return true while k.formal.depth == 0u32
+                and k.formal.projection.is_none()
+                and k.formal == dr.formal;
+            continue;
+        }
+        if k.formal.root matches .param or .env_param {
+            return true while k.place.overlaps(dr.path);
+            return true while dr.formal.depth == 0u32
+                and dr.formal.projection.is_none()
+                and not is_open_by_value_root(fc, body, dr.path, .scope = scope);
+        }
+    }
+    false
 }
 
 -- A closure's environment is not a new source of arbitrary aliases.

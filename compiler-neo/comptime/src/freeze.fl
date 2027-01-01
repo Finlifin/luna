@@ -322,6 +322,23 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where use std.mem.alloc_
         pool.intern(RawTermTag.val_f64, 0u32, words.as_slice(), .local = local)
     }
 
+    fn freeze_with_staged(
+        *self,
+        pool: *SemanticPool,
+        value: ComptimeVal,
+        ty: TermId,
+        predecessors: reflection.Predecessors,
+        .local: ?*PoolLocal = null,
+    ) -> !ComptimeErr TermId
+    where
+        outcomes modify(self, pool, local'reach) and io_effect(),
+    {
+        var boundary = audit.Boundary<A, alloc>.new(pool, self, .local = local);
+        boundary.term(ty, 0usize, .predecessors = predecessors)!;
+        boundary.inspect(value, 0usize, .predecessors = predecessors)!;
+        boundary.freeze(value, ty, 0usize, .predecessors = predecessors)
+    }
+
     pub fn freeze_to_term(
         *self,
         pool: *SemanticPool,

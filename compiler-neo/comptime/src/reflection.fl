@@ -57,8 +57,8 @@ struct Staged {
 
 derive Clone, Copy for Staged;
 
--- An open descriptor can reference only earlier structures in its own
--- generation transaction. This evidence never accompanies value freezing.
+-- An open descriptor or comptime value can reference only earlier
+-- type-producing definitions in its own generation transaction.
 struct Predecessors {
     entries: *Vec<Staged>,
     owner: u32,
@@ -75,7 +75,7 @@ impl Predecessors {
         entry.key.as_abstract_param() == site
             and def.key.site_seq == site
             and def.key.owner_unit_id == self.owner
-            and def.key.kind == .structure
+            and (def.key.kind matches .structure or .new_type or .enumeration or .union_def or .trait_def)
             and def.packet.is_some()
     }
 }

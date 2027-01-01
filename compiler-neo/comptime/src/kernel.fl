@@ -252,8 +252,9 @@ impl Vm {
         active.mark()
     }
 
-    -- Only a verified top-level Type result may nominate a staged
-    -- definition. All nested handles still fail the ordinary freeze audit.
+    -- A verified top-level Type result may nominate a staged definition, and
+    -- compound comptime values may retain handles to staged type definitions
+    -- from this transaction for remapping during publication.
     fn nominate(
         *self,
         result: !ComptimeErr ComptimeVal,
@@ -266,8 +267,18 @@ impl Vm {
         sink.* = null;
         let value = result!;
         if ty != TermId.ty_type or value.as_abstract_param().is_none() {
-            if ty == TermId.ty_type and not self.staged.is_empty() {
-                return self.staged_type(value);
+            if not self.staged.is_empty() {
+                if ty == TermId.ty_type {
+                    return self.staged_type(value);
+                }
+                let active = reflection.Predecessors {
+                    entries: self.staged,
+                    owner: self.owner.*,
+                    before: self.staged.len(),
+                }
+                return self
+                    .arena
+                    .freeze_with_staged(self.pool.*, value, ty, active, .local = self.pool_local.*);
             }
             return self.arena.freeze_to_term(self.pool.*, value, ty, .local = self.pool_local.*);
         }
@@ -276,10 +287,12 @@ impl Vm {
             continue while item.key != value;
             let def = item.definition.ok_or(ComptimeErr.EscapingReference)!;
             let packet = def.packet.ok_or(ComptimeErr.EscapingReference)!;
-            -- A generated structure was frozen field by field, including
+            -- A generated type definition was frozen field by field, including
             -- validated predecessor edges. Only its own nomination sink
             -- may receive this packet, for remapping before publication.
-            let frozen = if def.key.kind == .structure {
+            let frozen = if
+                def.key.kind matches .structure or .new_type or .enumeration or .union_def or .trait_def
+            {
                 self.audited_descriptor(packet, i)!
             } else {
                 self
