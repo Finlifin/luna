@@ -81,14 +81,12 @@ fn finish(
     cfg: *CodegenConfig,
 ) -> !LlvmErr Vec<u8> {
     let (major, _, _) = api.version();
-    let passes =
-        std
-            .fmt
-            .format(
-                "{}<{}>",
-                if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" },
-                level(cfg, major)!,
-            );
+    let pipeline = when {
+        cfg.lto.* == .thin_lto => "thinlto-pre-link",
+        cfg.artifact.* == .thinlto_bitcode and cfg.opt_level.* > 0u8 => "lto-pre-link",
+        else => "default",
+    }
+    let passes = std.fmt.format("{}<{}>", pipeline, level(cfg, major)!);
     var tuning = PassTuning.for_opt(cfg.opt_level.*, cfg.opt_size.*);
     -- `backend.compile` / `session.compile` already configured target triple and data layout.
     tuning.configure_module = false;

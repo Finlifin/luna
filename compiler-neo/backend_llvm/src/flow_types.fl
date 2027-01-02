@@ -45,6 +45,7 @@ pub struct FlowLlvmCgu {
     pub emit_evidence_lookup: bool,
     pub entry_sym: ?SymId,
     pub entry_returns_i32: bool,
+    pub is_single_module: bool = false,
 }
 
 pub struct FlowRodataPlacement {
@@ -70,6 +71,7 @@ pub struct FlowFnAbiInfo {
     pub has_sret: bool,
     pub sret_bytes: u32,
     pub ret_float_bits: u32 = 0u32,
+    pub ret_is_ptr: bool = false,
 }
 
 derive Clone, Copy for FlowFnAbiInfo;
@@ -125,6 +127,71 @@ pub fn is_pointer_like_term(pool: *SemanticPool, term: TermId) -> bool {
     tag == RawTermTag.pointer
         or term == TermId.ty_str
         or tag == RawTermTag.error_qualified
+}
+
+fn collect_ptr_param_flags(graph: *FlowGraph, pool: *SemanticPool, n_params: usize) -> Vec<bool> {
+    var flags = Vec<bool>.with_capacity(n_params);
+    for pi in 0usize..n_params {
+        flags.push(graph.has_sret() and pi == 0usize);
+    }
+    return flags while n_params == 0usize;
+
+    let root_rid? = graph.root_region.* else { return flags; }
+    let root_row? = graph.region_row(root_rid) else { return flags; }
+
+    var arg_slot_to_param = HashMap<usize, usize>.with_capacity(n_params);
+    for pi in 0usize..n_params {
+        if graph.extra_word(root_row.args.start_usize() + pi) is raw? do {
+            if luna_flow_ir.FlowValId.new(raw) is fv? do {
+                if fv.is_region_arg() {
+                    let _ = arg_slot_to_param.insert(fv.slot_index(), pi);
+                }
+                if graph.value_type(fv) is ty? do {
+                    let t = ty.term();
+                    if is_pointer_like_term(pool, t) or is_int128_ty(ty) {
+                        flags.set(pi, true);
+                    }
+                }
+            }
+        }
+    }
+
+    -- Any root parameter dereferenced directly as a memory base pointer (e.g. aggregate-by-pointer
+    -- struct args like `Layout`, `JsonCursor`, `Vec`, `ArenaAllocator`, closure envs) stays `ptr`
+    -- across the call boundary so LLVM BasicAA / SROA / GVN never see `ptrtoint`/`inttoptr`.
+    for i in 0usize..graph.node_count() {
+        let nid? = FlowNodeId.from_index(i) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let is_ptr_base_op = hot.op == .mem_load
+            or hot.op == .mem_store
+            or hot.op == .bit_mem_write
+            or hot.op == .ptr_field
+            or hot.op == .ptr_elem
+            or hot.op == .atomic_op;
+        continue while not is_ptr_base_op;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        if graph.packet_val_in(pkt, 0usize) is fv0? do {
+            if fv0.is_region_arg() {
+                if arg_slot_to_param.get(fv0.slot_index()) is pi? do {
+                    flags.set(pi, true);
+                }
+            }
+        }
+        if hot.op == .mem_store {
+            let width_bytes = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+            if width_bytes > 8u32 {
+                if graph.packet_val_in(pkt, 1usize) is fv1? do {
+                    if fv1.is_region_arg() {
+                        if arg_slot_to_param.get(fv1.slot_index()) is pi? do {
+                            flags.set(pi, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flags
 }
 
 pub fn flow_param_type(
@@ -266,6 +333,7 @@ pub fn flow_fn_type(
     pool: *SemanticPool,
     .is_c_abi: bool = false,
     .ret_term: ?TermId = null,
+    .allow_ptr_abi: bool = false,
 ) -> &ctx !LlvmBackendErr Tuple<?llvm_kit.Type, Vec<llvm_kit.Type>, FlowFnAbiInfo> {
     var info = analyze_fn_ret_abi(graph);
     var ret_ty = flow_ret_type(ctx, info.ret_abi, info.ret_bytes)!;
@@ -279,14 +347,34 @@ pub fn flow_fn_type(
                 info.ret_float_bits = 64u32;
             }
         }
+    } else if allow_ptr_abi and info.ret_abi == FLOW_RET_ABI_SCALAR and info.ret_float_bits == 0u32 {
+        if ret_term is rt? do {
+            if pool.tag_of(rt) == RawTermTag.pointer {
+                ret_ty = ctx.pointer();
+                info.ret_is_ptr = true;
+            }
+        }
     }
     var param_tys = Vec<llvm_kit.Type>.new();
     if graph.root_region.* is root_rid? do {
         if graph.region_row(root_rid) is row? do {
             let n_params = row.args.len_usize();
             param_tys.reserve(n_params);
-            for i in 0usize..n_params {
-                param_tys.push(flow_param_type(ctx, graph, i, pool, .is_c_abi = is_c_abi)!);
+            if allow_ptr_abi and not is_c_abi {
+                let ptr_flags = collect_ptr_param_flags(graph, pool, n_params);
+                for i in 0usize..n_params {
+                    if ptr_flags.get(i).unwrap() {
+                        param_tys.push(ctx.pointer());
+                    } else {
+                        param_tys.push(ctx.integer(64u32)! {
+                            e => return error map_llvm_err(e),
+                        });
+                    }
+                }
+            } else {
+                for i in 0usize..n_params {
+                    param_tys.push(flow_param_type(ctx, graph, i, pool, .is_c_abi = is_c_abi)!);
+                }
             }
         }
     }

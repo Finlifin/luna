@@ -178,14 +178,20 @@ impl:mem_calls FlowFnState {
             self.set_node(nid, dst_slot.address());
             return;
         }
-        let load_ty = width_bytes match {
-            1u32 => self.i8_ty()!,
-            2u32 => self.i16_ty()!,
-            4u32 => self.i32_ty()!,
-            8u32 => self.i64_ty()!,
-            _ => self.ctx.*.integer(width_bytes * 8u32)! {
-                e => return error map_llvm_err(e),
-            },
+        let is_ptr_load = width_bytes == 8u32
+            and self.rodata_view.*.pool.tag_of(hot.result_ty.term()) == luna_pool.RawTermTag.pointer;
+        let load_ty = if is_ptr_load {
+            self.ptr_ty()
+        } else {
+            width_bytes match {
+                1u32 => self.i8_ty()!,
+                2u32 => self.i16_ty()!,
+                4u32 => self.i32_ty()!,
+                8u32 => self.i64_ty()!,
+                _ => self.ctx.*.integer(width_bytes * 8u32)! {
+                    e => return error map_llvm_err(e),
+                },
+            }
         }
         let slot = unsafe { self.builder.indirect(addr_ptr, load_ty) }! {
             e => return error map_llvm_err(e),
@@ -202,7 +208,7 @@ impl:mem_calls FlowFnState {
             .load_with(slot, llvm_kit.Access { alignment: align_b, is_volatile: hot.flags.is_volatile })! {
             e => return error map_llvm_err(e),
         }
-        let res = if loaded.ty().int_width() < 64u32 {
+        let res = if loaded.ty().is_integer() and loaded.ty().int_width() < 64u32 {
             self.builder.cast(.zext, loaded, self.i64_ty()!)! {
                 e => return error map_llvm_err(e),
             }
@@ -254,14 +260,18 @@ impl:mem_calls FlowFnState {
             return;
         }
 
-        let store_ty = width_bytes match {
-            1u32 => self.i8_ty()!,
-            2u32 => self.i16_ty()!,
-            4u32 => self.i32_ty()!,
-            8u32 => self.i64_ty()!,
-            _ => self.ctx.*.integer(width_bytes * 8u32)! {
-                e => return error map_llvm_err(e),
-            },
+        let store_ty = if width_bytes == 8u32 and val.ty().is_pointer() {
+            self.ptr_ty()
+        } else {
+            width_bytes match {
+                1u32 => self.i8_ty()!,
+                2u32 => self.i16_ty()!,
+                4u32 => self.i32_ty()!,
+                8u32 => self.i64_ty()!,
+                _ => self.ctx.*.integer(width_bytes * 8u32)! {
+                    e => return error map_llvm_err(e),
+                },
+            }
         }
         let align_b: u32 = width_bytes match {
             1u32 => 1u32,
@@ -370,14 +380,20 @@ impl:mem_calls FlowFnState {
                 self.set_node(nid, field_ptr);
                 return;
             }
-            let load_ty = width_bytes match {
-                1u32 => self.i8_ty()!,
-                2u32 => self.i16_ty()!,
-                4u32 => self.i32_ty()!,
-                8u32 => self.i64_ty()!,
-                _ => self.ctx.*.integer(width_bytes * 8u32)! {
-                    e => return error map_llvm_err(e),
-                },
+            let is_ptr_field = width_bytes == 8u32
+                and self.rodata_view.*.pool.tag_of(hot.result_ty.term()) == luna_pool.RawTermTag.pointer;
+            let load_ty = if is_ptr_field {
+                self.ptr_ty()
+            } else {
+                width_bytes match {
+                    1u32 => self.i8_ty()!,
+                    2u32 => self.i16_ty()!,
+                    4u32 => self.i32_ty()!,
+                    8u32 => self.i64_ty()!,
+                    _ => self.ctx.*.integer(width_bytes * 8u32)! {
+                        e => return error map_llvm_err(e),
+                    },
+                }
             }
             let slot = unsafe { self.builder.indirect(field_ptr, load_ty) }! {
                 e => return error map_llvm_err(e),
@@ -392,7 +408,7 @@ impl:mem_calls FlowFnState {
             let loaded = self.builder.load_with(slot, llvm_kit.Access { alignment: align_b })! {
                 e => return error map_llvm_err(e),
             }
-            let res = if loaded.ty().int_width() < 64u32 {
+            let res = if loaded.ty().is_integer() and loaded.ty().int_width() < 64u32 {
                 self.builder.cast(.zext, loaded, self.i64_ty()!)! {
                     e => return error map_llvm_err(e),
                 }
@@ -464,12 +480,22 @@ impl:mem_calls FlowFnState {
                     e => return error map_llvm_err(e),
                 }
             } else if payload_w > 0u32 {
-                let pay_val = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(pv)!)!;
-                let pay_slot = unsafe { self.builder.indirect(pay_ptr, i64_t) }! {
-                    e => return error map_llvm_err(e),
-                }
-                self.builder.store(pay_slot, pay_val)! {
-                    e => return error map_llvm_err(e),
+                let raw_pay = self.val(pv)!;
+                if payload_w == 8u32 and raw_pay.ty().is_pointer() {
+                    let pay_slot = unsafe { self.builder.indirect(pay_ptr, self.ptr_ty()) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.store(pay_slot, raw_pay)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let pay_val = coerce_to_i64(self.ctx.*, self.builder.ref, raw_pay)!;
+                    let pay_slot = unsafe { self.builder.indirect(pay_ptr, i64_t) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.store(pay_slot, pay_val)! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             }
         }
@@ -516,14 +542,24 @@ impl:mem_calls FlowFnState {
             payload_w == 0u32 => self.const_i64(0u64)!,
             payload_w > 8u32 => pay_ptr,
             else => {
-                let load_ty = payload_w match {
-                    1u32 => self.i8_ty()!,
-                    2u32 => self.i16_ty()!,
-                    4u32 => self.i32_ty()!,
-                    8u32 => i64_t,
-                    _ => self.ctx.*.integer(payload_w * 8u32)! {
-                        e => return error map_llvm_err(e),
-                    },
+                let is_ptr_ok = payload_w == 8u32
+                    and (if self.graph.*.hot_row(nid) is h? do {
+                        self.rodata_view.*.pool.tag_of(h.result_ty.term()) == luna_pool.RawTermTag.pointer
+                    } else {
+                        false
+                    });
+                let load_ty = if is_ptr_ok {
+                    self.ptr_ty()
+                } else {
+                    payload_w match {
+                        1u32 => self.i8_ty()!,
+                        2u32 => self.i16_ty()!,
+                        4u32 => self.i32_ty()!,
+                        8u32 => i64_t,
+                        _ => self.ctx.*.integer(payload_w * 8u32)! {
+                            e => return error map_llvm_err(e),
+                        },
+                    }
                 }
                 let align_b: u32 = payload_w match {
                     1u32 => 1u32,
@@ -538,7 +574,7 @@ impl:mem_calls FlowFnState {
                 let lv = self.builder.load_with(ps, llvm_kit.Access { alignment: align_b })! {
                     e => return error map_llvm_err(e),
                 }
-                if lv.ty().int_width() < 64u32 {
+                if lv.ty().is_integer() and lv.ty().int_width() < 64u32 {
                     self.builder.cast(.zext, lv, i64_t)! {
                         e => return error map_llvm_err(e),
                     }
@@ -1115,6 +1151,9 @@ impl:mem_calls FlowFnState {
             let c_fn = self.module.*.declare("malloc", ptr_t, [i64_t].as_slice(), .reuse = true)! {
                 e => return error map_llvm_err(e),
             }
+            c_fn.attribute(.nounwind)! {
+                e => return error map_llvm_err(e),
+            }
             let sz = coerce_to_i64(self.ctx.*, self.builder.ref, args[0usize].*)!;
             return self.builder.call(c_fn, [sz].as_slice())! {
                 e => return error map_llvm_err(e),
@@ -1122,6 +1161,9 @@ impl:mem_calls FlowFnState {
         }
         if name == "flurry_sys_dealloc" and args.len() >= 1usize {
             let c_fn = self.module.*.procedure("free", [ptr_t].as_slice(), .reuse = true)! {
+                e => return error map_llvm_err(e),
+            }
+            c_fn.attribute(.nounwind)! {
                 e => return error map_llvm_err(e),
             }
             let p = coerce_to_ptr(self.ctx.*, self.builder.ref, args[0usize].*)!;
@@ -1177,6 +1219,21 @@ impl:mem_calls FlowFnState {
         if name == "flurry_memcmp" {
             return error LlvmBackendErr.VerificationFailed while args.len() < 3usize;
             let c_fn = self.module.*.declare("memcmp", i32_t, [ptr_t, ptr_t, i64_t].as_slice(), .reuse = true)! {
+                e => return error map_llvm_err(e),
+            }
+            c_fn.attribute(.nounwind)! {
+                e => return error map_llvm_err(e),
+            }
+            c_fn.attribute(.readonly)! {
+                e => return error map_llvm_err(e),
+            }
+            c_fn.attribute(.willreturn)! {
+                e => return error map_llvm_err(e),
+            }
+            c_fn.parameter_attribute(0u32, .nocapture)! {
+                e => return error map_llvm_err(e),
+            }
+            c_fn.parameter_attribute(1u32, .nocapture)! {
                 e => return error map_llvm_err(e),
             }
             let a = coerce_to_ptr(self.ctx.*, self.builder.ref, args[0usize].*)!;

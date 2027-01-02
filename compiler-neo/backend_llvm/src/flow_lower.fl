@@ -77,6 +77,7 @@ pub struct FlowFnState {
     pub ret_abi: u32,
     pub ret_bytes: u32,
     pub ret_float_bits: u32,
+    pub ret_is_ptr: bool,
     pub trap_bb: ?llvm_kit.BasicBlock,
 
     impl use flow_arith.arith;
@@ -611,6 +612,24 @@ impl FlowFnState {
         }
     }
 
+    fn region_ends_in_trap(*self, rid: ?FlowRegionId) -> bool {
+        let r? = rid else { return false; }
+        let row? = self.graph.*.region_row(r) else { return false; }
+        let n = row.nodes.len_usize();
+        var ni = n;
+        while ni > 0usize {
+            ni -= 1usize;
+            let raw_nid? = self.graph.*.extra_word(row.nodes.start_usize() + ni) else { continue; }
+            let nid? = FlowNodeId.new(raw_nid) else { continue; }
+            let hot? = self.graph.*.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            return hot.op == .runtime_trap
+                or ((hot.op == .apply_direct or hot.op == .apply_indirect or hot.op == .apply_dyn)
+                    and hot.result_ty.term() == luna_pool.TermId.ty_noreturn);
+        }
+        false
+    }
+
     fn emit_gamma_branch(*self, nid: FlowNodeId) -> !LlvmBackendErr void {
         let pkt? = self.graph.*.decode_packet(nid) else { return error LlvmBackendErr.VerificationFailed; }
         let cond_v = if self.graph.*.packet_val_in(pkt, 0usize) is cv? do {
@@ -618,9 +637,16 @@ impl FlowFnState {
         } else {
             self.const_i64(1u64)!
         }
-        let cond_i1 = self.emit_cond_i1(cond_v)!;
+        var cond_i1 = self.emit_cond_i1(cond_v)!;
         let then_rid = self.graph.*.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r));
         let else_rid = self.graph.*.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+        let then_trap = self.region_ends_in_trap(then_rid);
+        let else_trap = self.region_ends_in_trap(else_rid);
+        if then_trap and not else_trap {
+            cond_i1 = self.emit_expect_i1(cond_i1, false)!;
+        } else if else_trap and not then_trap {
+            cond_i1 = self.emit_expect_i1(cond_i1, true)!;
+        }
 
         let then_bb = self.f.*.block();
         let else_bb = self.f.*.block();
@@ -1359,6 +1385,23 @@ impl FlowFnState {
                     self.builder.ret(rv)! {
                         e => return error map_llvm_err(e),
                     }
+                } else if self.ret_is_ptr.* {
+                    let rv = if ret_val is v? do {
+                        if v.is_const_zero() {
+                            self.f.*.zero(self.ptr_ty())! {
+                                e => return error map_llvm_err(e),
+                            }
+                        } else {
+                            coerce_to_ptr(self.ctx.*, self.builder.ref, v)!
+                        }
+                    } else {
+                        self.f.*.zero(self.ptr_ty())! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    self.builder.ret(rv)! {
+                        e => return error map_llvm_err(e),
+                    }
                 } else {
                     let rv = if ret_val is v? do {
                         coerce_to_i64(self.ctx.*, self.builder.ref, v)!
@@ -1567,6 +1610,7 @@ pub fn emit_flow_fn(
         ret_abi: abi_info.ret_abi,
         ret_bytes: abi_info.ret_bytes,
         ret_float_bits: abi_info.ret_float_bits,
+        ret_is_ptr: abi_info.ret_is_ptr,
         trap_bb: null,
     }
 

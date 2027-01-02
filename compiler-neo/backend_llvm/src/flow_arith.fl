@@ -356,9 +356,45 @@ impl:arith FlowFnState {
         }
     }
 
+    fn has_x86_feature(*self, feat: str) -> bool {
+        return false while self.cfg.*.target.arch.* != .x86_64;
+        let feats = self.cfg.*.target_features.*;
+        let off = std.fmt.format("-{}", feat);
+        return false while feats.contains(off.as_str());
+        let on = std.fmt.format("+{}", feat);
+        return true while feats.contains(on.as_str());
+        let cpu = self.cfg.*.target_cpu.*;
+        if cpu == "native" {
+            let host = self.ctx.*.host_cpu_features();
+            let text = host.as_str()! {
+                _ => return false,
+            }
+            return text.contains(on.as_str());
+        }
+        if cpu == "x86-64-v4" {
+            return feat == "ssse3" or feat == "avx2" or feat == "bmi2" or feat == "avx512bw";
+        }
+        if cpu == "x86-64-v3" {
+            return feat == "ssse3" or feat == "avx2" or feat == "bmi2";
+        }
+        if cpu == "x86-64-v2" {
+            return feat == "ssse3";
+        }
+        false
+    }
+
     fn emit_bit_pext_pdep(*self, lhs: llvm_kit.Value, mask: llvm_kit.Value, is_pdep: bool) -> !LlvmBackendErr llvm_kit.Value {
-        -- Portable bit-extract / bit-deposit loop in SSA (valid on all targets).
         let i64_t = self.i64_ty()!;
+        if self.has_x86_feature("bmi2") {
+            let intr_name = if is_pdep { "llvm.pdep.i64" } else { "llvm.pext.i64" }
+            let intr_fn = self.module.*.declare(intr_name, i64_t, [i64_t, i64_t].as_slice(), .reuse = true)! {
+                e => return error map_llvm_err(e),
+            }
+            return self.builder.call(intr_fn, [lhs, mask].as_slice())! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        -- Portable bit-extract / bit-deposit loop in SSA (valid on all targets without BMI2).
         let zero = self.const_i64(0u64)!;
         let one = self.const_i64(1u64)!;
         let pre_bb = self.builder.current_block();

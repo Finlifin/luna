@@ -14,9 +14,10 @@ use flow_types.{
     has_theta_loop,
     map_llvm_err,
 }
-use luna_flow_ir.InlineHint;
+use luna_flow_ir.{FlowNodeId, InlineHint}
 use luna_flow_ir.native_rodata.{DataRelocEntry, RodataEntry}
 use luna_iir.CodegenConfig;
+use std.collections.HashSet;
 use std.prelude.*;
 
 fn host_arch_matches_target(ctx: *llvm_kit.Context, target: luna_base.TargetSpec) -> bool {
@@ -157,10 +158,44 @@ fn resolve_module_reloc_ptr(
     }
 }
 
+fn collect_addr_taken_syms(cgu: *FlowLlvmCgu, rodata_view: *FlowRodataView) -> HashSet<luna_base.SymId> {
+    var taken = HashSet<luna_base.SymId>.new();
+    let table = rodata_view.rodata.*;
+    for i in 0usize..table.entries.len() {
+        let entry = table.entries[i];
+        for ri in 0usize..entry.relocs.len() {
+            let _ = taken.insert(entry.relocs[ri].target_sym.*);
+        }
+    }
+    for ui in 0usize..cgu.units.len() {
+        let u = cgu.units[ui];
+        let g = u.graph.*;
+        let imps = u.import_syms.*;
+        for ni in 0usize..g.node_count() {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = g.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            if hot.op == .fn_addr or hot.op == .static_addr or hot.op == .const_addr or hot.op == .const_str {
+                let sym_idx = if hot.flags.is_packet {
+                    if g.decode_packet(nid) is pkt? do { g.packet_aux(pkt, 0usize).unwrap_or(u32.MAX) } else { u32.MAX }
+                } else {
+                    hot.data'bitvec[0..32].as(u32)
+                }
+                let idx = sym_idx.as(usize);
+                if idx < imps.len() {
+                    let _ = taken.insert(imps[idx].*);
+                }
+            }
+        }
+    }
+    taken
+}
+
 fn emit_rodata_table(
     ctx: *llvm_kit.Context,
     module: *llvm_kit.Module,
     rodata_view: *FlowRodataView,
+    .internalize: bool = false,
 ) -> !LlvmBackendErr void {
     let table = rodata_view.rodata.*;
     let strings = rodata_view.strings.*;
@@ -205,6 +240,11 @@ fn emit_rodata_table(
         }
         g.alignment(align)! {
             e => return error map_llvm_err(e),
+        }
+        if internalize and (name.starts_with("__flurry_rodata_") or name.starts_with("__flurry_static_")) {
+            g.symbol(.internal)! {
+                e => return error map_llvm_err(e),
+            }
         }
         globals.push(g);
     }
@@ -412,6 +452,9 @@ pub fn emit_flow_cgu(
     rodata_view: *FlowRodataView,
     cfg: *CodegenConfig,
 ) -> !LlvmBackendErr void {
+    let closed_world_single =
+        cgu.is_single_module.* and (cgu.entry_sym.*.is_some() or cfg.test_wrappers.*);
+
     if cgu.emit_cont_rt.* {
         cont_rt.runtime(ctx, module, cfg.target.*)! {
             e => return error map_llvm_err(e),
@@ -421,12 +464,23 @@ pub fn emit_flow_cgu(
         let ev_fn = rt_evidence.lookup(ctx, module)! {
             e => return error map_llvm_err(e),
         }
-        ev_fn.symbol(.external_linkage, .visibility = .hidden)! {
-            e => return error map_llvm_err(e),
+        if closed_world_single {
+            ev_fn.symbol(.internal)! {
+                e => return error map_llvm_err(e),
+            }
+        } else {
+            ev_fn.symbol(.external_linkage, .visibility = .hidden)! {
+                e => return error map_llvm_err(e),
+            }
         }
     }
 
     -- Pre-declare all functions defined in `cgu.units` so direct calls and rodata relocs resolve.
+    let addr_taken = if cgu.is_single_module.* {
+        collect_addr_taken_syms(cgu, rodata_view)
+    } else {
+        HashSet<luna_base.SymId>.new()
+    }
     let n_units = cgu.units.len();
     var fn_handles = Vec<llvm_kit.Function>.with_capacity(n_units);
     var fn_abis = Vec<FlowFnAbiInfo>.with_capacity(n_units);
@@ -436,12 +490,21 @@ pub fn emit_flow_cgu(
         let name = rodata_view.strings.*.get(u.sym.*).ok_or(LlvmBackendErr.VerificationFailed)!;
         let is_c_abi = if u.unit.* is iu? do { iu.link_attrs.call_conv.* == .c_abi } else { false }
         let ret_term: ?luna_pool.TermId = if u.unit.* is iu? do { iu.return_ty.*.term() } else { null }
+        let is_exported = name == "main"
+            or (if u.unit.* is iu? do { iu.link_attrs.export_c.* or iu.link_attrs.no_mangle.* } else { false });
+        let allow_ptr_abi = cgu.is_single_module.*
+            and not is_c_abi
+            and not is_exported
+            and not u.is_entry.*
+            and not u.is_weak.*
+            and not addr_taken.contains(u.sym.*);
         let (ret_ty, param_tys, abi_info) = flow_fn_type(
             ctx,
             u.graph.*,
             rodata_view.pool.*,
             .is_c_abi = is_c_abi,
             .ret_term = ret_term,
+            .allow_ptr_abi = allow_ptr_abi,
         )!;
         -- Keep `.c` calling convention (not LLVM `coldcc`): LLVM x86-64 `coldcc`
         -- restores callee-saved `%rdx` after loading `{ i64, i64 }` returns into
@@ -458,14 +521,27 @@ pub fn emit_flow_cgu(
             }
         }
 
-        let is_exported = name == "main"
-            or (if u.unit.* is iu? do { iu.link_attrs.export_c.* or iu.link_attrs.no_mangle.* } else { false });
         if u.is_weak.* {
             f.symbol(.weak_odr, .visibility = if is_exported { .normal } else { .hidden })! {
                 e => return error map_llvm_err(e),
             }
+        } else if closed_world_single and not is_exported {
+            f.symbol(.internal)! {
+                e => return error map_llvm_err(e),
+            }
         } else if not is_exported {
             f.symbol(.external_linkage, .visibility = .hidden)! {
+                e => return error map_llvm_err(e),
+            }
+        }
+        if abi_info.has_sret and not param_tys.is_empty() {
+            f.parameter_attribute(0u32, .nonnull)! {
+                e => return error map_llvm_err(e),
+            }
+            f.parameter_attribute(0u32, .align(8u32))! {
+                e => return error map_llvm_err(e),
+            }
+            f.parameter_attribute(0u32, .dereferenceable(abi_info.sret_bytes.max(8u32).as(u64)))! {
                 e => return error map_llvm_err(e),
             }
         }
@@ -474,7 +550,7 @@ pub fn emit_flow_cgu(
         }
         u.inline_hint.* match {
             .always => {
-                if u.graph.*.node_count() <= 128usize and not has_theta_loop(u.graph.*) {
+                if u.graph.*.node_count() <= 512usize and not has_theta_loop(u.graph.*) {
                     f.attribute(.alwaysinline)! {
                         e => return error map_llvm_err(e),
                     }
@@ -519,7 +595,7 @@ pub fn emit_flow_cgu(
 
     -- Emit RodataTable definitions when owned by this CGU.
     if cgu.emit_rodata.* {
-        emit_rodata_table(ctx, module, rodata_view)!;
+        emit_rodata_table(ctx, module, rodata_view, .internalize = closed_world_single)!;
     }
 
     -- Lower every FlowGraph body.

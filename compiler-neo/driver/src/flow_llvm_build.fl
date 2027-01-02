@@ -101,6 +101,7 @@ fn compute_flow_cgu_digest(
     h.write_u32(if cgu.emit_rodata.* { 1u32 } else { 0u32 });
     h.write_u32(if cgu.emit_cont_rt.* { 1u32 } else { 0u32 });
     h.write_u32(if cgu.emit_evidence_lookup.* { 1u32 } else { 0u32 });
+    h.write_u32(if cgu.is_single_module.* { 1u32 } else { 0u32 });
     if cgu.entry_sym.* is esym? do {
         h.write_u32(1u32);
         write_len_str(h.ref, strings.get(esym).unwrap_or(""));
@@ -430,6 +431,7 @@ fn partition_flow_cgus(
                 emit_evidence_lookup: need_evidence,
                 entry_sym: entry_sym,
                 entry_returns_i32: entry_returns_i32,
+                is_single_module: true,
             },
         );
         return cgus;
@@ -729,6 +731,7 @@ where
     }
 
     timings.analysis_boundary("llvm_flow_plan");
+    let single_effective = single or opts.lto_mode == .full;
     var cgus =
         partition_flow_cgus(
             fc,
@@ -736,7 +739,7 @@ where
             entry_sym,
             entry_returns_i32,
             entry_lowered_idx,
-            single,
+            single_effective,
         );
 
     let cfg_lto: luna_iir.LtoMode = opts.lto_mode match {
@@ -751,7 +754,7 @@ where
         lto: cfg_lto,
         debug: opts.debug,
         separate_debug: opts.separate_debug,
-        include_runtime: single,
+        include_runtime: single_effective,
         artifact: kind,
         entry: entry,
         test_wrappers: has_tests,
