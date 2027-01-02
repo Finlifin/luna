@@ -58,6 +58,7 @@ use luna_pipeline.{
     BB_FLAG_LOOP_HEADER,
     CguProductHeader,
     FLPROD_FLAG_HAS_TLS_CFFI,
+    IPRA_FLAG_NORETURN,
     SECTION_FLAG_ADDRESS_TAKEN,
     SectionKind,
     TuningSnapshot,
@@ -198,13 +199,16 @@ where
     return while not placed[entry_leader].*.alive;
 
     var hot_reachable = Vec<bool>.try_with_capacity(total_secs)!;
+    var entry_depth = Vec<u8>.try_with_capacity(total_secs)!;
     for _ in 0usize..total_secs {
         hot_reachable.try_push(false)!;
+        entry_depth.try_push(2u8)!;
     }
     var queue = Vec<usize>.new();
 
-    -- Seed 1: entry leader
+    -- Seed 1: entry leader (`_start` at depth 0; its direct callees such as `main` get depth 1).
     hot_reachable.set(entry_leader, true);
+    entry_depth.set(entry_leader, 0u8);
     queue.try_push(entry_leader)!;
 
     -- Seed 2: address-taken, extern-dynamic, or non-normal-fn `.text_hot` leaders,
@@ -253,7 +257,9 @@ where
         }
     }
 
-    -- BFS over hot call edges (falling back to all imports for stubs without hot/cold BB metadata).
+    -- BFS over hot call edges (falling back to all imports for stubs without hot/cold BB metadata,
+    -- or for entry / direct entry callees like `main` whose own body was split into `.text.cold`
+    -- leaving zero hot outgoing call edges, so a cold-split `main` never orphans the whole program).
     var head: usize = 0usize;
     while head < queue.len() {
         let u = queue.get(head).unwrap();
@@ -261,13 +267,22 @@ where
         let p = placed[u].*;
         let h = headers[p.cgu_idx].*;
         let imp_ids = cgu_import_sym_ids.get_ref(p.cgu_idx).unwrap();
+        let u_depth = entry_depth.get(u).unwrap();
+        let next_depth = if u_depth == 0u8 { 1u8 } else { 2u8 };
 
-        var has_imported_bb_edge = false;
+        var has_hot_imported_edge = false;
         for ei in 0usize..h.bb_edges.len() {
-            if h.bb_edges.get(ei).unwrap().to_target is .imported { index: _ } do {
-                has_imported_bb_edge = true;
-                break;
+            let e = h.bb_edges.get(ei).unwrap();
+            let .imported { index: _ } = e.to_target else { continue; }
+            continue while e.weight == 0u32;
+            let from_bb = e.from_bb.as(usize);
+            if from_bb < h.bb_layout.len() {
+                let bb = h.bb_layout.get(from_bb).unwrap();
+                continue while bb.section_idx != p.local_sec_idx
+                    or builtin.math.bit_and(bb.flags, BB_FLAG_COLD) != 0u16;
             }
+            has_hot_imported_edge = true;
+            break;
         }
         var has_cold_bb = false;
         for bi in 0usize..h.bb_layout.len() {
@@ -284,7 +299,7 @@ where
             }
         }
 
-        if has_imported_bb_edge or has_cold_bb or has_cold_sec {
+        if has_hot_imported_edge {
             for ei in 0usize..h.bb_edges.len() {
                 let e = h.bb_edges.get(ei).unwrap();
                 let .imported { index } = e.to_target else { continue; }
@@ -305,15 +320,21 @@ where
                         if tgt < total_secs {
                             let tl = placed[tgt].*.leader_sec.index();
                             let tp = placed[tl].*;
-                            if tp.alive and (tp.kind matches .text_hot) and not hot_reachable.get(tl).unwrap() {
-                                hot_reachable.set(tl, true);
-                                queue.try_push(tl)!;
+                            if tp.alive and (tp.kind matches .text_hot) {
+                                if next_depth < entry_depth.get(tl).unwrap() {
+                                    entry_depth.set(tl, next_depth);
+                                }
+                                if not hot_reachable.get(tl).unwrap() {
+                                    hot_reachable.set(tl, true);
+                                    queue.try_push(tl)!;
+                                }
                             }
                         }
                     }
                 }
             }
-        } else {
+        } else if not (has_cold_bb or has_cold_sec) or u_depth <= 1u8 {
+            let skip_noreturn = has_cold_bb or has_cold_sec;
             for im_i in 0usize..imp_ids.len() {
                 let gid = imp_ids.get(im_i).unwrap();
                 let slot = symtab.slot_ref(gid).unwrap();
@@ -323,9 +344,23 @@ where
                         if tgt < total_secs {
                             let tl = placed[tgt].*.leader_sec.index();
                             let tp = placed[tl].*;
-                            if tp.alive and (tp.kind matches .text_hot) and not hot_reachable.get(tl).unwrap() {
-                                hot_reachable.set(tl, true);
-                                queue.try_push(tl)!;
+                            if
+                                skip_noreturn
+                                    and builtin.math.bit_and(
+                                        headers[tp.cgu_idx].*.ipra.abi_flags.*,
+                                        IPRA_FLAG_NORETURN,
+                                    ) != 0u8
+                            {
+                                continue;
+                            }
+                            if tp.alive and (tp.kind matches .text_hot) {
+                                if next_depth < entry_depth.get(tl).unwrap() {
+                                    entry_depth.set(tl, next_depth);
+                                }
+                                if not hot_reachable.get(tl).unwrap() {
+                                    hot_reachable.set(tl, true);
+                                    queue.try_push(tl)!;
+                                }
                             }
                         }
                     }
@@ -427,13 +462,12 @@ where
         let p = placed[gidx].*;
         let h = headers[p.cgu_idx].*;
         let imp_ids = cgu_import_sym_ids.get_ref(p.cgu_idx).unwrap();
-        var saw_imported_bb_edge = false;
+        var saw_hot_bb_edge = false;
         var max_direct_w = 0u32;
 
         for ei in 0usize..h.bb_edges.len() {
             let e = h.bb_edges.get(ei).unwrap();
             let .imported { index } = e.to_target else { continue; }
-            saw_imported_bb_edge = true;
             continue while e.weight == 0u32;
             let from_bb = e.from_bb.as(usize);
             if from_bb < h.bb_layout.len() {
@@ -441,6 +475,7 @@ where
                 continue while bb.section_idx != p.local_sec_idx
                     or builtin.math.bit_and(bb.flags, BB_FLAG_COLD) != 0u16;
             }
+            saw_hot_bb_edge = true;
             let imp_i = index.as(usize);
             continue while imp_i >= imp_ids.len();
             let gid = imp_ids.get(imp_i).unwrap();
@@ -465,7 +500,7 @@ where
         -- Soft proximity edges for address-taken hot closures/evidence/bound functions
         -- referenced via RIP-relative LEA (absent from direct `call_sym` `bb_edges`):
         -- pack them with their creating/calling hot function instead of sinking to `.text` tail.
-        if saw_imported_bb_edge {
+        if saw_hot_bb_edge {
             let soft_w = (max_direct_w / 4u32).max(1u32);
             for im_i in 0usize..imp_ids.len() {
                 let gid = imp_ids.get(im_i).unwrap();
@@ -489,9 +524,10 @@ where
             }
         }
 
-        -- Fallback for CGUs without recorded imported `bb_edges` (e.g. hand-built stubs):
-        -- add unit-weight edges from `cgu_import_sym_ids` to live `.text_hot` targets only.
-        if not saw_imported_bb_edge {
+        -- Fallback for CGUs without recorded hot imported `bb_edges` (e.g. hand-built stubs
+        -- or a cold-body-split `main`): add unit-weight edges from `cgu_import_sym_ids` to
+        -- live `.text_hot` targets only.
+        if not saw_hot_bb_edge {
             for im_i in 0usize..imp_ids.len() {
                 let gid = imp_ids.get(im_i).unwrap();
                 let slot = symtab.slot_ref(gid).unwrap();
