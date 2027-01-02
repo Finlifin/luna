@@ -929,12 +929,20 @@ where use std.mem.alloc_binding
                 },
                 (.unknown, _) or (_, .unknown) => .unknown,
                 (_, .const_int { value: b, ty: bty }) => {
-                    if val_unsigned_upper_bound(graph, lv, .pointer_bits = ptr_bits) is umax? do {
-                        let bm = if scalar_int_info(bty, .pointer_bits = ptr_bits) is (wb, false)? do {
-                            mask_to_width(b, wb)
-                        } else {
-                            b
+                    let bm = if scalar_int_info(bty, .pointer_bits = ptr_bits) is (wb, false)? do {
+                        mask_to_width(b, wb)
+                    } else {
+                        b
+                    }
+                    if bm == 0u64 {
+                        if cmp_k == .ult {
+                            return LatVal.const_int { value: 0u64, ty: hot.result_ty }
                         }
+                        if cmp_k == .uge {
+                            return LatVal.const_int { value: 1u64, ty: hot.result_ty }
+                        }
+                    }
+                    if val_unsigned_upper_bound(graph, lv, .pointer_bits = ptr_bits) is umax? do {
                         if eval_unsigned_bound_cmp(cmp_k, umax, bm) is out? do {
                             return LatVal.const_int { value: out, ty: hot.result_ty }
                         }
@@ -942,12 +950,20 @@ where use std.mem.alloc_binding
                     .overdefined
                 },
                 (.const_int { value: a, ty: aty }, _) => {
-                    if val_unsigned_upper_bound(graph, rv, .pointer_bits = ptr_bits) is umax? do {
-                        let am = if scalar_int_info(aty, .pointer_bits = ptr_bits) is (wa, false)? do {
-                            mask_to_width(a, wa)
-                        } else {
-                            a
+                    let am = if scalar_int_info(aty, .pointer_bits = ptr_bits) is (wa, false)? do {
+                        mask_to_width(a, wa)
+                    } else {
+                        a
+                    }
+                    if am == 0u64 {
+                        if cmp_k == .ugt {
+                            return LatVal.const_int { value: 0u64, ty: hot.result_ty }
                         }
+                        if cmp_k == .ule {
+                            return LatVal.const_int { value: 1u64, ty: hot.result_ty }
+                        }
+                    }
+                    if val_unsigned_upper_bound(graph, rv, .pointer_bits = ptr_bits) is umax? do {
                         let swapped = cmp_k match {
                             .ult => FlowCmpKind.ugt,
                             .ule => FlowCmpKind.uge,

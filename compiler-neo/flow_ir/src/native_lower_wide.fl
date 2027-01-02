@@ -208,14 +208,16 @@ impl:wide FlowLowerer {
             let bits = self.emit_int_binop(rid, .bit_and, .wrapping, word, changed, diff, span, inst);
             let zero = self.emit_const_int(rid, word, 0u64, span);
             self.emit_scalar_cmp(rid, .slt, flag, bits, zero, span, inst)
+        } else if sub {
+            -- Unsigned 128-bit borrow: `(ah < bh) | ((ah - bh) < borrow)`.
+            let ov_a = self.emit_scalar_cmp(rid, .ult, flag, ah, bh, span, inst);
+            let ov_b = self.emit_scalar_cmp(rid, .ult, flag, partial, extra, span, inst);
+            self.emit_int_binop(rid, .bit_or, .wrapping, flag, ov_a, ov_b, span, inst)
         } else {
-            -- Equal high limbs leave the low-limb carry as the tie breaker.
-            let left = if sub { ah } else { high }
-            let right = if sub { bh } else { ah }
-            let less = self.emit_scalar_cmp(rid, .ult, flag, left, right, span, inst);
-            let equal = self.emit_scalar_cmp(rid, .eq, flag, left, right, span, inst);
-            let tie = self.emit_int_binop(rid, .bit_and, .wrapping, flag, equal, carry, span, inst);
-            self.emit_int_binop(rid, .bit_or, .wrapping, flag, less, tie, span, inst)
+            -- Unsigned 128-bit carry: `((ah + bh) < ah) | ((ah + bh + carry) < (ah + bh))`.
+            let ov_a = self.emit_scalar_cmp(rid, .ult, flag, partial, ah, span, inst);
+            let ov_b = self.emit_scalar_cmp(rid, .ult, flag, high, partial, span, inst);
+            self.emit_int_binop(rid, .bit_or, .wrapping, flag, ov_a, ov_b, span, inst)
         };
         (low, high, overflow)
     }
@@ -262,9 +264,10 @@ impl:wide FlowLowerer {
             let high = self.emit_int_binop(rid, op, .wrapping, word, ah, bh, span, inst);
             return self.wide_pair(rid, low, high, span, inst);
         }
-        if op == .int_mul and (not checked or ty.term() == TermId.ty_u128) {
+        if op == .int_mul {
             let word = self.ty_u64.*;
             let flag = self.ty_bool.*;
+            let signed = ty.term() == TermId.ty_i128;
             let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
             let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);
             let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, inst);
@@ -276,24 +279,74 @@ impl:wide FlowLowerer {
             let hi_mid = self.emit_int_binop(rid, .int_add, .wrapping, word, hi_base, cross1, span, inst);
             let high = self.emit_int_binop(rid, .int_add, .wrapping, word, hi_mid, cross2, span, inst);
             if checked {
-                -- Exact unsigned 128-bit overflow check:
-                --   (ah != 0 & bh != 0) | ((mulhi_u(al, bh) | mulhi_u(ah, bl)) != 0)
-                --   | (hi_mid < hi_base) | (high < hi_mid)
-                -- When operands are widened from u64 (ah == 0, bh == 0), SCCP folds
-                -- every term to false and eliminates the trap branch completely.
-                let zero = self.emit_const_int(rid, word, 0u64, span);
-                let ah_nz = self.emit_scalar_cmp(rid, .ne, flag, ah, zero, span, inst);
-                let bh_nz = self.emit_scalar_cmp(rid, .ne, flag, bh, zero, span, inst);
-                let both_hi = self.emit_int_binop(rid, .bit_and, .wrapping, flag, ah_nz, bh_nz, span, inst);
                 let c1_hi = self.emit_int_binop(rid, .int_mulhi_u, .wrapping, word, al, bh, span, inst);
                 let c2_hi = self.emit_int_binop(rid, .int_mulhi_u, .wrapping, word, ah, bl, span, inst);
-                let cross_hi_bits = self.emit_int_binop(rid, .bit_or, .wrapping, word, c1_hi, c2_hi, span, inst);
-                let cross_hi = self.emit_scalar_cmp(rid, .ne, flag, cross_hi_bits, zero, span, inst);
                 let ov1 = self.emit_scalar_cmp(rid, .ult, flag, hi_mid, hi_base, span, inst);
                 let ov2 = self.emit_scalar_cmp(rid, .ult, flag, high, hi_mid, span, inst);
-                let ov_a = self.emit_int_binop(rid, .bit_or, .wrapping, flag, both_hi, cross_hi, span, inst);
-                let ov_b = self.emit_int_binop(rid, .bit_or, .wrapping, flag, ov1, ov2, span, inst);
-                let failed = self.emit_int_binop(rid, .bit_or, .wrapping, flag, ov_a, ov_b, span, inst);
+                let failed = if not signed {
+                    -- Exact unsigned 128-bit overflow check:
+                    --   (ah != 0 & bh != 0) | ((mulhi_u(al, bh) | mulhi_u(ah, bl)) != 0)
+                    --   | (hi_mid < hi_base) | (high < hi_mid)
+                    -- When operands are widened from u64 (ah == 0, bh == 0), SCCP folds
+                    -- every term to false and eliminates the trap branch completely.
+                    let zero = self.emit_const_int(rid, word, 0u64, span);
+                    let ah_nz = self.emit_scalar_cmp(rid, .ne, flag, ah, zero, span, inst);
+                    let bh_nz = self.emit_scalar_cmp(rid, .ne, flag, bh, zero, span, inst);
+                    let both_hi = self.emit_int_binop(rid, .bit_and, .wrapping, flag, ah_nz, bh_nz, span, inst);
+                    let cross_hi_bits = self.emit_int_binop(rid, .bit_or, .wrapping, word, c1_hi, c2_hi, span, inst);
+                    let cross_hi = self.emit_scalar_cmp(rid, .ne, flag, cross_hi_bits, zero, span, inst);
+                    let ov_a = self.emit_int_binop(rid, .bit_or, .wrapping, flag, both_hi, cross_hi, span, inst);
+                    let ov_b = self.emit_int_binop(rid, .bit_or, .wrapping, flag, ov1, ov2, span, inst);
+                    self.emit_int_binop(rid, .bit_or, .wrapping, flag, ov_a, ov_b, span, inst)
+                } else {
+                    -- Exact signed 128-bit overflow check via upper 128 bits `(p3, p2)` of the
+                    -- 256-bit signed product:
+                    --   (u3, u2) = (ah * bh) + c1_hi + c2_hi + ov1 + ov2
+                    --   (p3, p2) = (u3, u2) - (ah < 0 ? (bh, bl) : 0) - (bh < 0 ? (ah, al) : 0)
+                    --   overflow iff p2 != (high >>s 63) or p3 != (high >>s 63).
+                    let d_lo = self.emit_int_binop(rid, .int_mul, .wrapping, word, ah, bh, span, inst);
+                    let d_hi = self.emit_int_binop(rid, .int_mulhi_u, .wrapping, word, ah, bh, span, inst);
+                    let s1 = self.emit_int_binop(rid, .int_add, .wrapping, word, d_lo, c1_hi, span, inst);
+                    let c_a_b = self.emit_scalar_cmp(rid, .ult, flag, s1, d_lo, span, inst);
+                    let c_a = self.emit_scalar_conv(rid, .identity, word, c_a_b, span, inst);
+                    let s2 = self.emit_int_binop(rid, .int_add, .wrapping, word, s1, c2_hi, span, inst);
+                    let c_b_b = self.emit_scalar_cmp(rid, .ult, flag, s2, s1, span, inst);
+                    let c_b = self.emit_scalar_conv(rid, .identity, word, c_b_b, span, inst);
+                    let k1 = self.emit_scalar_conv(rid, .identity, word, ov1, span, inst);
+                    let k2 = self.emit_scalar_conv(rid, .identity, word, ov2, span, inst);
+                    let k12 = self.emit_int_binop(rid, .int_add, .wrapping, word, k1, k2, span, inst);
+                    let u2 = self.emit_int_binop(rid, .int_add, .wrapping, word, s2, k12, span, inst);
+                    let c_c_b = self.emit_scalar_cmp(rid, .ult, flag, u2, s2, span, inst);
+                    let c_c = self.emit_scalar_conv(rid, .identity, word, c_c_b, span, inst);
+                    let u3_a = self.emit_int_binop(rid, .int_add, .wrapping, word, d_hi, c_a, span, inst);
+                    let u3_b = self.emit_int_binop(rid, .int_add, .wrapping, word, u3_a, c_b, span, inst);
+                    let u3 = self.emit_int_binop(rid, .int_add, .wrapping, word, u3_b, c_c, span, inst);
+
+                    let sh63 = self.emit_const_int(rid, word, 63u64, span);
+                    let a_mask = self.emit_int_binop(rid, .bit_sar, .wrapping, word, ah, sh63, span, inst);
+                    let b_mask = self.emit_int_binop(rid, .bit_sar, .wrapping, word, bh, sh63, span, inst);
+                    let sub1_lo = self.emit_int_binop(rid, .bit_and, .wrapping, word, bl, a_mask, span, inst);
+                    let sub1_hi = self.emit_int_binop(rid, .bit_and, .wrapping, word, bh, a_mask, span, inst);
+                    let sub2_lo = self.emit_int_binop(rid, .bit_and, .wrapping, word, al, b_mask, span, inst);
+                    let sub2_hi = self.emit_int_binop(rid, .bit_and, .wrapping, word, ah, b_mask, span, inst);
+
+                    let t2 = self.emit_int_binop(rid, .int_sub, .wrapping, word, u2, sub1_lo, span, inst);
+                    let bw1_b = self.emit_scalar_cmp(rid, .ult, flag, u2, sub1_lo, span, inst);
+                    let bw1 = self.emit_scalar_conv(rid, .identity, word, bw1_b, span, inst);
+                    let t3_a = self.emit_int_binop(rid, .int_sub, .wrapping, word, u3, sub1_hi, span, inst);
+                    let t3 = self.emit_int_binop(rid, .int_sub, .wrapping, word, t3_a, bw1, span, inst);
+
+                    let p2 = self.emit_int_binop(rid, .int_sub, .wrapping, word, t2, sub2_lo, span, inst);
+                    let bw2_b = self.emit_scalar_cmp(rid, .ult, flag, t2, sub2_lo, span, inst);
+                    let bw2 = self.emit_scalar_conv(rid, .identity, word, bw2_b, span, inst);
+                    let p3_a = self.emit_int_binop(rid, .int_sub, .wrapping, word, t3, sub2_hi, span, inst);
+                    let p3 = self.emit_int_binop(rid, .int_sub, .wrapping, word, p3_a, bw2, span, inst);
+
+                    let sign = self.emit_int_binop(rid, .bit_sar, .wrapping, word, high, sh63, span, inst);
+                    let bad2 = self.emit_scalar_cmp(rid, .ne, flag, p2, sign, span, inst);
+                    let bad3 = self.emit_scalar_cmp(rid, .ne, flag, p3, sign, span, inst);
+                    self.emit_int_binop(rid, .bit_or, .wrapping, flag, bad2, bad3, span, inst)
+                };
                 let trap = self.alloc_child_region(rid, .gamma);
                 let valid = self.alloc_child_region(rid, .gamma);
                 self.emit_runtime_trap(trap, span, inst);
