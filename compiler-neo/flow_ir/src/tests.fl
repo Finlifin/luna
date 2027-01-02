@@ -25486,7 +25486,7 @@ test sccp_collapses_nested_void_ok_catch_rid_err_wrap_and_passthrough_tree {
                         .encode_packet(
                             [slot_v].as_slice(),
                             st_both.as_slice(),
-                            Slice<TypeId>.empty(),
+                            [ty_unit].as_slice(),
                             st_both.as_slice(),
                             [0u32, catch_rid.raw_u32(), 0u32, FLOW_RET_ABI_SRET].as_slice(),
                         ),

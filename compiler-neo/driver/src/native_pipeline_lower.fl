@@ -2100,7 +2100,7 @@ where
         continue while prof == .debug;
         pre_clean_indices.push(i);
     }
-    if backend != .llvm and not pre_clean_indices.is_empty() {
+    if (backend != .llvm or not effect_synth.synth_units.is_empty()) and not pre_clean_indices.is_empty() {
         var ran_pre_par = false;
         if workers > 1usize and pre_clean_indices.len() >= 2usize {
             var pre_errs = Vec<?MidendErrInfo>.with_capacity(pre_clean_indices.len());
