@@ -16,7 +16,7 @@ pub const EXT_TSP_SCORE_SCALE: i64 = 10000i64; -- W_ft = 1.0 -> 10000; W_fwd/W_b
 pub const EXT_TSP_FT_WEIGHT: i64 = 10000i64;
 pub const EXT_TSP_JUMP_WEIGHT: i64 = 1000i64;
 pub const EXT_TSP_MAX_SPLIT_LEN: usize = 64usize;
-pub const EXT_TSP_MAX_CLUSTER_BYTES: u64 = 262144u64; -- 256 KiB L2i / 64-entry L1 iTLB cluster budget
+pub const EXT_TSP_MAX_CLUSTER_BYTES: u64 = 32768u64; -- 32 KiB L1 I-cache cluster budget (keeps hot clusters pure)
 
 pub struct LayoutBlock {
     pub id: u32,
@@ -473,11 +473,12 @@ pub fn compute_function_ext_tsp_order(
         let combined = bytes_u.saturating_add(bytes_v);
         continue while combined > EXT_TSP_MAX_CLUSTER_BYTES and bytes_u > 0u64 and bytes_v > 0u64;
 
-        -- C3 / Propeller anti-pollution guard: do not drag a cold setup cluster into a
-        -- hot cluster over a minor edge (`w * 16 < max_out_weight[u]`) when `cv`'s density
-        -- is more than 8x lower than `cu`'s density. Density sorting in step 3 places
-        -- separate hot clusters contiguously before cold setup clusters.
-        if e.weight.as(u64).saturating_mul(16u64) < max_out_weight.get(u).unwrap().as(u64) {
+        -- C3 / Propeller anti-pollution guard: do not merge a low-density lukewarm/setup
+        -- cluster into a high-density hot cluster over a minor or non-loop edge
+        -- (`e.weight <= 8` or `w * 16 < max_out_weight[u]`) when one cluster's density
+        -- is more than 4x higher than the other's. Keeping hot clusters pure (<= 32 KiB)
+        -- allows step 3 density sorting to pack all hot clusters contiguously at `.text` head.
+        if e.weight <= 8u32 or e.weight.as(u64).saturating_mul(16u64) < max_out_weight.get(u).unwrap().as(u64) {
             let du = bytes_u.max(1u64);
             let dv = bytes_v.max(1u64);
             let wu = chain_weight.get(cu).unwrap();
@@ -485,9 +486,9 @@ pub fn compute_function_ext_tsp_order(
             let shift = if
                 du > 0xFFFF_FFFFu64 or dv > 0xFFFF_FFFFu64 or wu > 0xFFFF_FFFFu64 or wv > 0xFFFF_FFFFu64
             { 32u32 } else { 0u32 }
-            let lhs = wv.wrapping_shr(shift).saturating_mul(du.wrapping_shr(shift)).saturating_mul(8u64);
+            let lhs = wv.wrapping_shr(shift).saturating_mul(du.wrapping_shr(shift));
             let rhs = wu.wrapping_shr(shift).saturating_mul(dv.wrapping_shr(shift));
-            continue while lhs < rhs;
+            continue while lhs.saturating_mul(4u64) < rhs or rhs.saturating_mul(4u64) < lhs;
         }
 
         let u_entry = chain_has_entry.get(cu).unwrap();

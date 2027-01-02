@@ -378,6 +378,7 @@ where
     }
 
     var hot_gidxs = Vec<usize>.new();
+    var hot_addr_taken = Vec<bool>.new();
     var blocks = Vec<LayoutBlock>.new();
     for gidx in 0usize..total_secs {
         let p = placed[gidx].*;
@@ -389,6 +390,8 @@ where
 
         -- Compute hot execution weight from Region 0 `bb_layout` (excluding cold BBs).
         let h = headers[p.cgu_idx].*;
+        let toc = h.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
+        hot_addr_taken.try_push(builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) != 0u8)!;
         var w_sum = 0u64;
         for bi in 0usize..h.bb_layout.len() {
             let bb = h.bb_layout.get(bi).unwrap();
@@ -425,6 +428,7 @@ where
         let h = headers[p.cgu_idx].*;
         let imp_ids = cgu_import_sym_ids.get_ref(p.cgu_idx).unwrap();
         var saw_imported_bb_edge = false;
+        var max_direct_w = 0u32;
 
         for ei in 0usize..h.bb_edges.len() {
             let e = h.bb_edges.get(ei).unwrap();
@@ -448,7 +452,37 @@ where
                         let tl = placed[tgt].*.leader_sec.index();
                         let dst_hot = gidx_to_hot.get(tl).unwrap();
                         if dst_hot != u32.MAX and dst_hot != hi.as(u32) {
+                            if e.weight > max_direct_w {
+                                max_direct_w = e.weight;
+                            }
                             edges.try_push(LayoutEdge { from: hi.as(u32), to: dst_hot, weight: e.weight })!;
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Soft proximity edges for address-taken hot closures/evidence/bound functions
+        -- referenced via RIP-relative LEA (absent from direct `call_sym` `bb_edges`):
+        -- pack them with their creating/calling hot function instead of sinking to `.text` tail.
+        if saw_imported_bb_edge {
+            let soft_w = (max_direct_w / 4u32).max(1u32);
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_cgu() is wc? do {
+                    if slot.winner_rank() >= RANK_WEAK {
+                        let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                        if tgt < total_secs {
+                            let tl = placed[tgt].*.leader_sec.index();
+                            let dst_hot = gidx_to_hot.get(tl).unwrap();
+                            if
+                                dst_hot != u32.MAX
+                                    and dst_hot != hi.as(u32)
+                                    and hot_addr_taken.get(dst_hot.as(usize)).unwrap()
+                            {
+                                edges.try_push(LayoutEdge { from: hi.as(u32), to: dst_hot, weight: soft_w })!;
+                            }
                         }
                     }
                 }
