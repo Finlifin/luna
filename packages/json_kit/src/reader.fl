@@ -162,12 +162,73 @@ unsafe fn scan_string_clean_end_short(start: *u8, e: *u8) -> *u8 {
     cur
 }
 
+^cold
+^attrs.compilation.inline_never
+unsafe fn skip_unicode_escape_slow(p_after_u: *u8, end: *u8) -> !DeserializeErr *u8 {
+    let u1 = parse_hex4_fast(p_after_u, end);
+    return error DeserializeErr.SyntaxError while u1 == 0xFFFFFFFF;
+    var p = p_after_u.padding_add(4);
+    let h1 = u1.as(u16);
+    if is_high_surrogate(h1) {
+        return error DeserializeErr.InvalidUtf8 while end.byte_diff(p) < 6 or p.* != 92 or p.padding_add(1).* != 117;
+        let u2 = parse_hex4_fast(p.padding_add(2), end);
+        return error DeserializeErr.SyntaxError while u2 == 0xFFFFFFFF;
+        return error DeserializeErr.InvalidUtf8 while not is_low_surrogate(u2.as(u16));
+        p = p.padding_add(6);
+    } else if is_low_surrogate(h1) {
+        return error DeserializeErr.InvalidUtf8;
+    }
+    p
+}
+
+^inline_always
 unsafe fn skip_string_body_raw(start: *u8, end: *u8) -> !DeserializeErr *u8 {
     var p = start;
     let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
     while end.byte_diff(p) > 0 {
-        p = JsonRawReader.scan_string_clean_end(p, end);
-        return error DeserializeErr.UnexpectedEof while end.byte_diff(p) == 0;
+        if end.byte_diff(p) >= 64 {
+            let base = p;
+            var m64 = simd_json.find_json_escape_mask_64(base.addr());
+            if m64 == 0u64 {
+                p = scan_string_clean_tail(base.padding_add(64), end);
+                return error DeserializeErr.UnexpectedEof while end.byte_diff(p) == 0;
+            } else {
+                while m64 != 0u64 {
+                    let off = cttz_usize(m64);
+                    let hit = base.padding_add(off);
+                    let b = hit.*;
+                    return hit.padding_add(1) while b == 34;
+                    return error DeserializeErr.SyntaxError while b < 32;
+
+                    -- b == '\\' (92)
+                    let esc_p = hit.padding_add(1);
+                    return error DeserializeErr.UnexpectedEof while end.byte_diff(esc_p) == 0;
+                    let esc = esc_p.*;
+                    if esc < 128 and unesc_lut.padding_add(esc.as(usize)).* != 0 {
+                        let next_off = off.wrapping_add(2);
+                        if next_off < 64 {
+                            let keep_mask = 0xFFFFFFFFFFFFFFFFu64.wrapping_shl(next_off'bitvec[0..32].as(u32));
+                            m64 = builtin.math.bit_and(m64, keep_mask);
+                            continue;
+                        }
+                        p = base.padding_add(next_off);
+                        break;
+                    } else if esc == 117 {
+                        p = skip_unicode_escape_slow(esc_p.padding_add(1), end)!;
+                        break;
+                    } else {
+                        return error DeserializeErr.SyntaxError;
+                    }
+                }
+                if m64 == 0u64 {
+                    p = base.padding_add(64);
+                }
+                continue;
+            }
+        } else {
+            p = scan_string_clean_end_short(p, end);
+            return error DeserializeErr.UnexpectedEof while end.byte_diff(p) == 0;
+        }
         let b = p.*;
         return p.padding_add(1) while b == 34;
         return error DeserializeErr.SyntaxError while b < 32;
@@ -179,19 +240,7 @@ unsafe fn skip_string_body_raw(start: *u8, end: *u8) -> !DeserializeErr *u8 {
         if esc < 128 and unesc_lut.padding_add(esc.as(usize)).* != 0 {
             p = p.padding_add(1);
         } else if esc == 117 {
-            let u1 = parse_hex4_fast(p.padding_add(1), end);
-            return error DeserializeErr.SyntaxError while u1 == 0xFFFFFFFF;
-            p = p.padding_add(5);
-            let h1 = u1.as(u16);
-            if is_high_surrogate(h1) {
-                return error DeserializeErr.InvalidUtf8 while end.byte_diff(p) < 6 or p.* != 92 or p.padding_add(1).* != 117;
-                let u2 = parse_hex4_fast(p.padding_add(2), end);
-                return error DeserializeErr.SyntaxError while u2 == 0xFFFFFFFF;
-                return error DeserializeErr.InvalidUtf8 while not is_low_surrogate(u2.as(u16));
-                p = p.padding_add(6);
-            } else if is_low_surrogate(h1) {
-                return error DeserializeErr.InvalidUtf8;
-            }
+            p = skip_unicode_escape_slow(p.padding_add(1), end)!;
         } else {
             return error DeserializeErr.SyntaxError;
         }
@@ -1276,50 +1325,102 @@ impl JsonRawReader {
     ^attrs.compilation.inline_never
     pub fn skip_value(*self, depth: usize, max_depth: usize) -> !DeserializeErr void {
         let e = self.end.*;
+        var p = self.pos.*;
         var stack_bits: u64 = 0;
         var rel_depth: usize = 0;
 
         while true {
-            let (bp, rem) = self.skip_ws_cursor();
-            return error DeserializeErr.UnexpectedEof while rem == 0;
-            let b = bp.*;
+            if unsafe { e.byte_diff(p) } > 0 and unsafe { p.* } <= 32 {
+                p = unsafe { skip_ws_ptr(p, e) }
+            }
+            let rem = unsafe { e.byte_diff(p) }
+            if rem == 0 {
+                self.pos.* = p;
+                return error DeserializeErr.UnexpectedEof;
+            }
+            let b = unsafe { p.* }
             when {
                 b == 34 => {
-                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) } match {
+                    p = unsafe { skip_string_body_raw(p.padding_add(1), e) } match {
                         ok! => ok,
-                        error err => return error detach_deserialize_err(err),
+                        error err => {
+                            self.pos.* = p;
+                            return error detach_deserialize_err(err);
+                        },
                     }
                 },
                 b == 45 or (b >= 48 and b <= 57) => {
-                    self.pos.* = unsafe { skip_number_raw(self.pos.*, e) } match {
-                        ok! => ok,
-                        error err => return error detach_deserialize_err(err),
+                    if b == 48 and rem >= 2 {
+                        let nx = unsafe { p.padding_add(1).* }
+                        if nx == 44 or nx == 93 or nx == 125 {
+                            p = unsafe { p.padding_add(1) }
+                        } else {
+                            p = unsafe { skip_number_raw(p, e) } match {
+                                ok! => ok,
+                                error err => {
+                                    self.pos.* = p;
+                                    return error detach_deserialize_err(err);
+                                },
+                            }
+                        }
+                    } else {
+                        p = unsafe { skip_number_raw(p, e) } match {
+                            ok! => ok,
+                            error err => {
+                                self.pos.* = p;
+                                return error detach_deserialize_err(err);
+                            },
+                        }
                     }
                 },
                 b == 123 or b == 91 => {
                     let is_obj = b == 123;
                     let cur_d = depth.wrapping_add(rel_depth);
-                    return error DeserializeErr.DepthLimitExceeded while cur_d >= max_depth;
+                    if cur_d >= max_depth {
+                        self.pos.* = p;
+                        return error DeserializeErr.DepthLimitExceeded;
+                    }
                     if rel_depth == 63 {
+                        self.pos.* = p;
                         self.skip_value(cur_d, max_depth)!;
+                        p = self.pos.*;
                     } else {
-                        self.advance(1);
-                        let (np, nrem) = self.skip_ws_cursor();
-                        return error DeserializeErr.UnexpectedEof while nrem == 0;
+                        p = unsafe { p.padding_add(1) }
+                        if unsafe { e.byte_diff(p) } > 0 and unsafe { p.* } <= 32 {
+                            p = unsafe { skip_ws_ptr(p, e) }
+                        }
+                        if unsafe { e.byte_diff(p) } == 0 {
+                            self.pos.* = p;
+                            return error DeserializeErr.UnexpectedEof;
+                        }
                         let close_b: u8 = if is_obj { 125 } else { 93 }
-                        if np.* == close_b {
-                            self.advance(1);
+                        if unsafe { p.* } == close_b {
+                            p = unsafe { p.padding_add(1) }
                         } else {
                             if is_obj {
-                                return error DeserializeErr.SyntaxError while np.* != 34;
-                                self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) } match {
-                                    ok! => ok,
-                                    error err => return error detach_deserialize_err(err),
+                                if unsafe { p.* } != 34 {
+                                    self.pos.* = p;
+                                    return error DeserializeErr.SyntaxError;
                                 }
-                                let (cp, crem) = self.skip_ws_cursor();
-                                return error DeserializeErr.UnexpectedEof while crem == 0;
-                                return error DeserializeErr.SyntaxError while cp.* != 58;
-                                self.advance(1);
+                                p = unsafe { skip_string_body_raw(p.padding_add(1), e) } match {
+                                    ok! => ok,
+                                    error err => {
+                                        self.pos.* = p;
+                                        return error detach_deserialize_err(err);
+                                    },
+                                }
+                                if unsafe { e.byte_diff(p) } > 0 and unsafe { p.* } <= 32 {
+                                    p = unsafe { skip_ws_ptr(p, e) }
+                                }
+                                if unsafe { e.byte_diff(p) } == 0 {
+                                    self.pos.* = p;
+                                    return error DeserializeErr.UnexpectedEof;
+                                }
+                                if unsafe { p.* } != 58 {
+                                    self.pos.* = p;
+                                    return error DeserializeErr.SyntaxError;
+                                }
+                                p = unsafe { p.padding_add(1) }
                             }
                             let bit = 1u64.wrapping_shl(rel_depth'bitvec[0..32].as(u32));
                             stack_bits = if is_obj {
@@ -1333,54 +1434,97 @@ impl JsonRawReader {
                     }
                 },
                 b == 116 => {
-                    return error DeserializeErr.SyntaxError while rem < 4 or unsafe { bp.read_padding(0, u32, .aligned = false) } != 0x65757274;
-                    self.advance(4);
+                    if rem < 4 or unsafe { p.read_padding(0, u32, .aligned = false) } != 0x65757274 {
+                        self.pos.* = p;
+                        return error DeserializeErr.SyntaxError;
+                    }
+                    p = unsafe { p.padding_add(4) }
                 },
                 b == 102 => {
-                    return error DeserializeErr.SyntaxError while rem < 5
-                        or unsafe { bp.read_padding(0, u32, .aligned = false) } != 0x736C6166
-                        or unsafe { bp.padding_add(4).* } != 101;
-                    self.advance(5);
+                    if rem < 5 or unsafe { p.read_padding(0, u32, .aligned = false) } != 0x736C6166 or unsafe { p.padding_add(4).* } != 101 {
+                        self.pos.* = p;
+                        return error DeserializeErr.SyntaxError;
+                    }
+                    p = unsafe { p.padding_add(5) }
                 },
                 b == 110 => {
-                    return error DeserializeErr.SyntaxError while rem < 4 or unsafe { bp.read_padding(0, u32, .aligned = false) } != 0x6C6C756E;
-                    self.advance(4);
+                    if rem < 4 or unsafe { p.read_padding(0, u32, .aligned = false) } != 0x6C6C756E {
+                        self.pos.* = p;
+                        return error DeserializeErr.SyntaxError;
+                    }
+                    p = unsafe { p.padding_add(4) }
                 },
-                else => return error DeserializeErr.SyntaxError,
+                else => {
+                    self.pos.* = p;
+                    return error DeserializeErr.SyntaxError;
+                },
             }
 
             while rel_depth > 0 {
-                let (sp, srem) = self.skip_ws_cursor();
-                return error DeserializeErr.UnexpectedEof while srem == 0;
-                let sep = sp.*;
+                if unsafe { e.byte_diff(p) } > 0 and unsafe { p.* } <= 32 {
+                    p = unsafe { skip_ws_ptr(p, e) }
+                }
+                if unsafe { e.byte_diff(p) } == 0 {
+                    self.pos.* = p;
+                    return error DeserializeErr.UnexpectedEof;
+                }
+                let sep = unsafe { p.* }
                 let top_sh = rel_depth.wrapping_sub(1)'bitvec[0..32].as(u32);
                 let is_obj = (stack_bits.wrapping_shr(top_sh)'bitvec and 1u64'bitvec).as(u64) != 0;
                 let close_b: u8 = if is_obj { 125 } else { 93 }
                 if sep == close_b {
-                    self.advance(1);
+                    p = unsafe { p.padding_add(1) }
                     rel_depth = rel_depth.wrapping_sub(1);
                     continue;
                 }
-                return error DeserializeErr.SyntaxError while sep != 44;
-                self.advance(1);
-                let (ap, arem) = self.skip_ws_cursor();
-                return error DeserializeErr.UnexpectedEof while arem == 0;
+                if sep != 44 {
+                    self.pos.* = p;
+                    return error DeserializeErr.SyntaxError;
+                }
+                p = unsafe { p.padding_add(1) }
+                if unsafe { e.byte_diff(p) } > 0 and unsafe { p.* } <= 32 {
+                    p = unsafe { skip_ws_ptr(p, e) }
+                }
+                if unsafe { e.byte_diff(p) } == 0 {
+                    self.pos.* = p;
+                    return error DeserializeErr.UnexpectedEof;
+                }
                 if is_obj {
-                    return error DeserializeErr.SyntaxError while ap.* != 34;
-                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) } match {
-                        ok! => ok,
-                        error err => return error detach_deserialize_err(err),
+                    if unsafe { p.* } != 34 {
+                        self.pos.* = p;
+                        return error DeserializeErr.SyntaxError;
                     }
-                    let (cp, crem) = self.skip_ws_cursor();
-                    return error DeserializeErr.UnexpectedEof while crem == 0;
-                    return error DeserializeErr.SyntaxError while cp.* != 58;
-                    self.advance(1);
+                    p = unsafe { skip_string_body_raw(p.padding_add(1), e) } match {
+                        ok! => ok,
+                        error err => {
+                            self.pos.* = p;
+                            return error detach_deserialize_err(err);
+                        },
+                    }
+                    if unsafe { e.byte_diff(p) } > 0 and unsafe { p.* } <= 32 {
+                        p = unsafe { skip_ws_ptr(p, e) }
+                    }
+                    if unsafe { e.byte_diff(p) } == 0 {
+                        self.pos.* = p;
+                        return error DeserializeErr.UnexpectedEof;
+                    }
+                    if unsafe { p.* } != 58 {
+                        self.pos.* = p;
+                        return error DeserializeErr.SyntaxError;
+                    }
+                    p = unsafe { p.padding_add(1) }
                 } else {
-                    return error DeserializeErr.SyntaxError while ap.* == 93;
+                    if unsafe { p.* } == 93 {
+                        self.pos.* = p;
+                        return error DeserializeErr.SyntaxError;
+                    }
                 }
                 break;
             }
-            return while rel_depth == 0;
+            if rel_depth == 0 {
+                self.pos.* = p;
+                return;
+            }
         }
     }
 
