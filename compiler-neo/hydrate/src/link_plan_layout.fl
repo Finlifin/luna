@@ -545,12 +545,15 @@ where
             let v = e.to.as(usize);
             continue while u >= n_hot or v >= n_hot;
             let loop_mult: u64 = when {
-                e.weight > 64u32 => 64u64,
-                e.weight > 8u32 => 16u64,
-                e.weight > 1u32 => 4u64,
+                e.weight > 64u32 => 128u64,
+                e.weight > 8u32 => 32u64,
+                e.weight > 1u32 => 8u64,
                 else => 1u64,
             }
-            let deg = out_deg.get(u).unwrap().max(1u64);
+            -- Cap out-degree damping at 4 so high-fan-out recursive-descent dispatchers
+            -- (`expr`, `walk`, `scan`, `parse_module` with 20-50 arms) do not crush their
+            -- hot parser callees by 20x-50x per hop.
+            let deg = out_deg.get(u).unwrap().min(4u64).max(1u64);
             let base = (fn_freq.get(u).unwrap() / deg).max(1u64);
             let contrib = base.saturating_mul(loop_mult).min(max_freq);
             let nv = next_freq.get(v).unwrap().saturating_add(contrib).min(max_freq);
@@ -574,12 +577,12 @@ where
         let u = e.from.as(usize);
         if u < n_hot {
             let loop_mult: u64 = when {
-                e.weight > 64u32 => 64u64,
-                e.weight > 8u32 => 16u64,
-                e.weight > 1u32 => 4u64,
+                e.weight > 64u32 => 128u64,
+                e.weight > 8u32 => 32u64,
+                e.weight > 1u32 => 8u64,
                 else => 1u64,
             }
-            let deg = out_deg.get(u).unwrap().max(1u64);
+            let deg = out_deg.get(u).unwrap().min(4u64).max(1u64);
             let base = (fn_freq.get(u).unwrap() / deg).max(1u64);
             let prop_w = base.saturating_mul(loop_mult).min(max_freq);
             e.weight = prop_w.max(1u64).as(u32);
