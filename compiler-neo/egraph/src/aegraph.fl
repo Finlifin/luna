@@ -1571,8 +1571,9 @@ where use std.mem.alloc_binding
         outcomes self.mutate_outcomes(alloc),
     {
         let all_ones = self.integers.*.mask(ty);
-        let rhs_all_ones = if c_rhs is rv? do { all_ones == rv } else { false }
-        let lhs_all_ones = if c_lhs is lv? do { all_ones == lv } else { false }
+        let full_reg = self.integers.*.width(ty) == 64u32;
+        let rhs_all_ones = if c_rhs is rv? do { full_reg and all_ones == rv } else { false }
+        let lhs_all_ones = if c_lhs is lv? do { full_reg and all_ones == lv } else { false }
         when {
             c_rhs == 0u64 or c_lhs == 0u64 => return self.try_add_const_opt(ty, 0u64),
             rhs_all_ones => return lhs,
