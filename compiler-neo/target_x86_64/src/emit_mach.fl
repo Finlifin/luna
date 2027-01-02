@@ -68,6 +68,7 @@ use luna_pipeline.{
     IPRA_FLAG_FRAMELESS,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
     IPRA_FLAG_INDIRECT_CALL,
+    IPRA_FLAG_NORETURN,
     IpraFnSummary,
     PatchPointEntry,
     ProductPayload,
@@ -2469,6 +2470,34 @@ where
     }
 }
 
+fn is_noreturn_mach_func(func: *MachFunc<.A = FA, .allocator = fa>) -> bool
+where
+    use std.mem.alloc_binding as { A = FA, alloc = fa },
+    outcomes read(func, .heap) and system(),
+{
+    let n_blocks = func.block_count();
+    return false while n_blocks == 0usize;
+    var has_sink_terminator = false;
+    for bi in 0usize..n_blocks {
+        let bid? = MachBlockId.from_index(bi) else { continue; }
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            let row? = func.inst_row(insts[ii].*) else { continue; }
+            let op? = X86MachOp.from_code(row.opcode) else { continue; }
+            op match {
+                .ret or .jmp_sym or .jmp_r => return false,
+                .ud2 => { has_sink_terminator = true; },
+                _ => {
+                    if row.flags.is_call and func.block_succ_slice(bid).is_empty() {
+                        has_sink_terminator = true;
+                    }
+                },
+            }
+        }
+    }
+    has_sink_terminator
+}
+
 fn try_seal_mach_cgu_product(
     func: *MachFunc<.A = FA, .allocator = fa>,
     config: EmitMachConfig,
@@ -2594,6 +2623,9 @@ where
     if frameless {
         ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_FRAMELESS'bitvec).as(u8);
     }
+    }
+    if is_noreturn_mach_func(func) {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_NORETURN'bitvec).as(u8);
     }
     let clamped_callees = if prod_relocs.len() > u32.MAX.as(usize) {
         u32.MAX

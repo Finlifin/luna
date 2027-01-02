@@ -1430,12 +1430,23 @@ where use std.mem.alloc_binding
                     self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
                 } else if not is_signed {
                     -- Checked unsigned 128x128 -> 128 multiply using `mul r64` + `jc trap_lbl`.
+                    -- Fast path when both high limbs are zero (`u64 * u64 -> u128` never overflows):
+                    -- executes a single `mul rcx` with zero overflow traps!
                     let tl = trap_lbl.unwrap();
+                    let slow_hi_lbl = self.try_alloc_label()!;
                     let ok_hi_lbl = self.try_alloc_label()!;
+                    let store_lbl = self.try_alloc_label()!;
                     self.try_mov_rm64(Gpr64.r9, MemAddr.disp(Gpr64.rsi, 0i32))!;
                     self.try_mov_rm64(Gpr64.r10, MemAddr.disp(Gpr64.rsi, 8i32))!;
                     self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
                     self.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r10)!;
+                    self.try_or_rr64(Gpr64.rax, Gpr64.r11)!;
+                    self.try_jcc_label(CondCode.ne, slow_hi_lbl)!;
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r9)!;
+                    self.try_mul_r64(Gpr64.rcx)!;
+                    self.try_jmp_label(store_lbl)!;
+                    self.bind_label(slow_hi_lbl)!;
                     self.try_test_rr64(Gpr64.r10, Gpr64.r10)!;
                     self.try_jcc_label(CondCode.e, ok_hi_lbl)!;
                     self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
@@ -1454,6 +1465,7 @@ where use std.mem.alloc_binding
                     self.try_mul_r64(Gpr64.rcx)!;
                     self.try_add_rr64(Gpr64.rdx, Gpr64.r10)!;
                     self.try_jcc_label(CondCode.b, tl)!;
+                    self.bind_label(store_lbl)!;
                     self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
                     self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
                 } else {

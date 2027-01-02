@@ -373,6 +373,113 @@ where use std.mem.alloc_binding
         }
     }
 
+    fn trace_block_copy_src(
+        *self,
+        insts: Slice<MachInstId>,
+        limit: usize,
+        v: VReg,
+    ) -> VReg {
+        let start = if limit > 24usize { limit - 24usize } else { 0usize }
+        var cur = v;
+        var idx = limit;
+        while idx > start {
+            idx -= 1usize;
+            let iid = insts[idx].*;
+            let row? = self.func.inst_row(iid) else { continue; }
+            continue while not row.flags.is_copy or row.opcode != X86MachOp.mov_rr64.code();
+            let ops = self.func.inst_operands(iid);
+            continue while ops.len() < 2usize;
+            if ops[0usize].*.as_vreg() == cur {
+                if ops[1usize].*.as_vreg() is src? do {
+                    cur = src;
+                }
+            }
+        }
+        cur
+    }
+
+    fn vreg_used_in_inst_range(
+        *self,
+        insts: Slice<MachInstId>,
+        from: usize,
+        to: usize,
+        v: VReg,
+    ) -> bool {
+        for idx in from..to {
+            let ops = self.func.inst_operands(insts[idx].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.is_use() and op.as_vreg() == v {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn try_fuse_prior_mulhi_for_mul(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        l_r: VReg,
+        r_r: VReg,
+        dst: VReg,
+    ) -> ![AllocErr, X86CodegenErr] bool {
+        let sl = insts.as_slice();
+        let n = sl.len();
+        let norm_l = self.trace_block_copy_src(sl, n, l_r);
+        let norm_r = self.trace_block_copy_src(sl, n, r_r);
+        let start = if n > 24usize { n - 24usize } else { 0usize }
+        var idx = n;
+        while idx > start {
+            idx -= 1usize;
+            let iid = sl[idx].*;
+            let row? = self.func.inst_row(iid) else { continue; }
+            continue while row.opcode != X86MachOp.mulhi_u64.code()
+                and row.opcode != X86MachOp.mulhi_s64.code();
+            let ops = self.func.inst_operands(iid);
+            continue while ops.len() < 4usize;
+            let a_v? = ops[1usize].*.as_vreg() else { continue; }
+            let b_v? = ops[2usize].*.as_vreg() else { continue; }
+            let lo_tmp? = ops[3usize].*.as_vreg() else { continue; }
+            let a_orig = self.trace_block_copy_src(sl, idx, a_v);
+            let b_orig = self.trace_block_copy_src(sl, idx, b_v);
+            let matched =
+                (a_orig == norm_l and b_orig == norm_r) or (a_orig == norm_r and b_orig == norm_l);
+            continue while not matched;
+            -- Find the `mov_rr64(lo_saved, lo_tmp)` emitted right after `mulhi` so we reuse
+            -- the virtual copy rather than pinning `rax` across intervening instructions.
+            let look_end = (idx + 4usize).min(n);
+            for k in (idx + 1usize)..look_end {
+                let cid = sl[k].*;
+                let crow? = self.func.inst_row(cid) else { continue; }
+                continue while not crow.flags.is_copy or crow.opcode != X86MachOp.mov_rr64.code();
+                let cops = self.func.inst_operands(cid);
+                continue while cops.len() < 2usize;
+                if cops[1usize].*.as_vreg() == lo_tmp {
+                    if cops[0usize].*.as_vreg() is lo_saved? do {
+                        var cf = MachInstFlags.empty();
+                        cf.is_copy = true;
+                        let mov_id = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.mov_rr64.code(),
+                                [
+                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.use_reg(lo_saved, RegClass.gpr64),
+                                ].as_slice(),
+                                .flags = cf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(mov_id)!;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn try_lower_mulhi64(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
@@ -381,10 +488,60 @@ where use std.mem.alloc_binding
         r_r: VReg,
         dst: VReg,
     ) -> ![AllocErr, X86CodegenErr] void {
+        -- Check if an immediately preceding `imul_rr64(prev_lo, l_r, r_r)` in this block
+        -- computed the low 64 bits of the same product with no intervening use of `prev_lo`.
+        -- Fusing both into one `mul`/`imul` halves multiply uops for 128-bit arithmetic!
+        var fused_lo_idx: ?usize = null;
+        var fused_lo_vreg: ?VReg = null;
+        let cur_len = insts.len();
+        let scan_start = if cur_len > 24usize { cur_len - 24usize } else { 0usize }
+        var si = cur_len;
+        while si > scan_start {
+            si -= 1usize;
+            let pid = insts.get(si).unwrap();
+            let prow? = self.func.inst_row(pid) else { continue; }
+            continue while prow.opcode != X86MachOp.imul_rr64.code();
+            let pops = self.func.inst_operands(pid);
+            continue while pops.len() < 3usize;
+            let prev_lo? = pops[0usize].*.as_vreg() else { continue; }
+            let pl? = pops[1usize].*.as_vreg() else { continue; }
+            let pr? = pops[2usize].*.as_vreg() else { continue; }
+            let sl = insts.as_slice();
+            let norm_l = self.trace_block_copy_src(sl, cur_len, l_r);
+            let norm_r = self.trace_block_copy_src(sl, cur_len, r_r);
+            let pl_orig = self.trace_block_copy_src(sl, si, pl);
+            let pr_orig = self.trace_block_copy_src(sl, si, pr);
+            let matched =
+                (pl_orig == norm_l and pr_orig == norm_r) or (pl_orig == norm_r and pr_orig == norm_l);
+            continue while not matched;
+            continue while self.vreg_used_in_inst_range(sl, si + 1usize, cur_len, prev_lo);
+            fused_lo_idx = si;
+            fused_lo_vreg = prev_lo;
+            break;
+        }
+        if fused_lo_idx is rm_idx? do {
+            var k = rm_idx;
+            while k + 1usize < insts.len() {
+                insts.set(k, insts.get(k + 1usize).unwrap());
+                k += 1usize;
+            }
+            let _ = insts.pop();
+        }
+
         let a_copy = self.try_copy_gpr(insts, l_r)!;
         let b_copy = self.try_copy_gpr(insts, r_r)!;
         let hi_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
             _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let lo_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let lo_dst = if fused_lo_vreg is prev? do {
+            prev
+        } else {
+            self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
         }
         let mop = if bin_op == .int_mulhi_u { X86MachOp.mulhi_u64 } else { X86MachOp.mulhi_s64 }
         var mf = MachInstFlags.empty();
@@ -397,7 +554,7 @@ where use std.mem.alloc_binding
                     MachOperand.fixed_def_reg(hi_tmp, RegClass.gpr64, PReg.gp(2u8).unwrap()),
                     MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, PReg.gp(0u8).unwrap()),
                     MachOperand.use_reg(b_copy, RegClass.gpr64),
-                    MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
+                    MachOperand.fixed_def_reg(lo_tmp, RegClass.gpr64, PReg.gp(0u8).unwrap()),
                 ].as_slice(),
                 .flags = mf,
             )! {
@@ -415,7 +572,18 @@ where use std.mem.alloc_binding
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
+        let lcid = self
+            .func
+            .try_push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(lo_dst, RegClass.gpr64), MachOperand.use_reg(lo_tmp, RegClass.gpr64)]
+                    .as_slice(),
+                .flags = cf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
         insts.try_push(mid)!;
         insts.try_push(cid)!;
+        insts.try_push(lcid)!;
     }
 }

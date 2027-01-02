@@ -31,7 +31,7 @@ use luna_mach_ir.{
     allocate_chordal,
     verify_allocation,
 }
-use luna_pipeline.{HydrateGroupId, IPRA_FLAG_INDIRECT_CALL, SectionKind}
+use luna_pipeline.{HydrateGroupId, IPRA_FLAG_INDIRECT_CALL, IPRA_FLAG_NORETURN, SectionKind}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use std.prelude.*;
 use tests.make_test_cgu_key;
@@ -697,6 +697,37 @@ test direct_call_split_emits_per_callsite_callee_import_idx_even_with_indirect_c
     }
     std.panic.assert_eq(k1_count, 1usize);
     std.panic.assert_eq(k0_count, 2usize);
+    std
+        .panic
+        .assert_eq(builtin.math.bit_and(out.product.header.ipra.abi_flags, IPRA_FLAG_NORETURN), 0u8);
+}
+
+test noreturn_func_sets_ipra_flag_noreturn_while_returning_func_does_not {
+    var f = MachFunc.new(SymId.empty);
+    f.call_conv = .flurry_fast;
+    let entry = f.add_block().unwrap();
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+    tf.has_side_effect = true;
+    let trap_i = f.push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = tf).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [trap_i].as_slice(), regs, blocks, blocks, regs).unwrap();
+
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )
+            .unwrap();
+    std
+        .panic
+        .assert(builtin.math.bit_and(out.product.header.ipra.abi_flags, IPRA_FLAG_NORETURN) != 0u8);
 }
 
 test gamma_branch_cold_noreturn_arm_lowers_hot_fallthrough_and_splits_text_cold {

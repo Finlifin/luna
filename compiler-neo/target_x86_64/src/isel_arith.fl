@@ -2116,6 +2116,10 @@ where use std.mem.alloc_binding
                         self.node_sib_disp.set(out_slot, 0i32);
                     }
                 }
+                if bin_op == .int_mul and not use_w32 {
+                    let fused = self.try_fuse_prior_mulhi_for_mul(insts, l_r, r_r, dst)!;
+                    return while fused;
+                }
                 let op = if use_w32 {
                     bin_op match {
                         .int_add => X86MachOp.add_rr32,
