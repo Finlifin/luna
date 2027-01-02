@@ -21895,3 +21895,582 @@ test mem2reg_forwards_80b_byval_arg_copy_and_narrows_wide_field_reads {
         std.panic.assert_eq(g.packet_val_in(rdpkt, 0usize).unwrap(), s0_v);
     };
 }
+
+test sccp_folds_u8_bool_scalar_cmp_and_collapses_gamma_err_wrap_elim {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let cold = w8_cold();
+
+    var g = FlowGraph.new(test_phys_key(960u32), SymId.empty);
+    let sret_a0 = g.alloc_region_arg_val().unwrap();
+    let cond_arg = g.alloc_region_arg_val().unwrap();
+    let c0 = StateChainId.root_io;
+    let c1 = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let io_c1 = [c0, c1];
+    let st_slice = g.push_extra_words([c0.raw_u32(), c1.raw_u32()].as_slice());
+
+    var top = FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: .p1,
+        owner_node: null,
+        parent: null,
+        args: g.push_extra_words([sret_a0.raw_u32(), cond_arg.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY,
+        state_in: st_slice,
+        state_out: st_slice,
+        nodes: ExtraSlice.EMPTY,
+    }
+    let root = g.append_region(top);
+    g.root_region = root;
+
+    -- 1. `scalar_cmp(eq, const_int(u8, 1), const_int(bool, 1))` must fold to `true`.
+    let c_u8_1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u8,
+                    data: 1u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_bool_1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_bool,
+                    data: 1u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let cmp_u8_bool =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(c_u8_1.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_bool_1.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowCmpKind.eq.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    -- 2. `gamma_branch(cond) { err_wrap(tag=1, 1B, slot=24) } { err_wrap(tag=0, ok_slot, 16B, slot=24) }`
+    --    followed by `mem_store(tmp_24, G, 0, 24)` + propagating `err_elim(tmp_24, sret_a0)` (SRET 32B).
+    let ok_slot =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 16u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ok_slot_v = FlowValId.out_at(ok_slot.raw_u32()).unwrap();
+    let tmp_slot =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 24u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let tmp_slot_v = FlowValId.out_at(tmp_slot.raw_u32()).unwrap();
+
+    var arm_tpl = FlowRegionRow {
+        kind: .gamma,
+        purity_bound: .p1,
+        owner_node: null,
+        parent: root,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: st_slice,
+        state_out: st_slice,
+        nodes: ExtraSlice.EMPTY,
+    }
+    let r_err = g.append_region(arm_tpl);
+    let r_ok = g.append_region(arm_tpl);
+
+    let err_code =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r_err,
+                    result_ty: ty_u8,
+                    data: 1u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ew_err =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_wrap,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_err,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(err_code.raw_u32()).unwrap()].as_slice(),
+                            [c0].as_slice(),
+                            [ty_u64].as_slice(),
+                            [c0].as_slice(),
+                            [1u32, 1u32, 24u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c42 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r_ok,
+                    result_ty: ty_u64,
+                    data: 42u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let st_ok =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_ok,
+                    result_ty: ty_unit,
+                    data: g
+                        .encode_packet(
+                            [ok_slot_v, FlowValId.out_at(c42.raw_u32()).unwrap()].as_slice(),
+                            [c0].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [c0].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ew_ok =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_wrap,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_ok,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [ok_slot_v].as_slice(),
+                            [c0].as_slice(),
+                            [ty_u64].as_slice(),
+                            [c0].as_slice(),
+                            [0u32, 16u32, 24u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let g_br =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [cond_arg].as_slice(),
+                            io_c1.as_slice(),
+                            [ty_u64].as_slice(),
+                            io_c1.as_slice(),
+                            [r_err.raw_u32(), r_ok.raw_u32()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    arm_tpl.owner_node = g_br;
+    arm_tpl.nodes = g.push_extra_words([err_code.raw_u32(), ew_err.raw_u32()].as_slice());
+    arm_tpl.results = g.push_extra_words([FlowValId.out_at(ew_err.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(r_err, arm_tpl));
+    arm_tpl.nodes = g.push_extra_words([c42.raw_u32(), st_ok.raw_u32(), ew_ok.raw_u32()].as_slice());
+    arm_tpl.results = g.push_extra_words([FlowValId.out_at(ew_ok.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(r_ok, arm_tpl));
+
+    let copy_tmp =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty_unit,
+                    data: g
+                        .encode_packet(
+                            [tmp_slot_v, FlowValId.out_at(g_br.raw_u32()).unwrap()].as_slice(),
+                            io_c1.as_slice(),
+                            Slice<TypeId>.empty(),
+                            io_c1.as_slice(),
+                            [0u32, 24u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let elim =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_elim,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [tmp_slot_v, sret_a0].as_slice(),
+                            io_c1.as_slice(),
+                            [ty_u64].as_slice(),
+                            io_c1.as_slice(),
+                            [1u32, 0u32, 16u32, FLOW_RET_ABI_SRET, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let rd_ok =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(elim.raw_u32()).unwrap()].as_slice(),
+                            [c1].as_slice(),
+                            [ty_u64].as_slice(),
+                            [c1].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ret_wrap =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_wrap,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(rd_ok.raw_u32()).unwrap()].as_slice(),
+                            [c1].as_slice(),
+                            [ty_u64].as_slice(),
+                            [c1].as_slice(),
+                            [0u32, 8u32, 32u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let ret_exit =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(ret_wrap.raw_u32()).unwrap(), sret_a0].as_slice(),
+                            [c1].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [c1].as_slice(),
+                            [FLOW_RET_ABI_SRET, 32u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    top.nodes =
+        g
+            .push_extra_words(
+                [
+                    c_u8_1.raw_u32(),
+                    c_bool_1.raw_u32(),
+                    cmp_u8_bool.raw_u32(),
+                    ok_slot.raw_u32(),
+                    tmp_slot.raw_u32(),
+                    g_br.raw_u32(),
+                    copy_tmp.raw_u32(),
+                    elim.raw_u32(),
+                    rd_ok.raw_u32(),
+                    ret_wrap.raw_u32(),
+                    ret_exit.raw_u32(),
+                ].as_slice(),
+            );
+    top.results = g.push_extra_words([FlowValId.out_at(cmp_u8_bool.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(root, top));
+    verify_flow_graph(g.ref).unwrap();
+
+    let rep = sccp.run_flow_sccp_and_copy_prop(g.ref, sccp.SccpConfig.for_pointer_bytes(8u32)).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+
+    -- Verify `1u8 == 1bool` folded to `const_int(1)` and `gamma+err_wrap+copy+err_elim` collapsed!
+    std.panic.assert(rep.constants_folded >= 1u32);
+    std.panic.assert(rep.gammas_folded >= 1u32);
+    let cmp_hot = g.hot_row(cmp_u8_bool).unwrap();
+    std.panic.assert_eq(cmp_hot.op, .const_int);
+    std.panic.assert_eq(cmp_hot.data, 1u64);
+    std.panic.assert(g.flags_of(copy_tmp).unwrap().is_dead);
+    std.panic.assert(g.flags_of(tmp_slot).unwrap().is_dead);
+    std.panic.assert(g.flags_of(elim).unwrap().is_dead);
+    std.panic.assert(g.flags_of(ew_ok).unwrap().is_dead);
+    let rdpkt = g.decode_packet(rd_ok).unwrap();
+    std.panic.assert_eq(g.packet_val_in(rdpkt, 0usize).unwrap(), ok_slot_v);
+}
+
+test native_inline_lowers_and_splices_sret_callee_with_err_elim {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let cold = w8_cold();
+
+    -- Build an SRET(32B) callee with a propagating `err_elim(src, a0)` (ok_w=8, err_max=24 -> 32B).
+    var callee = FlowGraph.new(test_phys_key(961u32), SymId.empty);
+    let c_a0 = callee.alloc_region_arg_val().unwrap();
+    let c_src = callee.alloc_region_arg_val().unwrap();
+    let c_s0 = StateChainId.root_io;
+    let c_s1 = callee.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let c_st = [c_s0, c_s1];
+    let c_st_slice = callee.push_extra_words([c_s0.raw_u32(), c_s1.raw_u32()].as_slice());
+    var c_top = FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: .p1,
+        owner_node: null,
+        parent: null,
+        args: callee.push_extra_words([c_a0.raw_u32(), c_src.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY,
+        state_in: c_st_slice,
+        state_out: c_st_slice,
+        nodes: ExtraSlice.EMPTY,
+    }
+    let c_root = callee.append_region(c_top);
+    callee.root_region = c_root;
+    let c_elim =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_elim,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: c_root,
+                    result_ty: ty_u64,
+                    data: callee
+                        .encode_packet(
+                            [c_src, c_a0].as_slice(),
+                            c_st.as_slice(),
+                            [ty_u64].as_slice(),
+                            c_st.as_slice(),
+                            [1u32, 0u32, 8u32, FLOW_RET_ABI_SRET, 24u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_wrap =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_wrap,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: c_root,
+                    result_ty: ty_u64,
+                    data: callee
+                        .encode_packet(
+                            [FlowValId.out_at(c_elim.raw_u32()).unwrap()].as_slice(),
+                            [c_s1].as_slice(),
+                            [ty_u64].as_slice(),
+                            [c_s1].as_slice(),
+                            [0u32, 8u32, 32u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_exit =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: c_root,
+                    result_ty: ty_u64,
+                    data: callee
+                        .encode_packet(
+                            [FlowValId.out_at(c_wrap.raw_u32()).unwrap(), c_a0].as_slice(),
+                            [c_s1].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [c_s1].as_slice(),
+                            [FLOW_RET_ABI_SRET, 32u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    c_top.nodes = callee.push_extra_words([c_elim.raw_u32(), c_wrap.raw_u32(), c_exit.raw_u32()].as_slice());
+    expect_flow_void(callee.try_update_region_row(c_root, c_top));
+    verify_flow_graph(callee.ref).unwrap();
+
+    -- Build a caller invoking `callee` with a 32B sret `stack_slot`.
+    var caller = FlowGraph.new(test_phys_key(962u32), SymId.empty);
+    let arg_src = caller.alloc_region_arg_val().unwrap();
+    let p_s0 = StateChainId.root_io;
+    let p_s1 = caller.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let p_st = [p_s0, p_s1];
+    let p_st_slice = caller.push_extra_words([p_s0.raw_u32(), p_s1.raw_u32()].as_slice());
+    var p_top = FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: .p1,
+        owner_node: null,
+        parent: null,
+        args: caller.push_extra_words([arg_src.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY,
+        state_in: p_st_slice,
+        state_out: p_st_slice,
+        nodes: ExtraSlice.EMPTY,
+    }
+    let p_root = caller.append_region(p_top);
+    caller.root_region = p_root;
+    let sret_slot =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: p_root,
+                    result_ty: ty_u64,
+                    data: 32u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let sret_v = FlowValId.out_at(sret_slot.raw_u32()).unwrap();
+    let call_nid =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: p_root,
+                    result_ty: ty_u64,
+                    data: caller
+                        .encode_packet(
+                            [sret_v, arg_src].as_slice(),
+                            p_st.as_slice(),
+                            [ty_u64].as_slice(),
+                            p_st.as_slice(),
+                            [0u32, FLOW_RET_ABI_SRET].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let rd =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: p_root,
+                    result_ty: ty_u64,
+                    data: caller
+                        .encode_packet(
+                            [FlowValId.out_at(call_nid.raw_u32()).unwrap()].as_slice(),
+                            [p_s1].as_slice(),
+                            [ty_u64].as_slice(),
+                            [p_s1].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    p_top.nodes = caller.push_extra_words([sret_slot.raw_u32(), call_nid.raw_u32(), rd.raw_u32()].as_slice());
+    p_top.results = caller.push_extra_words([FlowValId.out_at(rd.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(caller.try_update_region_row(p_root, p_top));
+    verify_flow_graph(caller.ref).unwrap();
+
+    let summary =
+        inline_summary.build_inline_summary(callee.ref, .normal, IsaFeatureMask.X86_64_BASELINE, 32u32, false, 64u32);
+    let gate = InlineGateConfig {
+        caller_features: IsaFeatureMask.X86_64_BASELINE,
+        caller_budget: FrameBudget { current_est_bytes: 0u32, certified_max_bytes: null },
+        caller_is_cold: false,
+        current_depth: 0u32,
+        cost_budget: DEFAULT_INLINE_COST_BUDGET,
+    }
+    var pending = Vec<SymId>.new();
+    let spliced =
+        native_inline
+            .try_splice_callee_graph_ro(
+                pool.ref,
+                caller.ref,
+                call_nid,
+                callee.ref,
+                summary.ref,
+                gate,
+                true,
+                Slice<SymId>.empty(),
+                Slice<SymId>.empty(),
+                pending.ref,
+            )
+            .unwrap();
+    std.panic.assert(spliced);
+    std.panic.assert(caller.flags_of(call_nid).unwrap().is_dead);
+    verify_flow_graph(caller.ref).unwrap();
+}

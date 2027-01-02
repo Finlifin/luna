@@ -362,11 +362,11 @@ where
                             pending,
                             .allow_wrapper = allow_wrapper or is_always,
                             .call_limit = (if is_always {
-                                6usize
+                                8usize
                             } else if in_loop or single_caller {
-                                4usize
+                                8usize
                             } else {
-                                3usize
+                                4usize
                             })
                                 .wrapping_mul(scale.as(usize)),
                         );
@@ -558,6 +558,15 @@ fn optimize_flow_midend(
             let dmsg = std.fmt.format("eliminate_dead_flow_nodes pre failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt dce_pre", dmsg.as_str(), .err_out = err_out);
         },
+    }
+
+    if _sccp_pre.gammas_folded > 0u32 or _sccp_pre.switches_folded > 0u32 {
+        let _ = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
+            e => {
+                let dmsg = std.fmt.format("post-sccp mem2reg failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt mem2reg_post_sccp", dmsg.as_str(), .err_out = err_out);
+            },
+        }
     }
 
     let pool: ?*SemanticPool = if fc is unit? do { unit.pool } else { semantic_pool }

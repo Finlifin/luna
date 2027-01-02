@@ -888,10 +888,23 @@ where use std.mem.alloc_binding
                     return .overdefined while is_float_ty(aty) or is_float_ty(bty);
                     let info_a = scalar_int_info(aty, .pointer_bits = ptr_bits);
                     let info_b = scalar_int_info(bty, .pointer_bits = ptr_bits);
-                    let w = if info_a is (wa, _)? do {
-                        if info_b is (wb, _)? do {
-                            return .overdefined while wa != wb;
-                            wa
+                    var a_eff = a;
+                    var b_eff = b;
+                    let w = if info_a is (wa, sa)? do {
+                        if info_b is (wb, sb)? do {
+                            if wa != wb {
+                                -- Allow comparing `bool` (1-bit unsigned) against `u8`/`bv8` (8-bit unsigned),
+                                -- which occurs after promoting 1-byte boolean tags out of `mem_load`.
+                                if not sa and not sb and ((wa == 8u32 and wb == 1u32) or (wa == 1u32 and wb == 8u32)) {
+                                    a_eff = mask_to_width(a, wa);
+                                    b_eff = mask_to_width(b, wb);
+                                    8u32
+                                } else {
+                                    return .overdefined;
+                                }
+                            } else {
+                                wa
+                            }
                         } else {
                             return .overdefined while wa < 64u32;
                             wa
@@ -902,7 +915,7 @@ where use std.mem.alloc_binding
                     } else {
                         64u32
                     }
-                    if eval_scalar_cmp_const(cmp_k, a, b, w) is out? do {
+                    if eval_scalar_cmp_const(cmp_k, a_eff, b_eff, w) is out? do {
                         return LatVal.const_int { value: out, ty: hot.result_ty }
                     }
                     .overdefined
@@ -5088,6 +5101,7 @@ where use std.mem.alloc_binding
     if cfg.enable_gamma_switch_fold and cfg.enable_path_refinement {
         let _ = try_scalarize_packed_gammas(graph, cfg.pointer_bits)!;
         let _ = try_simplify_identity_bool_switches_and_pure_gammas(graph)!;
+        let _ = try_collapse_gamma_err_wrap_elim(graph, report.ref)!;
         let _ = try_cse_dominated_int_binary(graph, report.ref)!;
     }
 
@@ -5187,6 +5201,403 @@ where use std.mem.alloc_binding
                 changed = true;
             }
         }
+    }
+    changed
+}
+
+fn sccp_region_is_ancestor_or_eq(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    anc: FlowRegionId,
+    desc: FlowRegionId,
+) -> bool
+where use std.mem.alloc_binding
+{
+    var cur: ?FlowRegionId = desc;
+    for _ in 0usize..graph.region_count() {
+        let r? = cur else { return false; }
+        return true while r == anc;
+        cur = if graph.region_row(r) is row? do { row.parent } else { null }
+    }
+    false
+}
+
+-- Collapse `G = gamma_branch(cond) { err_wrap(tag!=0) } { err_wrap(tag==0, ok_val) }`
+-- followed by `mem_store(slot, G, 0, sz)` and propagating `err_elim(slot, sret_ptr?)`:
+-- converts the error arm into a direct `early_exit` and the ok arm into `ok_val`
+-- directly, eliminating the intermediate `err_wrap`, 24B/32B `stack_slot` copy,
+-- and `err_elim` tag check (unlocking `mem2reg` promotion of `ok_val` in `mim_allocate`!).
+fn try_collapse_gamma_err_wrap_elim(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    report: *SccpReport,
+) -> ![AllocErr, FlowErr] bool
+where use std.mem.alloc_binding
+{
+    let root_rid? = graph.root_region.* else { return false; }
+    let root_row? = graph.region_row(root_rid) else { return false; }
+    var changed = false;
+    let n = graph.node_count();
+    let n_regs = graph.region_count();
+
+    for i in 0usize..n {
+        let enid = FlowNodeId.from_index(i).unwrap();
+        let ehot? = graph.hot_row(enid) else { continue; }
+        continue while ehot.flags.is_dead
+            or ehot.flags.is_volatile
+            or not ehot.flags.is_packet
+            or ehot.op != .err_elim
+            or not graph.env_of(enid).unwrap().is_empty();
+        let epkt? = graph.decode_packet(enid) else { continue; }
+        continue while epkt.aux.len_usize() < 5usize
+            or graph.packet_aux(epkt, 0usize) != 1u32
+            or graph.packet_aux(epkt, 1usize) != 0u32;
+        let ret_abi = graph.packet_aux(epkt, 3usize).unwrap_or(u32.MAX);
+        let is_sret = ret_abi == FLOW_RET_ABI_SRET;
+        continue while ret_abi != FLOW_RET_ABI_PAIR16 and not is_sret;
+        continue while epkt.val_in.len_usize() != (if is_sret { 2usize } else { 1usize });
+        continue while epkt.val_out_tys.len_usize() > 1usize;
+
+        -- Find a matching `early_exit` in `root_rid` to obtain canonical `(ret_bytes, ret_ty, ret_states)`.
+        var ret_exit_opt: ?FlowNodeId = null;
+        for ri in 0usize..root_row.nodes.len_usize() {
+            let rw = graph.extra_word(root_row.nodes.start_usize() + ri).unwrap();
+            let rn? = FlowNodeId.new(rw) else { continue; }
+            let rh? = graph.hot_row(rn) else { continue; }
+            continue while rh.flags.is_dead or rh.op != .early_exit or not rh.flags.is_packet;
+            let rp? = graph.decode_packet(rn) else { continue; }
+            if graph.packet_aux(rp, 0usize) == ret_abi {
+                ret_exit_opt = rn;
+                break;
+            }
+        }
+        let ret_exit? = ret_exit_opt else { continue; }
+        let ret_hot = graph.hot_row(ret_exit).unwrap();
+        let ret_pkt = graph.decode_packet(ret_exit).unwrap();
+        let ret_bytes? = graph.packet_aux(ret_pkt, 1usize) else { continue; }
+        if is_sret {
+            continue while graph.packet_val_in(epkt, 1usize) != graph.packet_val_in(ret_pkt, 1usize);
+        }
+
+        -- `src` must be a private `stack_slot` used ONLY by one `mem_store(slot, G)` and `enid`.
+        let src_v = graph.packet_val_in(epkt, 0usize).unwrap();
+        continue while not src_v.is_node_out();
+        let slot_nid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
+        let shot? = graph.hot_row(slot_nid) else { continue; }
+        continue while shot.flags.is_dead
+            or shot.flags.is_volatile
+            or shot.flags.is_packet
+            or shot.op != .stack_slot
+            or not graph.env_of(slot_nid).unwrap().is_empty();
+        var slot_escapes = false;
+        for rj in 0usize..n_regs {
+            let rr = graph.region_row(FlowRegionId.from_index(rj).unwrap()).unwrap();
+            for k in rr.results.start_usize()..rr.results.end_usize() {
+                if graph.extra_word(k) == src_v.raw_u32() {
+                    slot_escapes = true;
+                    break;
+                }
+            }
+            break while slot_escapes;
+        }
+        continue while slot_escapes;
+
+        var store_opt: ?FlowNodeId = null;
+        var slot_ok = true;
+        for ui in 0usize..n {
+            let uid = FlowNodeId.from_index(ui).unwrap();
+            continue while uid == enid;
+            let uhot = graph.hot_row(uid).unwrap();
+            continue while uhot.flags.is_dead or not uhot.flags.is_packet;
+            let upkt = graph.decode_packet(uid).unwrap();
+            for k in 0usize..upkt.val_in.len_usize() {
+                continue while graph.packet_val_in(upkt, k) != src_v;
+                if
+                    k == 0usize
+                        and uhot.op == .mem_store
+                        and store_opt.is_none()
+                        and not uhot.flags.is_volatile
+                        and uhot.region == ehot.region
+                        and upkt.val_in.len_usize() == 2usize
+                        and upkt.aux.len_usize() == 2usize
+                        and graph.packet_aux(upkt, 0usize) == 0u32
+                        and graph.packet_aux(upkt, 1usize) == shot.data.as(u32)
+                        and graph.env_of(uid).unwrap().is_empty()
+                {
+                    store_opt = uid;
+                } else {
+                    slot_ok = false;
+                    break;
+                }
+            }
+            break while not slot_ok;
+        }
+        continue while not slot_ok;
+        let w_nid? = store_opt else { continue; }
+        let wpkt = graph.decode_packet(w_nid).unwrap();
+        let g_val = graph.packet_val_in(wpkt, 1usize).unwrap();
+        continue while not g_val.is_node_out();
+        let g_nid = FlowNodeId.from_index(g_val.slot_index()).unwrap();
+        let ghot? = graph.hot_row(g_nid) else { continue; }
+        continue while ghot.flags.is_dead
+            or ghot.flags.is_volatile
+            or not ghot.flags.is_packet
+            or ghot.op != .gamma_branch
+            or ghot.region != ehot.region
+            or not graph.env_of(g_nid).unwrap().is_empty();
+        let gpkt? = graph.decode_packet(g_nid) else { continue; }
+        continue while gpkt.val_in.len_usize() != 1usize
+            or gpkt.val_out_tys.len_usize() != 1usize
+            or gpkt.aux.len_usize() != 2usize;
+
+        -- Verify `g_val` is used ONLY by `w_nid` and never escapes `region.results`.
+        var g_uses = 0u32;
+        for ui in 0usize..n {
+            let uid = FlowNodeId.from_index(ui).unwrap();
+            let uhot = graph.hot_row(uid).unwrap();
+            continue while uhot.flags.is_dead or not uhot.flags.is_packet;
+            let upkt = graph.decode_packet(uid).unwrap();
+            for k in 0usize..upkt.val_in.len_usize() {
+                if graph.packet_val_in(upkt, k) == g_val {
+                    g_uses += 1u32;
+                }
+            }
+        }
+        for rj in 0usize..n_regs {
+            let rr = graph.region_row(FlowRegionId.from_index(rj).unwrap()).unwrap();
+            for k in rr.results.start_usize()..rr.results.end_usize() {
+                if graph.extra_word(k) == g_val.raw_u32() {
+                    g_uses += 2u32;
+                }
+            }
+        }
+        continue while g_uses != 1u32;
+
+        -- Verify `g_nid -> w_nid -> enid` order in `ehot.region` with no intervening stateful/trapping ops.
+        let erow = graph.region_row(ehot.region).unwrap();
+        var g_pos: ?usize = null;
+        var w_pos: ?usize = null;
+        var e_pos: ?usize = null;
+        for p in 0usize..erow.nodes.len_usize() {
+            let raw = graph.extra_word(erow.nodes.start_usize() + p).unwrap();
+            if raw == g_nid.raw_u32() { g_pos = p; }
+            if raw == w_nid.raw_u32() { w_pos = p; }
+            if raw == enid.raw_u32() { e_pos = p; }
+        }
+        let gp? = g_pos else { continue; }
+        let wp? = w_pos else { continue; }
+        let ep? = e_pos else { continue; }
+        continue while not (gp < wp and wp < ep);
+        var window_ok = true;
+        for p in (gp + 1usize)..ep {
+            continue while p == wp;
+            let mid = FlowNodeId.new(graph.extra_word(erow.nodes.start_usize() + p).unwrap()).unwrap();
+            let mhot = graph.hot_row(mid).unwrap();
+            continue while mhot.flags.is_dead;
+            if mhot.flags.is_volatile or mhot.flags.has_state_edge or mhot.op.is_structural() or not mhot.flags.no_trap {
+                window_ok = false;
+                break;
+            }
+        }
+        continue while not window_ok;
+
+        -- Inspect the two arms of `g_nid`: one must produce `err_wrap(tag != 0)`, the other `err_wrap(tag == 0)`.
+        let r_t? = FlowRegionId.new(graph.packet_aux(gpkt, 0usize).unwrap_or(0u32)) else { continue; }
+        let r_e? = FlowRegionId.new(graph.packet_aux(gpkt, 1usize).unwrap_or(0u32)) else { continue; }
+        let row_t = graph.region_row(r_t).unwrap();
+        let row_e = graph.region_row(r_e).unwrap();
+        continue while row_t.results.len_usize() != 1usize or row_e.results.len_usize() != 1usize;
+        let vt? = FlowValId.new(graph.extra_word(row_t.results.start_usize()).unwrap()) else { continue; }
+        let ve? = FlowValId.new(graph.extra_word(row_e.results.start_usize()).unwrap()) else { continue; }
+        continue while not vt.is_node_out() or not ve.is_node_out();
+        let nt = FlowNodeId.from_index(vt.slot_index()).unwrap();
+        let ne = FlowNodeId.from_index(ve.slot_index()).unwrap();
+        let ht = graph.hot_row(nt).unwrap();
+        let he = graph.hot_row(ne).unwrap();
+        continue while ht.flags.is_dead or he.flags.is_dead
+            or ht.flags.is_volatile or he.flags.is_volatile
+            or not ht.flags.is_packet or not he.flags.is_packet
+            or ht.op != .err_wrap or he.op != .err_wrap
+            or ht.region != r_t or he.region != r_e;
+        let pt = graph.decode_packet(nt).unwrap();
+        let pe = graph.decode_packet(ne).unwrap();
+        continue while pt.aux.len_usize() < 3usize or pe.aux.len_usize() < 3usize;
+        let tag_t = graph.packet_aux(pt, 0usize).unwrap_or(0u32);
+        let tag_e = graph.packet_aux(pe, 0usize).unwrap_or(0u32);
+        continue while not ((tag_t != 0u32 and tag_e == 0u32) or (tag_t == 0u32 and tag_e != 0u32));
+
+        let err_rid = if tag_t != 0u32 { r_t } else { r_e };
+        let ok_rid = if tag_t != 0u32 { r_e } else { r_t };
+        let ew_err = if tag_t != 0u32 { nt } else { ne };
+        let ew_ok = if tag_t != 0u32 { ne } else { nt };
+        let err_pkt = if tag_t != 0u32 { pt } else { pe };
+        let ok_pkt = if tag_t != 0u32 { pe } else { pt };
+
+        -- Verify `ew_err` payload fits in `ret_bytes`, and `err_rid.state_in` covers all `ret_pkt.state_in`.
+        let err_payload_bytes = graph.packet_aux(err_pkt, 1usize).unwrap_or(u32.MAX);
+        continue while 8u32.saturating_add(err_payload_bytes) > ret_bytes;
+        let err_row = graph.region_row(err_rid).unwrap();
+        var ret_states = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+        var states_ok = true;
+        for si in 0usize..ret_pkt.state_in.len_usize() {
+            let need = graph.packet_state_in(ret_pkt, si).unwrap();
+            ret_states.try_push(need)!;
+            var found = false;
+            for sj in 0usize..err_row.state_in.len_usize() {
+                if graph.extra_word(err_row.state_in.start_usize() + sj) == need.raw_u32() {
+                    found = true;
+                    break;
+                }
+            }
+            if not found {
+                states_ok = false;
+                break;
+            }
+        }
+        continue while not states_ok;
+
+        -- Verify `ew_ok` has no extra uses besides `ok_rid.results`.
+        let ew_ok_v = FlowValId.out_at(ew_ok.raw_u32()).unwrap();
+        var ok_extra_uses = false;
+        for ui in 0usize..n {
+            let uid = FlowNodeId.from_index(ui).unwrap();
+            let uhot = graph.hot_row(uid).unwrap();
+            continue while uhot.flags.is_dead or not uhot.flags.is_packet;
+            let upkt = graph.decode_packet(uid).unwrap();
+            for k in 0usize..upkt.val_in.len_usize() {
+                if graph.packet_val_in(upkt, k) == ew_ok_v {
+                    ok_extra_uses = true;
+                    break;
+                }
+            }
+            break while ok_extra_uses;
+        }
+        continue while ok_extra_uses;
+
+        let has_val_out = epkt.val_out_tys.len_usize() == 1usize;
+        var ok_val_opt: ?FlowValId = null;
+        if has_val_out {
+            continue while ok_pkt.val_in.len_usize() != 1usize;
+            ok_val_opt = graph.packet_val_in(ok_pkt, 0usize);
+        }
+
+        -- 1. Update `ew_err` `slot_bytes` (aux[2]) to `ret_bytes` and append `early_exit` to `err_rid`.
+        var ew_err_hot = graph.hot_row(ew_err).unwrap();
+        let ew_start = ew_err_hot.data'bitvec[0..32].as(u32).as(usize);
+        let ew_len = ew_err_hot.data'bitvec[32..64].as(u32).as(usize);
+        var ew_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(ew_len)!;
+        for wi in 0usize..ew_len {
+            ew_words.try_push(graph.extra_word(ew_start + wi).unwrap())!;
+        }
+        let aux_rel = err_pkt.aux.start_usize() - ew_start;
+        ew_words.set(aux_rel + 2usize, ret_bytes);
+        let ew_fresh = graph.try_push_extra_words(ew_words.as_slice())!;
+        ew_err_hot.data = luna_body_ir.pack2(ew_fresh.start(), ew_fresh.len());
+        ew_err_hot.result_ty = ret_hot.result_ty;
+        graph.try_update_hot_row(ew_err, ew_err_hot)!;
+
+        let ew_err_v = FlowValId.out_at(ew_err.raw_u32()).unwrap();
+        let exit_vin = if is_sret {
+            [ew_err_v, graph.packet_val_in(epkt, 1usize).unwrap()]
+        } else {
+            [ew_err_v, ew_err_v]
+        };
+        let exit_vin_len = if is_sret { 2usize } else { 1usize };
+        let exit_data =
+            graph
+                .try_encode_packet(
+                    exit_vin.as_slice().slice(0usize, exit_vin_len).unwrap(),
+                    ret_states.as_slice(),
+                    Slice<TypeId>.empty(),
+                    ret_states.as_slice(),
+                    [ret_abi, ret_bytes].as_slice(),
+                )!;
+        let exit_flags =
+            if ret_states.is_empty() { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET };
+        let exit_nid =
+            graph
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: .early_exit,
+                        flags: exit_flags,
+                        region: err_rid,
+                        result_ty: ret_hot.result_ty,
+                        data: exit_data,
+                    },
+                    graph.cold_row(enid).unwrap(),
+                    RuntimeEnvId.empty,
+                )!;
+        var new_err_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(err_row.nodes.len_usize() + 1usize)!;
+        for k in err_row.nodes.start_usize()..err_row.nodes.end_usize() {
+            new_err_nodes.try_push(graph.extra_word(k).unwrap())!;
+        }
+        new_err_nodes.try_push(exit_nid.raw_u32())!;
+        var err_row_upd = err_row;
+        err_row_upd.nodes = graph.try_push_extra_words(new_err_nodes.as_slice())!;
+        err_row_upd.results = ExtraSlice.EMPTY;
+        graph.try_update_region_row(err_rid, err_row_upd)!;
+
+        -- 2. Kill `ew_ok` in `ok_rid`; if `ok_val` dominates `g_nid`, remap `enid -> ok_val` directly
+        --    and make `g_nid` void (unlocks immediate `mem2reg` on `stack_slot` `ok_val`!).
+        let _ = try_mark_node_dead(graph, ew_ok)!;
+        let ok_row = graph.region_row(ok_rid).unwrap();
+        var new_ok_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(ok_row.nodes.len_usize())!;
+        for k in ok_row.nodes.start_usize()..ok_row.nodes.end_usize() {
+            let rw = graph.extra_word(k).unwrap();
+            continue while rw == ew_ok.raw_u32();
+            new_ok_nodes.try_push(rw)!;
+        }
+        var ok_dominates_g = false;
+        if ok_val_opt is ov? do {
+            if ov.is_node_out() {
+                let onid = FlowNodeId.from_index(ov.slot_index()).unwrap();
+                if graph.hot_row(onid) is ohot? do {
+                    if ohot.op == .stack_slot and sccp_region_is_ancestor_or_eq(graph, ohot.region, ehot.region) {
+                        ok_dominates_g = true;
+                    }
+                }
+            }
+        }
+
+        var ok_row_upd = ok_row;
+        ok_row_upd.nodes = graph.try_push_extra_words(new_ok_nodes.as_slice())!;
+        let g_keeps_out = has_val_out and not ok_dominates_g;
+        if g_keeps_out {
+            ok_row_upd.results = graph.try_push_extra_words([ok_val_opt.unwrap().raw_u32()].as_slice())!;
+        } else {
+            ok_row_upd.results = ExtraSlice.EMPTY;
+        }
+        graph.try_update_region_row(ok_rid, ok_row_upd)!;
+
+        -- 3. Re-encode `g_nid` with updated `val_out_tys` (`[ehot.result_ty]` or empty).
+        var g_states = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+        for si in 0usize..gpkt.state_in.len_usize() {
+            g_states.try_push(graph.packet_state_in(gpkt, si).unwrap())!;
+        }
+        let g_cond = graph.packet_val_in(gpkt, 0usize).unwrap();
+        let g_vout = [ehot.result_ty];
+        var ghot_upd = ghot;
+        ghot_upd.result_ty = if g_keeps_out { ehot.result_ty } else { graph.hot_row(w_nid).unwrap().result_ty };
+        ghot_upd.data =
+            graph
+                .try_encode_packet(
+                    [g_cond].as_slice(),
+                    g_states.as_slice(),
+                    if g_keeps_out { g_vout.as_slice() } else { Slice<TypeId>.empty() },
+                    g_states.as_slice(),
+                    [r_t.raw_u32(), r_e.raw_u32()].as_slice(),
+                )!;
+        graph.try_update_hot_row(g_nid, ghot_upd)!;
+
+        -- 4. Remap `enid` uses and kill `w_nid`, `slot_nid`, `enid`.
+        if has_val_out {
+            let new_v = if ok_dominates_g { ok_val_opt.unwrap() } else { g_val };
+            let old_v = FlowValId.out_at(enid.raw_u32()).unwrap();
+            try_apply_val_remaps_global(graph, [ValRemapPair { old_val: old_v, new_val: new_v }].as_slice())!;
+        }
+        let _ = try_mark_node_dead(graph, w_nid)!;
+        let _ = try_mark_node_dead(graph, slot_nid)!;
+        let _ = try_mark_node_dead(graph, enid)!;
+        report.gammas_folded.* += 1u32;
+        changed = true;
     }
     changed
 }
