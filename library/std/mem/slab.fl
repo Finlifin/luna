@@ -138,8 +138,10 @@ struct PageMeta {
     _reserved: u32,
 }
 
+^attrs.compilation.inline_always
 pure fn usize_to_u64_raw(v: usize) -> u64 = v.as(u128)'bitvec[0..64].as(u64);
 
+^attrs.compilation.inline_always
 pure fn u64_to_usize_raw(v: u64) -> usize {
     builtin.compiler.try_int_cast<usize>(v) match {
         val? => val,
@@ -147,9 +149,11 @@ pure fn u64_to_usize_raw(v: u64) -> usize {
     }
 }
 
+^attrs.compilation.inline_always
 pure fn usize_to_u32_raw(v: usize) -> u32 = v.as(u128)'bitvec[0..32].as(u32);
 
 -- ── O(1) Size-Class Mapping (40 bins: 16 B .. 32 KiB) ────────────────────────
+^attrs.compilation.inline_always
 pub pure fn size_to_bin(size: usize) -> usize {
     if size <= 128 {
         let n: usize = if size == 0 { 0 } else { size - 1 }
@@ -164,6 +168,7 @@ pub pure fn size_to_bin(size: usize) -> usize {
     u64_to_usize_raw(8 + group * 4 + sub)
 }
 
+^attrs.compilation.inline_always
 pub pure fn bin_to_size(bin: usize) -> usize {
     if bin < 8 {
         return builtin.math.wrapping_shl(bin + 1, 4);
@@ -175,6 +180,7 @@ pub pure fn bin_to_size(bin: usize) -> usize {
     builtin.math.wrapping_shl(5 + sub, shift)
 }
 
+^attrs.compilation.inline_always
 pure fn next_pow2_usize(value: usize) -> usize {
     if value <= 1 {
         return 1;
@@ -190,6 +196,7 @@ pure fn next_pow2_usize(value: usize) -> usize {
     `null` if the request exceeds the slab domain and belongs to `PageAllocator`.
     Guarantees `bin_to_size(bin) % align == 0` whenever a bin is returned.
 -}
+^attrs.compilation.inline_always
 pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
     if size == 0 or size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE {
         return null;
@@ -206,6 +213,7 @@ pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
     size_to_bin(next_pow2_usize(eff))
 }
 
+^attrs.compilation.inline_always
 pure fn is_medium_layout(size: usize, align: usize) -> bool {
     size > 0 and size <= MAX_MEDIUM_SIZE and align <= SLAB_PAGE_SIZE and (size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE)
 }
@@ -245,6 +253,7 @@ pure fn find_contiguous_run(free_mask: u32, run_pages: usize) -> ?usize {
 -- ── Lightweight Atomic TTAS Spinlock (Bounded Spin + OS Yield Backoff) ───────
 const SPIN_YIELD_THRESHOLD: u32 = 64u32;
 
+^attrs.compilation.inline_always
 unsafe fn prefetch_addr(addr: usize) {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         if addr != 0 {
@@ -259,15 +268,17 @@ unsafe fn prefetch_addr(addr: usize) {
     }
 }
 
+^attrs.compilation.inline_always
 unsafe fn spin_lock_addr(lock_addr: usize) {
     let ptr = builtin.mem.raw_ptr(u64, lock_addr);
-    var expected: u64 = 0;
-    if builtin.atomics.atomic_cmpxchg<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
+    if builtin.atomics.atomic_swap<u64>(ptr, 1u64, ORD_ACQUIRE) == 0u64 {
         return;
     }
     spin_lock_slow(ptr);
 }
 
+^attrs.compilation.cold
+^attrs.compilation.inline_never
 unsafe fn spin_lock_slow(ptr: *u64) {
     var spins: u32 = 0u32;
     while true {
@@ -318,16 +329,24 @@ unsafe fn lock_pool(pool: *SegmentPool) {
     pool.stats.pool_locks.* = pool.stats.pool_locks.*.wrapping_add(1u64);
 }
 
+^attrs.compilation.inline_always
 unsafe fn spin_unlock_addr(lock_addr: usize) {
     let ptr = builtin.mem.raw_ptr(u64, lock_addr);
     builtin.atomics.atomic_store<u64>(ptr, 0, ORD_RELEASE);
 }
 
+^attrs.compilation.inline_always
 fn ensure_global_heap() -> !AllocErr usize {
     let existing = mim_heap_addr.load(AtomicOrdering.acquire);
     if existing != 0 {
         return u64_to_usize_raw(existing);
     }
+    ensure_global_heap_slow()
+}
+
+^attrs.compilation.cold
+^attrs.compilation.inline_never
+fn ensure_global_heap_slow() -> !AllocErr usize {
     let init_lock_addr = unsafe { builtin.mem.ptr_addr(mim_heap_init_lock.get_mut()) }
     unsafe {
         spin_lock_addr(init_lock_addr);
@@ -366,19 +385,23 @@ fn ensure_global_heap() -> !AllocErr usize {
 }
 
 -- ── Segment & Page Address Math ──────────────────────────────────────────────
+^attrs.compilation.inline_always
 pure fn segment_of(addr: usize) -> usize {
     let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), SEGMENT_MASK);
     builtin.math.bit_and(addr, inv_mask)
 }
 
+^attrs.compilation.inline_always
 pure fn page_index_of(addr: usize, seg_addr: usize) -> usize {
     builtin.math.wrapping_shr(addr - seg_addr, SLAB_PAGE_SHIFT)
 }
 
+^attrs.compilation.inline_always
 pure fn page_meta_addr_of(seg_addr: usize, page_idx: usize) -> usize {
     builtin.math.wrapping_add(seg_addr, PAGE_META_BASE_OFFSET + page_idx * PAGE_META_STRIDE)
 }
 
+^attrs.compilation.inline_always
 pure fn page_data_addr_of(seg_addr: usize, page_idx: usize) -> usize {
     builtin.math.wrapping_add(seg_addr, builtin.math.wrapping_shl(page_idx, SLAB_PAGE_SHIFT))
 }
@@ -1179,6 +1202,7 @@ unsafe fn mim_large_reallocate(block: RawBlock, new_layout: Layout, old_size: us
 -- Fold adjacent groups of stack address bits so regularly spaced stacks
 -- need no TLS, thread-id syscall or allocation. The address is only a hint.
 -- Collisions and changes in stack depth never change a live page's owner.
+^attrs.compilation.inline_always
 fn allocation_slot(bin: usize) -> usize {
     return SHARDED_SLOTS + (bin - SHARDED_BINS) while bin >= SHARDED_BINS;
     let anchor = 0u8;
@@ -1188,6 +1212,8 @@ fn allocation_slot(bin: usize) -> usize {
     bin * SHARDS_PER_BIN + builtin.math.bit_and(mixed, SHARDS_PER_BIN - 1usize)
 }
 
+^attrs.compilation.cold
+^attrs.compilation.inline_never
 unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize, slot: usize) -> !AllocErr usize {
     let (page_start, _) = acquire_slices(heap_addr, 1usize, false)!;
     let seg_addr = segment_of(page_start);
@@ -1228,9 +1254,11 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
         }
     }
 
-    -- Fast path bin resolution for common <= 128 B, <= 16 B aligned requests
+    -- Fast path bin resolution for common <= 256 B, <= 16 B aligned requests
     let bin: usize = if size <= 128 and align <= 16 {
         builtin.math.wrapping_shr(size - 1, 4)
+    } else if size <= 256 and align <= 16 {
+        builtin.math.wrapping_add(builtin.math.wrapping_shr(size - 1, 5), 4)
     } else {
         layout_to_bin(size, align) match {
             b? => b,

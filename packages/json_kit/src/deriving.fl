@@ -2394,6 +2394,7 @@ where
     }
 }
 
+^inline_always
 pub fn decode_cursor(reader: *JsonRawReader, budget: DecodeBudget) -> &reader.* !DeserializeErr T where T: Type {
     inline when {
         Type.predicates.is_struct(T) => {
@@ -2922,6 +2923,7 @@ pub derive fn from_json_batch for BatchDeserialize<.json, JsonRawReader> {
     Usage: `derive Deserialize<.json>.use(json_kit.from_json) for MyType;`
 -}
 pub derive fn from_json for Deserialize<.json> {
+    ^inline_always
     fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
     where
         C :- DecodeCursor,

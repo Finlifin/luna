@@ -178,6 +178,7 @@ where
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,
 {
+    ^inline_always
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         inline if T :- CursorDeserialize<.json, JsonRawReader> {
             T.as(CursorDeserialize<.json, JsonRawReader>).deserialize_cursor(reader, DecodeBudget.at(depth, max_depth))
@@ -217,6 +218,7 @@ where
         Self.try_decode_at(p, e, out, 0usize, 64usize)
     }
 
+    ^inline_always
     fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8
     where
         outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect(),
@@ -740,6 +742,7 @@ where
     T: Type,
     requires T :- JsonDecode,
 {
+    ^inline_always
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         return null while reader.try_consume_null();
         let val = T.decode_json_raw(reader, depth, max_depth)!;
@@ -1172,7 +1175,12 @@ where
                 error _ => return null,
             }
             unsafe {
-                builtin.mem.copy_nonoverlapping(values, items.as_ptr(), count);
+                let dst = items.as_ptr();
+                dst.write_ptr(values.read_ptr());
+                if count == 2usize {
+                    let step = elem_stride_for(T);
+                    dst.padding_add(step).write_ptr(values.padding_add(step).read_ptr());
+                }
                 items.set_len(count);
                 out.write_ptr(items);
             }
@@ -1207,6 +1215,7 @@ where
     }
 }
 
+^inline_always
 fn vec_with_cap_de(cap: usize) -> !DeserializeErr Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
