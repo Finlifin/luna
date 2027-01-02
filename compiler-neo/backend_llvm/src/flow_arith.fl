@@ -772,6 +772,42 @@ impl:arith FlowFnState {
         let lhs = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
         let rhs = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(rhs_fv)!)!;
 
+        -- Narrow-width ring/bitwise ops: the low N bits of add/sub/mul/and/or/xor
+        -- depend only on the low N bits of the operands, so compute them at iN
+        -- and re-extend canonically. LLVM then sees real i8/i16/i32 arithmetic
+        -- (rotate matching, `<N x i32>` vector costs, 32-bit ALU ops) instead of
+        -- i64 ops followed by explicit masks.
+        let narrow_w = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+        let is_bitwise = bin_op == .bit_and or bin_op == .bit_or or bin_op == .bit_xor;
+        let is_ring = (bin_op == .int_add or bin_op == .int_sub or bin_op == .int_mul) and ovf_mode == .wrapping;
+        if (narrow_w == 8u32 or narrow_w == 16u32 or narrow_w == 32u32) and (is_bitwise or is_ring) {
+            let wt = self.ctx.*.integer(narrow_w)! {
+                e => return error map_llvm_err(e),
+            }
+            let nl = self.builder.cast(.trunc, lhs, wt)! {
+                e => return error map_llvm_err(e),
+            }
+            let nr = self.builder.cast(.trunc, rhs, wt)! {
+                e => return error map_llvm_err(e),
+            }
+            let op: llvm_kit.Arithmetic = bin_op match {
+                .int_add => .add,
+                .int_sub => .sub,
+                .int_mul => .mul,
+                .bit_and => .bit_and,
+                .bit_or => .bit_or,
+                _ => .bit_xor,
+            }
+            let nres = self.builder.arithmetic(op, nl, nr)! {
+                e => return error map_llvm_err(e),
+            }
+            let ext_op = if is_signed { llvm_kit.Cast.sext } else { llvm_kit.Cast.zext }
+            let wide = self.builder.cast(ext_op, nres, i64_t)! {
+                e => return error map_llvm_err(e),
+            }
+            self.set_node(nid, wide);
+            return;
+        }
         if
             (ovf_mode == .checked_trap or ovf_mode == .saturating)
                 and (bin_op == .int_add or bin_op == .int_sub or bin_op == .int_mul)
@@ -950,20 +986,38 @@ impl:arith FlowFnState {
                     e => return error map_llvm_err(e),
                 }
             },
-            .bit_rotl => {
-                let f_intr = self.module.*.intrinsic(.fshl, i64_t)! {
-                    e => return error map_llvm_err(e),
-                }
-                self.builder.call(f_intr, [lhs, lhs, rhs].as_slice())! {
-                    e => return error map_llvm_err(e),
-                }
-            },
-            .bit_rotr => {
-                let f_intr = self.module.*.intrinsic(.fshr, i64_t)! {
-                    e => return error map_llvm_err(e),
-                }
-                self.builder.call(f_intr, [lhs, lhs, rhs].as_slice())! {
-                    e => return error map_llvm_err(e),
+            .bit_rotl or .bit_rotr => {
+                -- Rotate at the value's own width: a 64-bit funnel shift on a
+                -- zero-extended u8/u16/u32 would move bits across the narrow
+                -- boundary. `fshl`/`fshr` take the amount modulo the width.
+                let rot_w = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+                let intr = if bin_op == .bit_rotl { llvm_kit.Intrinsic.fshl } else { llvm_kit.Intrinsic.fshr }
+                if rot_w == 8u32 or rot_w == 16u32 or rot_w == 32u32 {
+                    let wt = self.ctx.*.integer(rot_w)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let xl = self.builder.cast(.trunc, lhs, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let xr = self.builder.cast(.trunc, rhs, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let f_intr = self.module.*.intrinsic(intr, wt)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let r = self.builder.call(f_intr, [xl, xl, xr].as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.cast(.zext, r, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let f_intr = self.module.*.intrinsic(intr, i64_t)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.call(f_intr, [lhs, lhs, rhs].as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
                 }
             },
             .bit_bextr => {

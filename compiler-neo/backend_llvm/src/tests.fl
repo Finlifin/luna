@@ -984,3 +984,131 @@ test flow_pclmul_prefix_xor_and_avx2_pshufb_use_hardware_intrinsics {
     std.panic.assert(not ir_sw.as_str().contains("llvm.x86.pclmulqdq"));
     std.panic.assert(not ir_sw.as_str().contains("llvm.x86.avx2.pshuf.b"));
 }
+
+test flow_narrow_u32_wrapping_arith_and_rotates_use_native_i32_ir {
+    let backend = LlvmBackend.open().unwrap();
+    var pool = SemanticPool.new();
+    var strings = luna_base.StringPool.new();
+    let sym_fn = strings.intern("test_u32_qround").unwrap();
+    let ty_u32 = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let empty_sc = Slice<luna_flow_ir.StateChainId>.empty();
+    let empty_tys = Slice<TypeId>.empty();
+    let cold_row = luna_flow_ir.FlowNodeColdRow {
+        span: ItemRelSpan.direct(1u32, 1u32).unwrap(),
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let pkt_flags = luna_flow_ir.FlowNodeFlags.PURE_PACKET;
+    let leaf_flags = luna_flow_ir.FlowNodeFlags.PURE_INLINE;
+    let root_rid = luna_flow_ir.FlowRegionId.from_index(0usize).unwrap();
+    let key = PhysicalCodegenKey {
+        decl: DeclId.new(5u32).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: Digest128.ZERO,
+    }
+    var g = luna_flow_ir.FlowGraph.new(key, sym_fn);
+    let a = g.alloc_typed_arg(ty_u32);
+    let b = g.alloc_typed_arg(ty_u32);
+    let args_sl = g.push_extra_words([a.raw_u32(), b.raw_u32()].as_slice());
+    let add_data = g.encode_packet(
+        [a, b].as_slice(),
+        empty_sc,
+        empty_tys,
+        empty_sc,
+        [luna_flow_ir.FlowIntBinOp.int_add.code(), luna_flow_ir.OverflowMode.wrapping.code()].as_slice(),
+    );
+    let n_add = g.append_node(
+        luna_flow_ir.FlowNodeHotRow { op: .int_binary, flags: pkt_flags, region: root_rid, result_ty: ty_u32, data: add_data },
+        cold_row,
+        RuntimeEnvId.empty,
+    );
+    let v_add = luna_flow_ir.FlowValId.out_at(n_add.index().as(u32)).unwrap();
+    let n_sh = g.append_node(
+        luna_flow_ir.FlowNodeHotRow { op: .const_int, flags: leaf_flags, region: root_rid, result_ty: ty_u32, data: 16u64 },
+        cold_row,
+        RuntimeEnvId.empty,
+    );
+    let v_sh = luna_flow_ir.FlowValId.out_at(n_sh.index().as(u32)).unwrap();
+    let rot_data = g.encode_packet(
+        [v_add, v_sh].as_slice(),
+        empty_sc,
+        empty_tys,
+        empty_sc,
+        [luna_flow_ir.FlowIntBinOp.bit_rotl.code(), luna_flow_ir.OverflowMode.wrapping.code()].as_slice(),
+    );
+    let n_rot = g.append_node(
+        luna_flow_ir.FlowNodeHotRow { op: .int_binary, flags: pkt_flags, region: root_rid, result_ty: ty_u32, data: rot_data },
+        cold_row,
+        RuntimeEnvId.empty,
+    );
+    let v_rot = luna_flow_ir.FlowValId.out_at(n_rot.index().as(u32)).unwrap();
+    let ret_data = g.encode_packet(
+        [v_rot].as_slice(),
+        empty_sc,
+        empty_tys,
+        empty_sc,
+        [luna_flow_ir.FLOW_RET_ABI_SCALAR, 4u32].as_slice(),
+    );
+    let n_ret = g.append_node(
+        luna_flow_ir.FlowNodeHotRow { op: .early_exit, flags: pkt_flags, region: root_rid, result_ty: ty_u32, data: ret_data },
+        cold_row,
+        RuntimeEnvId.empty,
+    );
+    let nodes_sl = g.push_extra_words([n_add.raw_u32(), n_sh.raw_u32(), n_rot.raw_u32(), n_ret.raw_u32()].as_slice());
+    g.root_region = g.append_region(
+        luna_flow_ir.FlowRegionRow {
+            kind: .fn_region,
+            purity_bound: luna_base.PurityTier.p0,
+            owner_node: null,
+            parent: null,
+            args: args_sl,
+            results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY,
+            state_out: ExtraSlice.EMPTY,
+            nodes: nodes_sl,
+        },
+    );
+
+    var rodata = luna_flow_ir.native_rodata.RodataTable.new();
+    var units = Vec<flow_types.FlowLlvmUnit>.new();
+    units.push(
+        flow_types.FlowLlvmUnit {
+            sym: sym_fn,
+            graph: g.ref,
+            import_syms: Slice<luna_base.SymId>.empty(),
+            unit: null,
+            inline_hint: .normal,
+            is_cold: false,
+            is_weak: false,
+            is_entry: false,
+            takes_ctx: false,
+            owner_pkg: 0u32,
+            owner_module: 0u32,
+        },
+    );
+    let cgu = flow_types.FlowLlvmCgu {
+        name: String.from_str("luna_flow_u32"),
+        units: units,
+        emit_rodata: false,
+        emit_cont_rt: false,
+        emit_evidence_lookup: false,
+        entry_sym: null,
+        entry_returns_i32: false,
+        is_single_module: false,
+    }
+    let rodata_view = flow_types.FlowRodataView {
+        rodata: rodata.ref,
+        strings: strings.ref,
+        pool: pool.ref,
+        target: TargetSpec.host(),
+        placements: null,
+    }
+    let cfg_ir = config(0u8, .llvm_ir_text);
+    let ir_text = String.from_utf8(backend.compile_flow_cgu(cgu.ref, rodata_view.ref, cfg_ir.ref).unwrap().as_slice()).unwrap();
+    let ir = ir_text.as_str();
+    std.panic.assert(ir.contains("add i32"));
+    std.panic.assert(ir.contains("llvm.fshl.i32"));
+    std.panic.assert(not ir.contains("llvm.fshl.i64"));
+}
