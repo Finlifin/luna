@@ -5191,6 +5191,29 @@ where use std.mem.alloc_binding
     changed
 }
 
+fn int_binary_operands_equal(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    a: FlowValId,
+    b: FlowValId,
+) -> bool
+where use std.mem.alloc_binding
+{
+    return true while a == b;
+    return false while not a.is_node_out() or not b.is_node_out();
+    let na? = FlowNodeId.from_index(a.slot_index()) else { return false; }
+    let nb? = FlowNodeId.from_index(b.slot_index()) else { return false; }
+    let ha? = graph.hot_row(na) else { return false; }
+    let hb? = graph.hot_row(nb) else { return false; }
+    not ha.flags.is_dead
+        and not hb.flags.is_dead
+        and not ha.flags.is_packet
+        and not hb.flags.is_packet
+        and ha.op == .const_int
+        and hb.op == .const_int
+        and ha.result_ty == hb.result_ty
+        and ha.data == hb.data
+}
+
 fn find_dominating_equivalent_int_binary(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     later_nid: FlowNodeId,
@@ -5250,7 +5273,14 @@ where use std.mem.alloc_binding
                     let c_b_raw? = graph.packet_val_in(cpkt, 1usize) else { continue; }
                     let c_a = lookup_remap(remaps, c_a_raw);
                     let c_b = lookup_remap(remaps, c_b_raw);
-                    if (c_a == l_a and c_b == l_b) or (is_comm and c_a == l_b and c_b == l_a) {
+                    let same_order =
+                        int_binary_operands_equal(graph, c_a, l_a)
+                            and int_binary_operands_equal(graph, c_b, l_b);
+                    let swap_order =
+                        is_comm
+                            and int_binary_operands_equal(graph, c_a, l_b)
+                            and int_binary_operands_equal(graph, c_b, l_a);
+                    if same_order or swap_order {
                         return cand_nid;
                     }
                 }

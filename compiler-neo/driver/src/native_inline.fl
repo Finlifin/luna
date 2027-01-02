@@ -270,6 +270,11 @@ where
         dep_hashes.push(callee_sum.summary_hash.*);
         let before = caller.node_count();
         let tiny_hot = callee_sum.is_tiny_hot_accessor();
+        let single_caller =
+            profile == .max_opt
+                and not caller_is_cold
+                and not callee_sum.is_recursive.*
+                and metas[si].direct_calls.* == 1u32;
         let discounted =
             profile == .max_opt
                 and not caller_is_cold
@@ -281,6 +286,18 @@ where
             DEFAULT_INLINE_COST_BUDGET.wrapping_mul(scale)
         }
 
+        -- Inlining a single-caller function deletes its out-of-line copy, so
+        -- allow a higher ceiling (2x base) when caller growth headroom permits.
+        if single_caller and callee_sum.hint.* != .always {
+            let s = scale.as(usize);
+            let growth = CALLER_GROWTH_LIMIT.wrapping_mul(s);
+            let single_cap = DEFAULT_INLINE_COST_BUDGET.wrapping_mul(2u32).wrapping_mul(scale);
+            let headroom = growth.saturating_sub(live).min(single_cap.as(usize)).as(u32);
+            if headroom > available {
+                available = headroom;
+            }
+        }
+
         if
             profile == .max_opt
                 and not in_loop
@@ -288,7 +305,7 @@ where
                 and metas[si].direct_calls.* > 1u32
                 and callee_sum.hint.* != .always
         {
-            let cold_cap = (if discounted { 64u32 } else { 48u32 }).wrapping_mul(scale);
+            let cold_cap = (if discounted { 160u32 } else { 112u32 }).wrapping_mul(scale);
             if available > cold_cap {
                 available = cold_cap;
             }
@@ -345,11 +362,11 @@ where
                             pending,
                             .allow_wrapper = allow_wrapper or is_always,
                             .call_limit = (if is_always {
+                                6usize
+                            } else if in_loop or single_caller {
                                 4usize
-                            } else if in_loop {
-                                3usize
                             } else {
-                                1usize
+                                3usize
                             })
                                 .wrapping_mul(scale.as(usize)),
                         );

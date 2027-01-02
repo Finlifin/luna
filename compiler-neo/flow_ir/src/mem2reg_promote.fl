@@ -15,6 +15,7 @@ use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use mem2reg_copies.{
     try_elide_temp_slot_init_copy,
     try_forward_readonly_whole_slot_copies,
+    try_narrow_wide_load_field_reads,
     try_split_copy_fields,
     try_split_external_slot_inits,
     try_split_slot_copies,
@@ -1229,12 +1230,20 @@ where use std.mem.alloc_binding
     let split_copies = try_split_slot_copies(graph, pointer_bytes)!;
     let ext_splits = try_split_external_slot_inits(graph, pointer_bytes)!;
     let elided_inits = try_elide_temp_slot_init_copy(graph)!;
+    let narrowed_loads = try_narrow_wide_load_field_reads(graph)!;
     let fwd_whole = try_forward_readonly_whole_slot_copies(graph)!;
     let wide_fwd = try_split_wide_load_from_scalar_stores(graph, root_rid)!;
-    if split_copies > 0u32 or ext_splits > 0u32 or elided_inits > 0u32 or fwd_whole > 0u32 or wide_fwd > 0u32 {
+    if
+        split_copies > 0u32
+            or ext_splits > 0u32
+            or elided_inits > 0u32
+            or narrowed_loads > 0u32
+            or fwd_whole > 0u32
+            or wide_fwd > 0u32
+    {
         redirected += try_split_private_fields(graph, pointer_bytes)!;
     }
-    redirected += elided_inits + fwd_whole;
+    redirected += elided_inits + narrowed_loads + fwd_whole;
     var report = if prior is previous? do { previous } else { try_promote_simd_slots(graph, root_rid)! }
     report.loads_eliminated += wide_fwd;
     report.stores_eliminated += redirected;

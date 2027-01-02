@@ -540,7 +540,7 @@ where
                 let slot? = caller.hot_row(FlowNodeId.from_index(ptr.slot_index()).unwrap()) else {
                     return false;
                 }
-                return false while size <= 8u32 or slot.op != .stack_slot or slot.data != size.as(u64);
+                return false while size <= 8u32 or slot.op != .stack_slot or slot.data < size.as(u64);
                 if
                     not can_forward_result(
                         caller,
