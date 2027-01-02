@@ -767,6 +767,33 @@ where use std.mem.alloc_binding
             )
     }
 
+    pub fn try_scalar_vex_mem(
+        *self,
+        opcode: u8,
+        single: bool,
+        dst: XmmReg,
+        lhs: XmmReg,
+        addr: MemAddr,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let prefix = if single { VexPp.pf3 } else { VexPp.pf2 }
+        let payload = encode_mem_operand(dst.low3(), addr);
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: prefix,
+                    len: VexLen.l128,
+                    r_ext: dst.bit3(),
+                    vvvv: lhs.low4(),
+                    opcode: opcode,
+                    payload: payload,
+                },
+            )
+    }
+
     -- Intel SDM: `VEX.LIG.66.0F3A.WIG 0A /r ib` (`VROUNDSS`) / `0B /r ib` (`VROUNDSD`).
     fn try_vround_scalar(
         *self,

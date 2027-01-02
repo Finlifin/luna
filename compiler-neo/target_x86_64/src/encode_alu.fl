@@ -318,6 +318,88 @@ where use std.mem.alloc_binding
         }
     }
 
+    pub fn try_add_ri8(*self, dst: Gpr64, imm: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0x80u8), 0, dst, .imm = InstImm.imm8(imm)),
+            )
+    }
+
+    pub fn try_sub_ri8(*self, dst: Gpr64, imm: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0x80u8), 5, dst, .imm = InstImm.imm8(imm)),
+            )
+    }
+
+    pub fn try_add_ri16(*self, dst: Gpr64, imm: i16) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if fits_i8(imm.as(i32)) {
+            self
+                .try_emit_legacy_unchecked(
+                    LegacyInst
+                        .gpr_rm_ext(
+                            OpSize.b16,
+                            OpcodeBytes.op1(0x83u8),
+                            0,
+                            dst,
+                            .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                        ),
+                )
+        } else {
+            self
+                .try_emit_legacy_unchecked(
+                    LegacyInst
+                        .gpr_rm_ext(
+                            OpSize.b16,
+                            OpcodeBytes.op1(0x81u8),
+                            0,
+                            dst,
+                            .imm = InstImm.imm16(imm'bitvec.as(u16)),
+                        ),
+                )
+        }
+    }
+
+    pub fn try_sub_ri16(*self, dst: Gpr64, imm: i16) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if fits_i8(imm.as(i32)) {
+            self
+                .try_emit_legacy_unchecked(
+                    LegacyInst
+                        .gpr_rm_ext(
+                            OpSize.b16,
+                            OpcodeBytes.op1(0x83u8),
+                            5,
+                            dst,
+                            .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                        ),
+                )
+        } else {
+            self
+                .try_emit_legacy_unchecked(
+                    LegacyInst
+                        .gpr_rm_ext(
+                            OpSize.b16,
+                            OpcodeBytes.op1(0x81u8),
+                            5,
+                            dst,
+                            .imm = InstImm.imm16(imm'bitvec.as(u16)),
+                        ),
+                )
+        }
+    }
+
     pub fn try_cmp_rr64(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
@@ -1275,19 +1357,34 @@ where use std.mem.alloc_binding
             self.try_mov_rr64(dst, lhs)!;
         }
         if is_sub {
-            if bits == 32u32 {
-                self.try_sub_ri32_w32(dst, imm)!;
-            } else {
-                self.try_sub_ri32(dst, imm)!;
+            bits match {
+                8u32 => self.try_sub_ri8(dst, imm'bitvec[0..8].as(u8))!,
+                16u32 => self.try_sub_ri16(dst, imm'bitvec[0..16].as(i16))!,
+                32u32 => self.try_sub_ri32_w32(dst, imm)!,
+                _ => self.try_sub_ri32(dst, imm)!,
             }
         } else {
-            if bits == 32u32 {
-                self.try_add_ri32_w32(dst, imm)!;
-            } else {
-                self.try_add_ri32(dst, imm)!;
+            bits match {
+                8u32 => self.try_add_ri8(dst, imm'bitvec[0..8].as(u8))!,
+                16u32 => self.try_add_ri16(dst, imm'bitvec[0..16].as(i16))!,
+                32u32 => self.try_add_ri32_w32(dst, imm)!,
+                _ => self.try_add_ri32(dst, imm)!,
             }
         }
         self.try_jcc_label(cc, trap_lbl)!;
+        if bits == 8u32 {
+            if is_signed {
+                self.try_movsx_r64_r8(dst, dst)!;
+            } else {
+                self.try_movzx_r64_r8(dst, dst)!;
+            }
+        } else if bits == 16u32 {
+            if is_signed {
+                self.try_movsx_r64_r16(dst, dst)!;
+            } else {
+                self.try_movzx_r64_r16(dst, dst)!;
+            }
+        }
     }
 
     -- Fixed-`rax` checked multiply (unsigned 8/16/32/64 via `mul`, signed 8 via `imul r8`).

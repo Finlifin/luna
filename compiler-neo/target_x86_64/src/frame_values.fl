@@ -155,6 +155,18 @@ fn zero_extended(
             or .bswap_r32
             or .vpmovmskb_ry => return width == 4u32,
             .mov_ri32 => return args[1usize].role.* == .imm32 and args[1usize].payload.* <= mask,
+            .add_checked or .sub_checked or .add_checked_ri or .sub_checked_ri => {
+                -- Unsigned checked add/sub always zero-extends 8/16-bit results via `movzx`
+                -- and 32-bit results implicitly via 32-bit `add`/`sub`.
+                return false while args.len() < 5usize or args[3usize].role.* != .imm32 or args[4usize].role.* != .imm32;
+                return false while args[4usize].payload.* != 0u32;
+                return args[3usize].payload.* match {
+                    8u32 => true,
+                    16u32 => width >= 2u32,
+                    32u32 => width == 4u32,
+                    _ => false,
+                };
+            },
             .and_ri32 or .and_ri32_w32 or .shr_ri8 or .shr_ri8_w32 => {
                 return false while args.len() != 3usize or args[2usize].role.* != .imm32;
                 let imm = args[2usize].payload.*;

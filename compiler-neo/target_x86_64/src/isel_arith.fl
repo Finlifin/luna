@@ -1601,19 +1601,34 @@ where use std.mem.alloc_binding
                     return;
                 }
             }
-            if (bin_op == .int_add or bin_op == .int_sub) and (bits == 32u32 or bits == 64u32) {
-                -- Fold constant immediate into 32/64-bit checked `add`/`sub` (`add/sub dst, imm32; jcc trap`).
+            if
+                (bin_op == .int_add or bin_op == .int_sub)
+                    and (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32)
+            {
+                -- Fold constant immediate into 8/16/32/64-bit checked `add`/`sub` (`add/sub dst, imm; jcc trap`).
                 var imm_base: ?FlowValId = null;
                 var imm_val: i32 = 0i32;
                 if self.node_const_of(rhs_v) is ri? do {
-                    if bits == 32u32 or is_signed or ri >= 0i32 {
+                    let ok = bits match {
+                        8u32 => if is_signed { ri >= -128i32 and ri <= 127i32 } else { ri >= 0i32 and ri <= 255i32 },
+                        16u32 => if is_signed { ri >= -32768i32 and ri <= 32767i32 } else { ri >= 0i32 and ri <= 65535i32 },
+                        32u32 => true,
+                        _ => is_signed or ri >= 0i32,
+                    }
+                    if ok {
                         imm_base = lhs_v;
                         imm_val = ri;
                     }
                 }
                 if imm_base.is_none() and bin_op == .int_add {
                     if self.node_const_of(lhs_v) is li? do {
-                        if bits == 32u32 or is_signed or li >= 0i32 {
+                        let ok = bits match {
+                            8u32 => if is_signed { li >= -128i32 and li <= 127i32 } else { li >= 0i32 and li <= 255i32 },
+                            16u32 => if is_signed { li >= -32768i32 and li <= 32767i32 } else { li >= 0i32 and li <= 65535i32 },
+                            32u32 => true,
+                            _ => is_signed or li >= 0i32,
+                        }
+                        if ok {
                             imm_base = rhs_v;
                             imm_val = li;
                         }

@@ -30,7 +30,7 @@ use fixup.{LabelId, RelocKind}
 use isa.IsaFeatureMask;
 use isel.{X86MachOp, remat_recipe}
 use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
-use luna_flow_ir.FlowScalarConvKind;
+use luna_flow_ir.{FlowFloatBinOp, FlowScalarConvKind}
 use luna_mach_ir.{
     EditMove,
     FrameLayout,
@@ -1838,6 +1838,7 @@ where
     var clear: ?EarlyClear = null;
     var deferred_shift: ?Tuple<X86MachOp, Gpr64, u32> = null;
     var deferred_lea: ?Tuple<Gpr64, MemAddr> = null;
+    var deferred_fp_mem: ?Tuple<u8, bool, XmmReg, XmmReg, MemAddr> = null;
     let allow_clear = has_setcc and not (plan matches .hoist { pos: _, target: _ });
     for pos in 0usize..n_inst {
         if clear is ready? do {
@@ -2032,6 +2033,7 @@ where
                 folded_reload.is_none()
                     and deferred_shift.is_none()
                     and deferred_lea.is_none()
+                    and deferred_fp_mem.is_none()
                     and is_dead_remat_def(func, inst_id, index, start, end)
             {
                 -- Defining instruction of a `PhysLoc.remat` VReg with no after-edits:
@@ -2089,6 +2091,10 @@ where
                     last_cmp.valid = false;
                 }
                 deferred_lea = null;
+            } else if deferred_fp_mem is (fop, fsingle, fdst, flhs, faddr)? do {
+                scratch = ScalarScratch {}
+                code.try_scalar_vex_mem(fop, fsingle, fdst, flhs, faddr)!;
+                deferred_fp_mem = null;
             } else if tested {
                 last_cmp.valid = false;
                 scratch = ScalarScratch {}
@@ -2226,6 +2232,125 @@ where
                                                                             deferred_lea = (dst_g, MemAddr.indexed(rhs_g, idx, Scale.x1, 0i32));
                                                                             fused_shift = true;
                                                                         }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if not fused_shift and use_vex and pos + 1usize < n_inst {
+                    -- Fold adjacent VEX scalar FP load (`vmovsd`/`vmovss [mem], xmm_t`) +
+                    -- `float_binary` (`.add`/`.sub`/`.mul`/`.div` overwriting `xmm_t`) into a
+                    -- single memory-operand VEX instruction (`vaddsd`/`vsubsd`/`vmulsd`/`vdivsd [mem], lhs, dst`).
+                    var has_after_fp = false;
+                    for ei in start..end {
+                        if not func.edits.get(index[ei].*).unwrap().before_inst {
+                            has_after_fp = true;
+                            break;
+                        }
+                    }
+                    if not has_after_fp {
+                        let (ns, ne) = edit_range(index, bi, pos + 1usize);
+                        var next_has_before_fp = false;
+                        for ei in ns..ne {
+                            if func.edits.get(index[ei].*).unwrap().before_inst {
+                                next_has_before_fp = true;
+                                break;
+                            }
+                        }
+                        if not next_has_before_fp {
+                            if (func.inst_row(inst_id), func.inst_row(inst_slice[pos + 1usize].*)) is (r0?, r1?) do {
+                                let is_f64_load =
+                                    r0.opcode == X86MachOp.mov_rm64.code()
+                                        or r0.opcode == X86MachOp.mov_rm64_sib.code();
+                                let is_f32_load =
+                                    r0.opcode == X86MachOp.mov_rm32.code()
+                                        or r0.opcode == X86MachOp.mov_rm32_sib.code();
+                                if
+                                    (is_f64_load or is_f32_load)
+                                        and not r0.flags.has_side_effect
+                                        and r1.opcode == X86MachOp.float_binary.code()
+                                {
+                                    let ops0 = func.inst_operands(inst_id);
+                                    let ops1 = func.inst_operands(inst_slice[pos + 1usize].*);
+                                    if
+                                        ops0.len() >= 3usize
+                                            and ops0[0usize].reg_class.* == .vec128
+                                            and ops1.len() >= 4usize
+                                            and ops1[0usize].reg_class.* == .vec128
+                                            and ops1[1usize].reg_class.* == .vec128
+                                            and ops1[2usize].reg_class.* == .vec128
+                                    {
+                                        let fwidth = if ops1.len() > 4usize { ops1[4usize].payload.* } else { 64u32 }
+                                        let width_ok = (is_f64_load and fwidth == 64u32) or (is_f32_load and fwidth == 32u32);
+                                        if width_ok {
+                                            if FlowFloatBinOp.from_code(ops1[3usize].payload.*) is fbin? do {
+                                                let fop_code: ?u8 = fbin match {
+                                                    .add => 0x58u8,
+                                                    .sub => 0x5Cu8,
+                                                    .mul => 0x59u8,
+                                                    .div => 0x5Eu8,
+                                                    _ => null,
+                                                }
+                                                if fop_code is opc? do {
+                                                    if
+                                                        (
+                                                            operand_phys_reg(func, ops0[0usize].*),
+                                                            operand_phys_reg(func, ops1[0usize].*),
+                                                            operand_phys_reg(func, ops1[1usize].*),
+                                                            operand_phys_reg(func, ops1[2usize].*),
+                                                        ) is (p_load?, p_dst?, p_lhs?, p_rhs?) do
+                                                    {
+                                                        if
+                                                            p_load == p_dst
+                                                                and p_dst.bank_bits() == 1u8
+                                                                and p_dst.hw_index() < 16u8
+                                                                and p_lhs.bank_bits() == 1u8
+                                                                and p_lhs.hw_index() < 16u8
+                                                                and p_rhs.bank_bits() == 1u8
+                                                                and p_rhs.hw_index() < 16u8
+                                                        {
+                                                            let v_load = ops0[0usize].*.as_vreg();
+                                                            let v_lhs = ops1[1usize].*.as_vreg();
+                                                            let v_rhs = ops1[2usize].*.as_vreg();
+                                                            let fold_rhs = v_load.is_some() and v_rhs == v_load and v_lhs != v_load;
+                                                            let fold_lhs =
+                                                                (fbin == .add or fbin == .mul)
+                                                                    and v_load.is_some()
+                                                                    and v_lhs == v_load
+                                                                    and v_rhs != v_load;
+                                                            if fold_rhs or fold_lhs {
+                                                                var addr_opt: ?MemAddr = null;
+                                                                if r0.opcode == X86MachOp.mov_rm64.code() or r0.opcode == X86MachOp.mov_rm32.code() {
+                                                                    if operand_gpr_hw(func, ops0[1usize].*) is b_hw? do {
+                                                                        if Gpr64.from_u8(b_hw) is bg? do {
+                                                                            addr_opt = MemAddr.disp(bg, ops0[2usize].payload.*.as(i32));
+                                                                        }
+                                                                    }
+                                                                } else if ops0.len() >= 4usize {
+                                                                    if (operand_gpr_hw(func, ops0[1usize].*), operand_gpr_hw(func, ops0[2usize].*)) is (b_hw?, i_hw?) do {
+                                                                        if (Gpr64.from_u8(b_hw), Gpr64.from_u8(i_hw)) is (bg?, ig?) do {
+                                                                            if IndexReg.from_gpr(ig) is ix? do {
+                                                                                let sc = Scale.from_factor(ops0[3usize].payload.*.as(u8)).unwrap_or(Scale.x1);
+                                                                                let dp = if ops0.len() > 4usize { ops0[4usize].payload.*.as(i32) } else { 0i32 }
+                                                                                addr_opt = MemAddr.indexed(bg, ix, sc, dp);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if addr_opt is mem_addr? do {
+                                                                    let other_p = if fold_rhs { p_lhs } else { p_rhs }
+                                                                    if (XmmReg.from_u8(p_dst.hw_index()), XmmReg.from_u8(other_p.hw_index())) is (xd?, xl?) do {
+                                                                        deferred_fp_mem = (opc, is_f32_load, xd, xl, mem_addr);
+                                                                        fused_shift = true;
                                                                     }
                                                                 }
                                                             }

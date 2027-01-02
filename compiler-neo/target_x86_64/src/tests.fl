@@ -21938,3 +21938,152 @@ test narrow_bit_rotl_rotr_u8_u16_u32_soundness_isel_and_tpde {
         }
     }
 }
+
+test checked_narrow_u8_u16_add_sub_ri_and_zero_ext_elision {
+    -- Verify `u8` checked sub with immediate `0x30` emits `sub_checked_ri` (`sub $0x30, %dl`)
+    -- AND `frame_values` proves unsigned `sub_checked_ri` (8-bit) is already zero-extended,
+    -- eliminating a redundant trailing `movzx_r64_r8`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_in = f.new_vreg(.gpr64).unwrap();
+    let v_sub = f.new_vreg(.gpr64).unwrap();
+    let v_ext = f.new_vreg(.gpr64).unwrap();
+
+    var ck_f = MachInstFlags.empty();
+    ck_f.defs_flags = true;
+    ck_f.has_side_effect = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_sub = f.push_inst(
+        X86MachOp.sub_checked_ri.code(),
+        [
+            MachOperand.def_reg(v_sub, .gpr64),
+            MachOperand.use_reg(v_in, .gpr64),
+            MachOperand.imm_i32(0x30i32),
+            MachOperand.imm_i32(8i32),
+            MachOperand.imm_i32(0i32),
+        ].as_slice(),
+        .flags = ck_f,
+    ).unwrap();
+    let i_zext = f.push_inst(
+        X86MachOp.movzx_r64_r8.code(),
+        [MachOperand.def_reg(v_ext, .gpr64), MachOperand.use_reg(v_sub, .gpr64)].as_slice(),
+    ).unwrap();
+    let i_ret = f.push_inst(
+        X86MachOp.ret.code(),
+        [MachOperand.fixed_use_reg(v_ext, .gpr64, PReg.gp(0u8).unwrap())].as_slice(),
+        .flags = tf,
+    ).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_sub, i_zext, i_ret].as_slice(), [v_in].as_slice(), empty_b, empty_b, empty_v).unwrap();
+    frame_values.fold_redundant_extensions(f.ref);
+
+    -- `i_zext` must have been folded from `movzx_r64_r8` to `mov_rr64` (copy)!
+    let zrow = f.inst_row(i_zext).unwrap();
+    std.panic.assert_eq(zrow.opcode, X86MachOp.mov_rr64.code());
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    let _ = materialize_spills_and_remats(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    -- Must contain 8-bit `sub $0x30, r8` (`80 E8..EF 30`), e.g. `80 E8 30` (`sub $0x30, %al`).
+    var has_sub_ri8 = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        for k in 0usize..bytes.len() {
+            if k + 2usize < bytes.len() and bytes[k].* == 0x80u8 and (bytes[k + 1usize].* >= 0xE8u8 and bytes[k + 1usize].* <= 0xEFu8) and bytes[k + 2usize].* == 0x30u8 {
+                has_sub_ri8 = true;
+            }
+        }
+    }
+    std.panic.assert(has_sub_ri8);
+}
+
+test emit_mach_folds_scalar_fp_load_into_vex_float_binary {
+    -- Verify `mov_rm64_sib(vec128) + float_binary(.mul, f64)` folds into a single
+    -- VEX memory-operand `vmulsd (%rdi,%rsi,8), %xmm0, %xmm2` with ZERO `vmovsd`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_base = f.new_vreg(.gpr64).unwrap();
+    let v_idx = f.new_vreg(.gpr64).unwrap();
+    let v_a = f.new_vreg(.vec128).unwrap();
+    let v_load = f.new_vreg(.vec128).unwrap();
+    let v_prod = f.new_vreg(.vec128).unwrap();
+
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_ld = f.push_inst(
+        X86MachOp.mov_rm64_sib.code(),
+        [
+            MachOperand.def_reg(v_load, .vec128),
+            MachOperand.use_reg(v_base, .gpr64),
+            MachOperand.use_reg(v_idx, .gpr64),
+            MachOperand.imm_i32(8i32),
+            MachOperand.imm_i32(0i32),
+        ].as_slice(),
+    ).unwrap();
+    let i_mul = f.push_inst(
+        X86MachOp.float_binary.code(),
+        [
+            MachOperand.def_reg(v_prod, .vec128),
+            MachOperand.use_reg(v_a, .vec128),
+            MachOperand.use_reg(v_load, .vec128),
+            MachOperand.imm_i32(FlowFloatBinOp.mul.code().as(i32)),
+            MachOperand.imm_i32(64i32),
+        ].as_slice(),
+    ).unwrap();
+    let i_ret = f.push_inst(
+        X86MachOp.ret.code(),
+        [MachOperand.fixed_use_reg(v_prod, .vec128, PReg.vec_reg(2u8).unwrap())].as_slice(),
+        .flags = tf,
+    ).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_ld, i_mul, i_ret].as_slice(), [v_base, v_idx, v_a].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    f.try_assign_vreg(v_base, PhysLoc.from_reg(PReg.gp(7u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_idx, PhysLoc.from_reg(PReg.gp(6u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_a, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_load, PhysLoc.from_reg(PReg.vec_reg(2u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_prod, PhysLoc.from_reg(PReg.vec_reg(2u8).unwrap()))! { _ => std.panic.panic("assign") }
+
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    -- Must emit `vmulsd (%rdi,%rsi,8), %xmm0, %xmm2` (`C5 FB 59 14 F7`) and ZERO `vmovsd` (`C5 FB 10`)!
+    var has_vmulsd_mem = false;
+    var has_vmovsd = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        for k in 0usize..bytes.len() {
+            if k + 4usize < bytes.len() and bytes[k].* == 0xC5u8 and bytes[k + 1usize].* == 0xFBu8 and bytes[k + 2usize].* == 0x59u8 and bytes[k + 3usize].* == 0x14u8 and bytes[k + 4usize].* == 0xF7u8 {
+                has_vmulsd_mem = true;
+            }
+            if k + 2usize < bytes.len() and bytes[k].* == 0xC5u8 and bytes[k + 1usize].* == 0xFBu8 and bytes[k + 2usize].* == 0x10u8 {
+                has_vmovsd = true;
+            }
+        }
+    }
+    std.panic.assert(has_vmulsd_mem);
+    std.panic.assert(not has_vmovsd);
+}
