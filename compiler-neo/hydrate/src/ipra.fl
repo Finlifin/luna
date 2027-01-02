@@ -10,6 +10,7 @@ use luna_pipeline.{
     IPRA_FLAG_EXTERN_C,
     IPRA_FLAG_FLURRY_FAST,
     IPRA_FLAG_INDIRECT_CALL,
+    IPRA_FLAG_NORETURN,
     IpraFnSummary,
     PatchPointEntry,
 }
@@ -215,13 +216,22 @@ fn normalize_initial_ipra_summaries(
         let s = initial[i].*;
         return error HydrateErr.CertifiedBoundExceeded while not s.satisfies_bound();
         var normalized = s;
-        let is_conservative =
-            builtin.math.bit_and(s.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
-                or builtin.math.bit_and(s.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
-        if is_conservative {
-            normalized.gpr_clobber_mask = builtin.math.bit_or(normalized.gpr_clobber_mask, cons_gpr);
-            normalized.vec_clobber_mask = builtin.math.bit_or(normalized.vec_clobber_mask, cons_vec);
-            normalized.kmask_clobber = builtin.math.bit_or(normalized.kmask_clobber, cons_k);
+        let is_noreturn = builtin.math.bit_and(s.abi_flags, IPRA_FLAG_NORETURN) != 0u8;
+        if is_noreturn {
+            -- A noreturn function never returns to its caller, so its body/callees
+            -- cannot clobber any register live across the call on return.
+            normalized.gpr_clobber_mask = 0u32;
+            normalized.vec_clobber_mask = 0u32;
+            normalized.kmask_clobber = 0u8;
+        } else {
+            let is_conservative =
+                builtin.math.bit_and(s.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
+                    or builtin.math.bit_and(s.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
+            if is_conservative {
+                normalized.gpr_clobber_mask = builtin.math.bit_or(normalized.gpr_clobber_mask, cons_gpr);
+                normalized.vec_clobber_mask = builtin.math.bit_or(normalized.vec_clobber_mask, cons_vec);
+                normalized.kmask_clobber = builtin.math.bit_or(normalized.kmask_clobber, cons_k);
+            }
         }
         out.try_push(normalized)!;
     }
@@ -242,6 +252,7 @@ fn propagate_scc_clobbers(out: *Vec<IpraFnSummary>, graph: *CallGraphCsr, sccs: 
         for m in m_start..m_end {
             let f = sccs.scc_members.get(m).unwrap().as(usize);
             let cur = out.get(f).unwrap();
+            continue while builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_NORETURN) != 0u8;
             union_gpr = builtin.math.bit_or(union_gpr, cur.gpr_clobber_mask);
             union_vec = builtin.math.bit_or(union_vec, cur.vec_clobber_mask);
             union_k = builtin.math.bit_or(union_k, cur.kmask_clobber);
@@ -251,6 +262,7 @@ fn propagate_scc_clobbers(out: *Vec<IpraFnSummary>, graph: *CallGraphCsr, sccs: 
                 let callee = graph.edges.get(e).unwrap().as(usize);
                 continue while callee >= n;
                 let cs = out.get(callee).unwrap();
+                continue while builtin.math.bit_and(cs.abi_flags, IPRA_FLAG_NORETURN) != 0u8;
                 union_gpr = builtin.math.bit_or(union_gpr, cs.gpr_clobber_mask);
                 union_vec = builtin.math.bit_or(union_vec, cs.vec_clobber_mask);
                 union_k = builtin.math.bit_or(union_k, cs.kmask_clobber);
@@ -260,9 +272,15 @@ fn propagate_scc_clobbers(out: *Vec<IpraFnSummary>, graph: *CallGraphCsr, sccs: 
         for m in m_start..m_end {
             let f = sccs.scc_members.get(m).unwrap().as(usize);
             var cur = out.get(f).unwrap();
-            cur.gpr_clobber_mask = union_gpr;
-            cur.vec_clobber_mask = union_vec;
-            cur.kmask_clobber = union_k;
+            if builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_NORETURN) != 0u8 {
+                cur.gpr_clobber_mask = 0u32;
+                cur.vec_clobber_mask = 0u32;
+                cur.kmask_clobber = 0u8;
+            } else {
+                cur.gpr_clobber_mask = union_gpr;
+                cur.vec_clobber_mask = union_vec;
+                cur.kmask_clobber = union_k;
+            }
             out.set(f, cur);
         }
     }

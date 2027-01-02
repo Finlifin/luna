@@ -115,6 +115,7 @@ pub use product.{
     IPRA_FLAG_FRAMELESS,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
     IPRA_FLAG_INDIRECT_CALL,
+    IPRA_FLAG_NORETURN,
     IPRA_FLAG_YMM_UPPER_DIRTY,
     ImportedRef,
     IpraFnSummary,

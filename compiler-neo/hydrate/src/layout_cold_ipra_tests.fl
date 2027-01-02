@@ -2220,3 +2220,189 @@ test wave9_interprocedural_freq_propagation_and_noreturn_abort_ipra {
     std.panic.assert_eq(plan2.applied_ipra_patches.len(), 1usize);
     std.panic.assert_eq(plan2.ipra_saved_bytes, 8u64);
 }
+
+test wave11_ipra_flag_noreturn_skips_panic_clobber_propagation {
+    var strings = StringPool.new();
+    let empty_relocs = Slice<CompactReloc>.empty();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+
+    let code16 = [
+        0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8,
+        0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0xC3u8,
+    ];
+
+    var caller_ipra = IpraFnSummary.empty();
+    caller_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    caller_ipra.actual_frame_bytes = 16u32;
+    caller_ipra.certified_bound_bytes = 32u32;
+
+    var leaf_ipra = IpraFnSummary.empty();
+    leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    leaf_ipra.gpr_clobber_mask = 0x1u32; -- clobbers only RAX; calls `panic_fn` on bounds failure
+
+    -- `panic_fn` clobbers all GPRs/VECs and makes indirect + extern-C calls,
+    -- but is marked `IPRA_FLAG_NORETURN` so it NEVER returns to `checked_leaf`!
+    var panic_ipra = IpraFnSummary.empty();
+    panic_ipra.abi_flags =
+        builtin.math.bit_or(
+            IPRA_FLAG_FLURRY_FAST,
+            builtin.math.bit_or(
+                luna_pipeline.IPRA_FLAG_NORETURN,
+                builtin.math.bit_or(IPRA_FLAG_INDIRECT_CALL, IPRA_FLAG_EXTERN_C),
+            ),
+        );
+    panic_ipra.gpr_clobber_mask = SYSV_CALLER_SAVED_GPR_MASK;
+    panic_ipra.vec_clobber_mask = SYSV_CALLER_SAVED_VEC_MASK;
+
+    let pp = [
+        PatchPointEntry { section_idx: 0u32, reg_id: 1u8, patch_kind: 0u8, offset: 0u32, byte_len: 5u16, frame_delta_bytes: 8u16, _pad0: 1u16 },
+    ];
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            1601u32,
+            "_start",
+            .text_hot,
+            code16.as_slice(),
+            ["checked_leaf"].as_slice(),
+            empty_relocs,
+            caller_ipra,
+            empty_bb,
+            empty_edge,
+            pp.as_slice(),
+            .role = EntryRole.domain_entry(strings.intern("_start").unwrap()),
+        );
+    let p_leaf =
+        build_single_sec_cgu(
+            strings.ref,
+            1602u32,
+            "checked_leaf",
+            .text_hot,
+            code16.as_slice(),
+            ["panic_fn"].as_slice(),
+            empty_relocs,
+            leaf_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+    let p_panic =
+        build_single_sec_cgu(
+            strings.ref,
+            1603u32,
+            "panic_fn",
+            .text_cold,
+            code16.as_slice(),
+            Slice<str>.empty(),
+            empty_relocs,
+            panic_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+
+    let cfg = LinkConfig.default_exec();
+    let plan = compute_global_link_plan([p_start.header.ref, p_leaf.header.ref, p_panic.header.ref].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("plan failed"),
+    }
+    -- `panic_fn` is `IPRA_FLAG_NORETURN`, so `checked_leaf` retains `gpr_clobber_mask == 0x1`
+    -- and `_start`'s RCX save around `call checked_leaf` is elided!
+    std.panic.assert_eq(plan.applied_ipra_patches.len(), 1usize);
+    std.panic.assert_eq(plan.ipra_saved_bytes, 8u64);
+}
+
+test wave11_relocation_accurate_gc_eliminates_stale_inlined_imports {
+    var strings = StringPool.new();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+    let empty_ipra = IpraFnSummary.empty();
+
+    -- `_start` imports BOTH `live_callee` (import 0) and `stale_inlined` (import 1),
+    -- but its actual relocation stream ONLY calls `live_callee` (import 0)!
+    let start_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let start_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32.as(u16),
+            offset: 1u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
+    let fn_code = [0x90u8, 0xC3u8];
+
+    let start_bbs = [
+        BbLayoutEntry { section_idx: 0u32, rel_offset: 0u32, byte_len: 6u32, exec_weight: 10u32, flags: 0u16, _pad0: 0u16 },
+    ];
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            1701u32,
+            "_start",
+            .text_hot,
+            start_code.as_slice(),
+            ["live_callee", "stale_inlined"].as_slice(),
+            start_relocs.as_slice(),
+            empty_ipra,
+            start_bbs.as_slice(),
+            empty_edge,
+            empty_pp,
+            .role = EntryRole.domain_entry(strings.intern("_start").unwrap()),
+        );
+    let p_live =
+        build_single_sec_cgu(
+            strings.ref,
+            1702u32,
+            "live_callee",
+            .text_hot,
+            fn_code.as_slice(),
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+    let p_stale =
+        build_single_sec_cgu(
+            strings.ref,
+            1703u32,
+            "stale_inlined",
+            .text_hot,
+            fn_code.as_slice(),
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+
+    let cfg = LinkConfig.default_exec();
+    let b0 = encode_flprod(p_start.ref, strings.ref).unwrap();
+    let b1 = encode_flprod(p_live.ref, strings.ref).unwrap();
+    let b2 = encode_flprod(p_stale.ref, strings.ref).unwrap();
+    let bufs = [b0.as_slice(), b1.as_slice(), b2.as_slice()];
+
+    let out_direct =
+        link_path_parallel_products([p_start.ref, p_live.ref, p_stale.ref].as_slice(), strings.ref, cfg)! {
+            _ => std.panic.panic("direct link failed"),
+        }
+    let out_p2 = link_path_parallel(bufs.as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("p2 link failed"),
+    }
+    let scfg = StreamingLinkConfig { link: cfg }
+    let out_p3 = link_path_streaming(bufs.as_slice(), strings.ref, scfg)! {
+        _ => std.panic.panic("p3 link failed"),
+    }
+    -- `stale_inlined` MUST be GC'd (`gc_dead_count == 1`), and Direct == Path 2 == Path 3!
+    std.panic.assert_eq(out_direct.gc_dead_count, 1usize);
+    std.panic.assert_eq(out_p2.gc_dead_count, 1usize);
+    std.panic.assert_eq(out_p3.elf.gc_dead_count, 1usize);
+    std.panic.assert_eq(out_direct.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p2.build_id, out_p3.elf.build_id);
+    std.panic.assert_eq(out_p2.bytes.as_slice(), out_p3.elf.bytes.as_slice());
+}

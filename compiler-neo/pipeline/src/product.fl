@@ -144,6 +144,7 @@ pub const IPRA_FLAG_EXTERN_C: u8 = 8u8;
 pub const IPRA_FLAG_HAS_CERTIFIED_BOUND: u8 = 16u8;
 -- Set only by a target emitter which omitted both automatic entry and exit sequences.
 pub const IPRA_FLAG_FRAMELESS: u8 = 32u8;
+pub const IPRA_FLAG_NORETURN: u8 = 64u8;
 
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)

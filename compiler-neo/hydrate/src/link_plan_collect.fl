@@ -32,6 +32,7 @@ use luna_pipeline.{
     CoreModelInfo,
     FLPROD_FLAG_HAS_TLS_CFFI,
     IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_NORETURN,
     IpraFnSummary,
     PatchPointEntry,
     SECTION_FLAG_ADDRESS_TAKEN,
@@ -776,12 +777,14 @@ fn register_global_symbols(
 
 fn build_gc_graph(
     headers: Slice<*CguProductHeader>,
+    relocations: Slice<Slice<CompactReloc>>,
     cgu_sec_base: Slice<usize>,
     total_secs: usize,
     symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
 ) -> !AllocErr Tuple<Vec<GcSecNode>, Vec<GlobalSecId>> {
     let cgu_count = headers.len();
+    let has_relocs = relocations.len() == cgu_count;
     var gc_nodes = Vec<GcSecNode>.try_with_capacity(total_secs)!;
     var gc_edges = Vec<GlobalSecId>.new();
 
@@ -790,24 +793,65 @@ fn build_gc_graph(
         let cgu_id = InputCguId.from_index(cgu_i).unwrap();
         let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
         let sec_base = cgu_sec_base[cgu_i].*;
+        let rows = if has_relocs { relocations[cgu_i].* } else { Slice<CompactReloc>.empty() }
+        let is_compiled_or_multi = h.section_tocs.len() > 1usize or not h.bb_layout.is_empty();
         for s in 0usize..h.section_tocs.len() {
             let toc = h.section_tocs.get(s).unwrap();
             let gsec = GlobalSecId.from_index(sec_base + s).unwrap();
             let edge_start = gc_edges.len().as(u32);
+            let use_exact_relocs = has_relocs and toc.reloc_count > 0u32 and is_compiled_or_multi;
 
-            for other_s in 0usize..h.section_tocs.len() {
-                if other_s != s and not (h.section_tocs.get(other_s).unwrap().kind matches .eh_frame) {
-                    gc_edges.try_push(GlobalSecId.from_index(sec_base + other_s).unwrap())!;
+            if use_exact_relocs {
+                -- Exact per-section relocation-driven GC: prevents stale uncompacted
+                -- `header.imports` (e.g. inlined callees in split-cold multi-section CGUs)
+                -- from keeping dead functions alive.
+                let r_start = toc.reloc_start.as(usize);
+                let r_cnt = toc.reloc_count.as(usize);
+                if r_start <= rows.len() and r_cnt <= rows.len() - r_start {
+                    for ri in r_start..(r_start + r_cnt) {
+                        let rel = rows[ri].*;
+                        rel.target match {
+                            .local { index } => {
+                                let tgt_local = index.as(usize);
+                                if tgt_local < h.section_tocs.len()
+                                    and not (h.section_tocs.get(tgt_local).unwrap().kind matches .eh_frame)
+                                {
+                                    gc_edges.try_push(GlobalSecId.from_index(sec_base + tgt_local).unwrap())!;
+                                }
+                            },
+                            .imported { index } => {
+                                let imp_i = index.as(usize);
+                                continue while imp_i >= imp_ids.len();
+                                let gid = imp_ids.get(imp_i).unwrap();
+                                let slot = symtab.slot_ref(gid).unwrap();
+                                if slot.winner_cgu() is wc? do {
+                                    if slot.winner_rank() >= RANK_WEAK {
+                                        let target_gsec =
+                                            cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                                        if target_gsec < total_secs {
+                                            gc_edges.try_push(GlobalSecId.from_index(target_gsec).unwrap())!;
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
                 }
-            }
-            for im_i in 0usize..imp_ids.len() {
-                let gid = imp_ids.get(im_i).unwrap();
-                let slot = symtab.slot_ref(gid).unwrap();
-                if slot.winner_cgu() is wc? do {
-                    if slot.winner_rank() >= RANK_WEAK {
-                        let target_gsec = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
-                        if target_gsec < total_secs {
-                            gc_edges.try_push(GlobalSecId.from_index(target_gsec).unwrap())!;
+            } else {
+                for other_s in 0usize..h.section_tocs.len() {
+                    if other_s != s and not (h.section_tocs.get(other_s).unwrap().kind matches .eh_frame) {
+                        gc_edges.try_push(GlobalSecId.from_index(sec_base + other_s).unwrap())!;
+                    }
+                }
+                for im_i in 0usize..imp_ids.len() {
+                    let gid = imp_ids.get(im_i).unwrap();
+                    let slot = symtab.slot_ref(gid).unwrap();
+                    if slot.winner_cgu() is wc? do {
+                        if slot.winner_rank() >= RANK_WEAK {
+                            let target_gsec = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                            if target_gsec < total_secs {
+                                gc_edges.try_push(GlobalSecId.from_index(target_gsec).unwrap())!;
+                            }
                         }
                     }
                 }
@@ -880,7 +924,9 @@ where
             } else {
                 false
             }
-            if not is_noreturn_abort {
+            if is_noreturn_abort {
+                summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_NORETURN);
+            } else {
                 summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
             }
         }
@@ -1209,6 +1255,7 @@ where
         let (nodes, edges) =
             build_gc_graph(
                 headers,
+                relocations,
                 reg.cgu_sec_base.as_slice(),
                 total_secs,
                 reg.symtab.ref,
@@ -1247,6 +1294,7 @@ where
     if reg.entry_gid is eg? do {
         live_sym_flags.set(eg.index(), true);
     }
+    let has_live_relocs = relocations.len() == cgu_count;
     for cgu_i in 0usize..cgu_count {
         let sec_base = reg.cgu_sec_base.get(cgu_i).unwrap();
         let h = headers[cgu_i].*;
@@ -1258,8 +1306,38 @@ where
         }
         continue while not cgu_alive;
         let imp_ids = reg.cgu_import_sym_ids.get_ref(cgu_i).unwrap();
-        for im_i in 0usize..imp_ids.len() {
-            live_sym_flags.set(imp_ids.get(im_i).unwrap().index(), true);
+        let rows = if has_live_relocs { relocations[cgu_i].* } else { Slice<CompactReloc>.empty() }
+        let is_compiled_or_multi_live = h.section_tocs.len() > 1usize or not h.bb_layout.is_empty();
+        var all_live_have_relocs = has_live_relocs and not rows.is_empty() and is_compiled_or_multi_live;
+        if all_live_have_relocs {
+            for s in 0usize..h.section_tocs.len() {
+                continue while not sec_alive.get(sec_base + s).unwrap();
+                if h.section_tocs.get(s).unwrap().reloc_count == 0u32 {
+                    all_live_have_relocs = false;
+                    break;
+                }
+            }
+        }
+        if all_live_have_relocs {
+            for s in 0usize..h.section_tocs.len() {
+                continue while not sec_alive.get(sec_base + s).unwrap();
+                let toc = h.section_tocs.get(s).unwrap();
+                let r_start = toc.reloc_start.as(usize);
+                let r_cnt = toc.reloc_count.as(usize);
+                continue while r_start > rows.len() or r_cnt > rows.len() - r_start;
+                for ri in r_start..(r_start + r_cnt) {
+                    if rows[ri].*.target is .imported { index } do {
+                        let imp_i = index.as(usize);
+                        if imp_i < imp_ids.len() {
+                            live_sym_flags.set(imp_ids.get(imp_i).unwrap().index(), true);
+                        }
+                    }
+                }
+            }
+        } else {
+            for im_i in 0usize..imp_ids.len() {
+                live_sym_flags.set(imp_ids.get(im_i).unwrap().index(), true);
+            }
         }
     }
     reg
@@ -1482,6 +1560,7 @@ where
             let (gc_nodes, gc_edges) =
                 build_gc_graph(
                     headers,
+                    Slice<Slice<CompactReloc>>.empty(),
                     cgu_sec_base.as_slice(),
                     total_secs,
                     symtab.ref,
