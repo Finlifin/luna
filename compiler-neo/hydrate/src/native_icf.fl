@@ -90,6 +90,18 @@ where
         let (ob, lb) = ipra_b[pi].*;
         return false while oa != ob or la != lb;
     }
+    -- Preserve IPRA clobber/ABI/frame-size contracts on primary function sections
+    -- (Lean-FV-5 `icf_without_clobber_check_unsound`): never fold two functions
+    -- whose IPRA clobber masks, ABI flags, or frame sizes differ.
+    if sec_a == 0usize and sec_b == 0usize {
+        let ia = a.header.ipra.*;
+        let ib = b.header.ipra.*;
+        return false while ia.gpr_clobber_mask != ib.gpr_clobber_mask
+            or ia.vec_clobber_mask != ib.vec_clobber_mask
+            or ia.kmask_clobber != ib.kmask_clobber
+            or ia.abi_flags != ib.abi_flags
+            or ia.actual_frame_bytes != ib.actual_frame_bytes;
+    }
     -- Preserve explicit custom section names on primary / custom sections;
     -- compiler-split `.text.cold` subsections share the ELF `.text.cold`
     -- output section regardless of owning function name.
@@ -414,13 +426,21 @@ where
                 let base_dig =
                     compute_canonical_section_hash(toc.kind, toc.align_log2, toc.icf_flags, bytes, sec_relocs);
                 let icnt = ipra_counts.get(gidx).unwrap();
-                if icnt == 0usize {
+                if icnt == 0usize and not is_primary_fn {
                     base_dig
                 } else {
                     var ih = Blake3Hasher.new();
-                    ih.write_str("luna.hydrate.icf.ipra.v1");
+                    ih.write_str("luna.hydrate.icf.ipra.v2");
                     let bbytes = base_dig.bytes;
                     ih.write_bytes(bbytes.as_slice());
+                    if is_primary_fn {
+                        let ip = h.ipra.*;
+                        ih.write_u32(ip.gpr_clobber_mask);
+                        ih.write_u32(ip.vec_clobber_mask);
+                        ih.write_u32(ip.kmask_clobber.as(u32));
+                        ih.write_u32(ip.abi_flags.as(u32));
+                        ih.write_u32(ip.actual_frame_bytes);
+                    }
                     ih.write_u32(icnt.as(u32));
                     let ist = ipra_starts.get(gidx).unwrap();
                     for ii in 0usize..icnt {

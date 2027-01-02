@@ -2459,3 +2459,80 @@ test wave13_deep_call_chain_freq_propagation_reaches_depth_8_without_saturation 
     -- 16-pass damped propagation places `deep_hot_big` BEFORE `tiny_warm`!
     std.panic.assert(va_deep_hot < va_tiny_warm);
 }
+
+test wave16_icf_rejects_folding_functions_with_incompatible_ipra_clobber_masks {
+    var strings = StringPool.new();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+
+    let start_code = [
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC3u8,
+    ];
+    let start_relocs = [
+        CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32.as(u16), offset: 1u32, target: DiskHandle.imported_at(0u32).unwrap(), addend: -4i32 },
+        CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32.as(u16), offset: 6u32, target: DiskHandle.imported_at(1u32).unwrap(), addend: -4i32 },
+        CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32.as(u16), offset: 11u32, target: DiskHandle.imported_at(2u32).unwrap(), addend: -4i32 },
+    ];
+    let leaf_code = [0x31u8, 0xC0u8, 0xC3u8];
+
+    var ipra_a = IpraFnSummary.empty();
+    ipra_a.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    ipra_a.gpr_clobber_mask = 0x1u32; -- RAX only
+
+    var ipra_b = IpraFnSummary.empty();
+    ipra_b.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    ipra_b.gpr_clobber_mask = 0x3u32; -- RAX + RCX (incompatible with ipra_a!)
+
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            1901u32,
+            "_start",
+            .text_hot,
+            start_code.as_slice(),
+            ["fn_a1", "fn_a2", "fn_b"].as_slice(),
+            start_relocs.as_slice(),
+            IpraFnSummary.empty(),
+            empty_bb,
+            empty_edge,
+            empty_pp,
+            .role = EntryRole.domain_entry(strings.intern("_start").unwrap()),
+        );
+    var p_a1 = build_single_sec_cgu(strings.ref, 1902u32, "fn_a1", .text_hot, leaf_code.as_slice(), Slice<str>.empty(), Slice<CompactReloc>.empty(), ipra_a, empty_bb, empty_edge, empty_pp);
+    var p_a2 = build_single_sec_cgu(strings.ref, 1903u32, "fn_a2", .text_hot, leaf_code.as_slice(), Slice<str>.empty(), Slice<CompactReloc>.empty(), ipra_a, empty_bb, empty_edge, empty_pp);
+    var p_b = build_single_sec_cgu(strings.ref, 1904u32, "fn_b", .text_hot, leaf_code.as_slice(), Slice<str>.empty(), Slice<CompactReloc>.empty(), ipra_b, empty_bb, empty_edge, empty_pp);
+
+    let icf_ok = builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE);
+    p_a1.header.section_tocs[0usize].icf_flags.* = icf_ok;
+    p_a2.header.section_tocs[0usize].icf_flags.* = icf_ok;
+    p_b.header.section_tocs[0usize].icf_flags.* = icf_ok;
+
+    let cfg = LinkConfig.default_exec();
+    -- Both `native_icf` and `relocation_icf` MUST fold `fn_a1 == fn_a2` (count == 1)
+    -- and MUST NOT fold `fn_b` (different `gpr_clobber_mask`)!
+    let out_native =
+        link_path_parallel_products(
+            [p_start.ref, p_a1.ref, p_a2.ref, p_b.ref].as_slice(),
+            strings.ref,
+            cfg,
+            .native_icf = true,
+        )! {
+            _ => std.panic.panic("native_icf link failed"),
+        }
+    std.panic.assert_eq(out_native.icf_folded_count, 1usize);
+
+    let out_reloc =
+        link_path_parallel_products(
+            [p_start.ref, p_a1.ref, p_a2.ref, p_b.ref].as_slice(),
+            strings.ref,
+            cfg,
+            .native_icf = false,
+        )! {
+            _ => std.panic.panic("reloc_icf link failed"),
+        }
+    std.panic.assert_eq(out_reloc.icf_folded_count, 1usize);
+}

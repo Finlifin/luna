@@ -1071,6 +1071,14 @@ fn relocation_icf(
             digest.write_u32(toc.align_log2.as(u32));
             digest.write_u32(toc.byte_len);
             digest.write_u32(toc.reloc_count);
+            if s == 0usize and (toc.kind matches .text_hot or .text_normal or .text_cold) {
+                let ip = header.ipra.*;
+                digest.write_u32(ip.gpr_clobber_mask);
+                digest.write_u32(ip.vec_clobber_mask);
+                digest.write_u32(ip.kmask_clobber.as(u32));
+                digest.write_u32(ip.abi_flags.as(u32));
+                digest.write_u32(ip.actual_frame_bytes);
+            }
             let start = targets.len();
             let first = toc.reloc_start.as(usize);
             let count = toc.reloc_count.as(usize);
