@@ -20952,3 +20952,43 @@ test mem_load_from_vec_backed_single_field_record_spills_to_slot_for_gpr64_base 
     verify_allocation(mfunc.ref, target).unwrap();
     let _ = ty_f64;
 }
+
+test signed_i128_checked_mul_preserves_borrow_across_sign_adjust {
+    var cb = CodeBuffer.with_capacity(256usize);
+    let trap_lbl = cb.try_alloc_label()! { _ => std.panic.panic("alloc_label") };
+    cb.try_emit_int128_binop(FlowIntBinOp.int_mul, true, true, false, trap_lbl)! { _ => std.panic.panic("int128_mul") };
+    cb.try_ret()! { _ => std.panic.panic("ret") };
+    cb.bind_label(trap_lbl)! { _ => std.panic.panic("bind") };
+    cb.try_ud2()! { _ => std.panic.panic("ud2") };
+    let resolved = cb.finish()! { _ => std.panic.panic("finish") };
+    let bytes = resolved.as_bytes();
+
+    -- Regression guard for DS-33 (`order__fl_0`): previously `and rdx, rax` (`48 21 c2`)
+    -- sat between `sub r11, rdx` (`49 29 d3`) and `sbb rcx, rdx` (`48 19 d1`), clearing CF
+    -- and causing false overflow traps on negative signed `i128` products (e.g. `-2 * 3`).
+    var found_and_rdx_rax = false;
+    var sub_mov_sbb_pairs = 0usize;
+    for i in 0usize..bytes.len() {
+        if i + 2usize < bytes.len() and bytes[i].* == 0x48u8 and bytes[i + 1usize].* == 0x21u8 and bytes[i + 2usize].* == 0xC2u8 {
+            found_and_rdx_rax = true;
+        }
+        -- Match `sub r11, rdx` (49 29 d3) + `mov rdx, [r8/rsi + 8]` (49/48 8b 50/56 08) + `sbb rcx, rdx` (48 19 d1)
+        if
+            i + 9usize < bytes.len()
+                and bytes[i].* == 0x49u8
+                and bytes[i + 1usize].* == 0x29u8
+                and bytes[i + 2usize].* == 0xD3u8
+                and (bytes[i + 3usize].* == 0x49u8 or bytes[i + 3usize].* == 0x48u8)
+                and bytes[i + 4usize].* == 0x8Bu8
+                and (bytes[i + 5usize].* == 0x50u8 or bytes[i + 5usize].* == 0x56u8)
+                and bytes[i + 6usize].* == 0x08u8
+                and bytes[i + 7usize].* == 0x48u8
+                and bytes[i + 8usize].* == 0x19u8
+                and bytes[i + 9usize].* == 0xD1u8
+        {
+            sub_mov_sbb_pairs += 1usize;
+        }
+    }
+    std.panic.assert(not found_and_rdx_rax);
+    std.panic.assert_eq(sub_mov_sbb_pairs, 2usize);
+}

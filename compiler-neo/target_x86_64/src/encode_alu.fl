@@ -1487,24 +1487,27 @@ where use std.mem.alloc_binding
                     self.try_mul_r64(Gpr64.rdx)!;
                     self.try_add_rr64(Gpr64.r11, Gpr64.rax)!;
                     self.try_adc_rr64(Gpr64.rcx, Gpr64.rdx)!;
-                    -- Signed adjustment: - (ah < 0 ? B << 128 : 0) - (bh < 0 ? A << 128 : 0)
+                    -- Signed adjustment: - (ah < 0 ? B << 128 : 0) - (bh < 0 ? A << 128 : 0).
+                    -- Branch on the sign bit so `sub`/`sbb` carry flag is never clobbered by `and`.
+                    let skip_adj_a = self.try_alloc_label()!;
                     self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 8i32))!;
-                    self.try_sar_ri8(Gpr64.rax, 63)!;
+                    self.try_test_rr64(Gpr64.rax, Gpr64.rax)!;
+                    self.try_jcc_label(CondCode.ns, skip_adj_a)!;
                     self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 0i32))!;
-                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
                     self.try_sub_rr64(Gpr64.r11, Gpr64.rdx)!;
                     self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 8i32))!;
-                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
                     self.try_sbb_rr64(Gpr64.rcx, Gpr64.rdx)!;
+                    self.bind_label(skip_adj_a)!;
 
+                    let skip_adj_b = self.try_alloc_label()!;
                     self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r8, 8i32))!;
-                    self.try_sar_ri8(Gpr64.rax, 63)!;
+                    self.try_test_rr64(Gpr64.rax, Gpr64.rax)!;
+                    self.try_jcc_label(CondCode.ns, skip_adj_b)!;
                     self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 0i32))!;
-                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
                     self.try_sub_rr64(Gpr64.r11, Gpr64.rdx)!;
                     self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
-                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
                     self.try_sbb_rr64(Gpr64.rcx, Gpr64.rdx)!;
+                    self.bind_label(skip_adj_b)!;
 
                     self.try_mov_rr64(Gpr64.rax, Gpr64.r10)!;
                     self.try_sar_ri8(Gpr64.rax, 63)!;
