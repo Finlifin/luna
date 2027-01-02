@@ -67,6 +67,7 @@ pub use if_convert.{
     IfConvertReport,
     if_convert_max_arm_nodes_for,
     if_convert_pure_gammas,
+    simd_op_inputs_are_ssa,
     try_if_convert_pure_gammas,
 }
 pub use interleave.InterleaveConfig;

@@ -569,7 +569,7 @@ where
         return (app, false, faux, lv, rv);
     }
 
-    if hot.op.code() == FlowOpKind.simd_op.code() and hot.flags.no_trap {
+    if hot.op.code() == FlowOpKind.simd_op.code() and hot.flags.no_trap and luna_flow_ir.simd_op_inputs_are_ssa(graph, nid) {
         let saux? = pack_simd_aux_u64(graph, pkt) else { return null; }
         let n_in = pkt.val_in.len_usize();
         if n_in == 1usize {

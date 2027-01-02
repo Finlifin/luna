@@ -375,16 +375,52 @@ fn is_simd_packet_value(
 ) -> bool
 where use std.mem.alloc_binding
 {
+    is_simd_packet_value_depth(graph, value, width, 0u32)
+}
+
+fn is_simd_packet_value_depth(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    value: FlowValId,
+    width: u32,
+    depth: u32,
+) -> bool
+where use std.mem.alloc_binding
+{
     return true while packet_width(graph, value) == width;
+    return false while depth >= 4u32;
     var cur = value;
     for _ in 0usize..5usize {
-        return true while cur.is_region_arg();
+        if cur.is_region_arg() {
+            -- Function parameters (`root_region` args) for `> 8B` aggregates/arrays are passed
+            -- by GPR pointer, NOT in SIMD registers. Only a `theta_loop` loop-carried region
+            -- arg whose init input is proven to be a SIMD packet value is a true vector SSA value.
+            let root_rid = graph.root_region.*;
+            for ri in 0usize..graph.region_count() {
+                let rid = FlowRegionId.from_index(ri).unwrap();
+                let rrow = graph.region_row(rid).unwrap();
+                var arg_idx: ?usize = null;
+                for ai in 0usize..rrow.args.len_usize() {
+                    if graph.extra_word(rrow.args.start_usize() + ai) == cur.raw_u32() {
+                        arg_idx = ai;
+                        break;
+                    }
+                }
+                let idx? = arg_idx else { continue; }
+                return false while root_rid == rid or rrow.kind != .theta;
+                let owner? = rrow.owner_node else { return false; }
+                let ohot? = graph.hot_row(owner) else { return false; }
+                return false while ohot.flags.is_dead or not ohot.flags.is_packet or ohot.op != .theta_loop;
+                let opkt? = graph.decode_packet(owner) else { return false; }
+                return false while idx >= opkt.val_in.len_usize();
+                let init_v? = graph.packet_val_in(opkt, idx) else { return false; }
+                return is_simd_packet_value_depth(graph, init_v, width, depth + 1u32);
+            }
+            return false;
+        }
         return false while not cur.is_node_out();
         let nid? = FlowNodeId.from_index(cur.slot_index()) else { return false; }
         let hot? = graph.hot_row(nid) else { return false; }
-        return false while hot.flags.is_dead;
-        return true while hot.op matches .gamma_branch or .gamma_switch or .theta_loop or .region_out;
-        return false while not hot.flags.is_packet;
+        return false while hot.flags.is_dead or not hot.flags.is_packet;
         let pkt? = graph.decode_packet(nid) else { return false; }
         if hot.op == .record_make and pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() <= 1usize {
             let inner? = graph.packet_val_in(pkt, 0usize) else { return false; }
@@ -402,6 +438,57 @@ where use std.mem.alloc_binding
             let inner? = graph.packet_val_in(pkt, 0usize) else { return false; }
             cur = inner;
             continue;
+        }
+        if hot.op matches .gamma_branch or .gamma_switch {
+            let arm_start = if hot.op == .gamma_switch { 1usize } else { 0usize };
+            var saw_arm = false;
+            for ai in arm_start..pkt.aux.len_usize() {
+                let arid? = FlowRegionId.new(graph.packet_aux(pkt, ai).unwrap_or(0u32)) else { return false; }
+                let arow? = graph.region_row(arid) else { return false; }
+                continue while arow.results.is_empty();
+                saw_arm = true;
+                let rv? = FlowValId.new(graph.extra_word(arow.results.start_usize()).unwrap_or(0u32)) else {
+                    return false;
+                }
+                return false while not is_simd_packet_value_depth(graph, rv, width, depth + 1u32);
+            }
+            return saw_arm;
+        }
+        if hot.op == .theta_loop {
+            return false while pkt.val_in.is_empty();
+            let init_v? = graph.packet_val_in(pkt, 0usize) else { return false; }
+            return is_simd_packet_value_depth(graph, init_v, width, depth + 1u32);
+        }
+        if hot.op == .region_out {
+            return false while pkt.val_in.len_usize() != 1usize or pkt.aux.is_empty();
+            let pv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+            return false while not pv.is_node_out();
+            let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX).as(usize);
+            let pnid = FlowNodeId.from_index(pv.slot_index()).unwrap();
+            let phot? = graph.hot_row(pnid) else { return false; }
+            return false while phot.flags.is_dead or not phot.flags.is_packet;
+            let ppkt? = graph.decode_packet(pnid) else { return false; }
+            if phot.op == .theta_loop {
+                return false while out_idx >= ppkt.val_in.len_usize();
+                let init_v? = graph.packet_val_in(ppkt, out_idx) else { return false; }
+                return is_simd_packet_value_depth(graph, init_v, width, depth + 1u32);
+            }
+            if phot.op matches .gamma_branch or .gamma_switch {
+                let arm_start = if phot.op == .gamma_switch { 1usize } else { 0usize };
+                var saw_arm = false;
+                for ai in arm_start..ppkt.aux.len_usize() {
+                    let arid? = FlowRegionId.new(graph.packet_aux(ppkt, ai).unwrap_or(0u32)) else { return false; }
+                    let arow? = graph.region_row(arid) else { return false; }
+                    continue while arow.results.len_usize() <= out_idx;
+                    saw_arm = true;
+                    let rv? = FlowValId.new(graph.extra_word(arow.results.start_usize() + out_idx).unwrap_or(0u32)) else {
+                        return false;
+                    }
+                    return false while not is_simd_packet_value_depth(graph, rv, width, depth + 1u32);
+                }
+                return saw_arm;
+            }
+            return false;
         }
         return false;
     }

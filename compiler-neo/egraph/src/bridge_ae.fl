@@ -964,7 +964,7 @@ where
         return false;
     }
 
-    if hot.op.code() == FlowOpKind.simd_op.code() and hot.flags.no_trap {
+    if hot.op.code() == FlowOpKind.simd_op.code() and hot.flags.no_trap and luna_flow_ir.simd_op_inputs_are_ssa(graph, nid) {
         if graph.decode_packet(nid) is pkt? do {
             if pack_simd_aux_u64(graph, pkt) is saux? do {
                 let n_in = pkt.val_in.len_usize();

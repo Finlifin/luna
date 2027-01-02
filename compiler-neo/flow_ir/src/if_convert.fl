@@ -16,7 +16,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use luna_pipeline.TuningSnapshot;
-use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, FlowPacket, OverflowMode, purity_rank}
+use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, FlowPacket, OverflowMode, SimdSubOp, purity_rank}
 use std.mem.{AllocErr, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -107,6 +107,84 @@ pure fn op_is_speculation_safe(op: FlowOpKind) -> bool {
     }
 }
 
+-- Verify that every vector operand of a `simd_op` is a genuine SSA value (not a
+-- GPR memory pointer such as a `stack_slot`, `ptr_*`, or root-region parameter
+-- wrapped through transparent `record_make`/`field_get` aliases), so LICM,
+-- if-conversion, and e-graph CSE never hoist/speculate/dedup an implicit memory load.
+pub fn simd_op_inputs_are_ssa(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> bool
+where
+    use std.mem.alloc_binding,
+    outcomes verification.read(graph, graph.all_views()),
+{
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    let sub? = graph.packet_aux(pkt, 0usize).and_then(|c: u32| SimdSubOp.decode(c)) else { return false; }
+    return true while sub == .splat;
+    let n_in = pkt.val_in.len_usize();
+    for k in 0usize..n_in {
+        if sub == .select_bitmask and k == 0usize {
+            continue;
+        }
+        if (sub == .shl_scalar or sub == .shr_u_scalar or sub == .sar_s_scalar) and k != 0usize {
+            continue;
+        }
+        let v? = graph.packet_val_in(pkt, k) else { return false; }
+        var cur = v;
+        for _ in 0usize..6usize {
+            if cur.is_region_arg() {
+                if graph.root_region.* is root_rid? do {
+                    if graph.region_row(root_rid) is rrow? do {
+                        for ai in 0usize..rrow.args.len_usize() {
+                            if graph.extra_word(rrow.args.start_usize() + ai) == cur.raw_u32() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            break while not cur.is_node_out();
+            let cnid? = FlowNodeId.from_index(cur.slot_index()) else { return false; }
+            let chot? = graph.hot_row(cnid) else { return false; }
+            return false while chot.flags.is_dead;
+            if chot.op == .record_make and chot.flags.is_packet {
+                let cpkt? = graph.decode_packet(cnid) else { return false; }
+                if cpkt.val_in.len_usize() == 1usize and cpkt.aux.len_usize() <= 1usize {
+                    let inner? = graph.packet_val_in(cpkt, 0usize) else { return false; }
+                    cur = inner;
+                    continue;
+                }
+            }
+            if chot.op == .field_get and chot.flags.is_packet {
+                let cpkt? = graph.decode_packet(cnid) else { return false; }
+                if
+                    cpkt.val_in.len_usize() == 1usize
+                        and cpkt.aux.len_usize() >= 4usize
+                        and graph.packet_aux(cpkt, 3usize) == 0u32
+                {
+                    let inner? = graph.packet_val_in(cpkt, 0usize) else { return false; }
+                    cur = inner;
+                    continue;
+                }
+            }
+            return false while chot.op matches .stack_slot
+                or .ptr_field
+                or .ptr_elem
+                or .const_addr
+                or .static_addr
+                or .mem_load
+                or .apply_direct
+                or .apply_indirect
+                or .apply_dyn
+                or .intrinsic_call;
+            break;
+        }
+    }
+    true
+}
+
 -- 严格校验单节点是否可安全推测求值（拒绝硬件 #DE 除余、内存读取 simd_byte_lut/is_addr 与多字聚合）
 fn node_is_speculation_safe(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -158,6 +236,7 @@ where use std.mem.alloc_binding
             let pkt? = graph.decode_packet(nid) else { return false; }
             pkt.val_in.len_usize() <= 1usize
         },
+        .simd_op => simd_op_inputs_are_ssa(graph, nid),
         _ => true,
     }
 }
