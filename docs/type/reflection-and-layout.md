@@ -198,6 +198,13 @@ Flurry exposes two standard compile-time functions in `meta` for inspecting stru
 6. **Layer isolation:** Calling `meta.struct_field_types` or `meta.struct_field_names` does **not** trigger layout computation and does **not** grant field access, visibility bypass, or `Copy` permission.
 7. **Stage restriction:** These reflection functions are compile-time-only and cannot execute at runtime. Generating quoted runtime code inside a `comptime` context does **not** make calling reflection functions inside that generated runtime code valid.
 
+### Safe vs. Unsafe Reflection Layering
+
+Reflection and metaprogramming APIs in `meta` are strictly partitioned into two safety layers:
+
+1. **Safe Reflection**: Structural queries (`meta.struct_field_types`, `meta.struct_field_names`), safe field/value reads, and safe aggregate constructors strictly enforce lexical field visibility (`pub`/private), valid enum discriminants/tags, required alignment, and affine/`Linear` ownership invariants. Safe reflection never exposes unaligned references into `^attrs.packed.*` fields and never duplicates `Linear` values.
+2. **`unsafe` Layout Reflection**: Low-level operations that bypass field visibility, synthesize arbitrary raw representations, or perform unaligned raw field reads/writes require an explicit `unsafe` boundary and remain subject to alignment, initialization, and reachability obligations.
+
 ### Example: Inspecting Field Types and Names
 
 ```flurry

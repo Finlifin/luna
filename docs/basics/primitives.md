@@ -48,6 +48,17 @@ let not_a_number: f64 = f64.NaN;
 let pos_inf: f64 = f64.Infinity;
 ```
 
+### Float-to-Integer Conversions
+
+All safe floating-point-to-integer `.as(Int)` casts (`i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`) have unified **saturating semantics** across `comptime` evaluation and every runtime optimization level (`-O0` through `-O3`):
+
+- `NaN` converts to `0`.
+- Values less than or equal to `Int.MIN` (including `-Infinity`) saturate to `Int.MIN`.
+- Values greater than or equal to `Int.MAX` (including `+Infinity`) saturate to `Int.MAX`.
+- Finite in-range values truncate toward zero.
+
+Safe `.as(Int)` casts must **never** emit unchecked LLVM `fptosi`/`fptoui` instructions that produce `poison`/UB on out-of-range inputs or `NaN`. Fast unchecked conversions are separated into explicit `unsafe` methods (such as `to_int_unchecked`).
+
 ---
 
 ## Boolean Type

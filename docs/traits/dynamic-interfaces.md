@@ -42,6 +42,14 @@ Four strict rules determine which trait members are callable dynamically:
 | Method returning `Self` | **Yes** (with re-encapsulation & caller storage) | Re-sealed into `dyn Trait` using dispatch-table layout/cleanup metadata |
 | Method taking another `Self` parameter | **Only with same-`Self` proof** | Two `dyn Trait` values do not automatically share concrete `Self` |
 
+#### Error/Effect Row Covariant Narrowing, Object Safety, and Contract Conformance
+
+Three additional rules keep static checking (`luna check`) and dynamic vtable construction (`luna build`) strictly consistent:
+
+1. **Covariant narrowing with automatic widening thunks**: A trait `impl` method may covariantly narrow its error row or effect row relative to the trait declaration (for example, implementing `-> !BigErr T` with `-> T`, `-> ![ErrA, ErrB] T` with `-> !ErrB T`, or `-> #op T` with `-> T`). Whenever such an `impl` is encapsulated via `.dyn(Trait)`, vtable construction **must** automatically synthesize a lightweight widening adapter thunk matching the trait's exact ABI signature rather than rejecting the narrowed method at codegen time.
+2. **Unified object-safety checking**: Dynamic compatibility rules (no comptime-only entries, no unfixed associated types, no open generic method parameters, and valid supertrait closure) are enforced uniformly by a single authoritative check across type annotations (`*dyn Trait`), supertraits, associated types, and `.dyn(...)` coercions.
+3. **Liskov contract conformance**: Trait `impl` methods must satisfy Liskov substitutability against the trait's `requires` and `ensures` clauses (preconditions may only weaken; postconditions may only strengthen) so callers through `T :- Trait` or `*dyn Trait` can rely on the trait contract modularly.
+
 ### Representation, Environments, and Resource Ownership
 
 #### Borrowed Dynamic Views (`*dyn Trait`)

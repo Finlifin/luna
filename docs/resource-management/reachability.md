@@ -177,7 +177,15 @@ and the signature does **not** declare an explicit parameter reachability qualif
    the explicit declaration takes precedence, and provenance from `b` is not automatically merged.
 5. **Trait implementation inheritance**: When a `trait` `impl` method omits a return reachability qualifier of its own, it inherits the return reachability contract declared on the `trait` member (for example, `VariadicCollector.variadic_collect`'s `&args` automatically propagates element view provenance from variadic arguments).
 
-#### 4. Conservative Upper Bounds
+#### 4. Unsafe Raw-Read Reachability Propagation and View-Free Constraints
+
+Generic containers and allocators (such as `Array`, `Vec`, `SmallVec`, `ThinVec`, `TypedArena`, and `Interner`) often extract an element `T` internally using `unsafe { raw.read(...) }`. Because `raw.read` operates on raw memory addresses, it **never** launders or erases reachability:
+
+1. **Explicit provenance propagation (`raw.read_reaching`)**: When extracting a generic `T` that may carry internal views (such as `str` or `*U`) from container storage, library implementations use a reachability-propagating raw read (e.g., `builtin.raw.read_reaching`) and declare the corresponding `&self` / `&self.buffer()` reachability on the public signature unless Parametric Element Provenance applies.
+2. **View-free pure-value constraint (`NoBorrow` / `PlainData`)**: Value extractors whose contract intentionally omits `&self` / `&self.buffer()` reachability (delivering an independent value that may outlive the container or its inline storage) must constrain `T` to be view-free (`NoBorrow`).
+3. **Verifier rejection of provenance erasure**: If a public extractor reads a generic `T` from `*self` or `self.buffer()` via `unsafe raw.read` and returns `T` (or a composite containing `T`) without either declaring `&self`/`&self.buffer()` reachability or constraining `T` to be view-free, the verifier rejects the definition rather than permitting safe-code UAF.
+
+#### 5. Conservative Upper Bounds
 
 Across function boundaries, a contract may always state a conservative upper bound that includes the actual dependencies (for example, `&a &b str` when only one of `a` or `b` is returned along a given path). Conversely, a signature may never drop a genuinely needed origin without proof.
 

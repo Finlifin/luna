@@ -207,6 +207,13 @@ Memory effects in Flurry are not an unstructured bag of tags. They are precise s
 | `move` | **$G_R$** (and migrates $G_D$ edges) | Transfers `owns` responsibility and external dependencies carried by the moved value; marks the source slot as moved-out | Does not automatically `kill` owned backing heap allocations |
 | `system` | External observable boundary | Marks externally observable effects (such as I/O, OS calls, or synchronization events) | Does not substitute for accurate `read`/`write`/`kill` footprints or escape contracts |
 
+#### First-Class `quote` Dependency Roots and Trait Default-Bound Soundness
+
+Two additional soundness invariants govern memory effects across runtime-dependent implementations and trait boundaries:
+
+1. **Runtime-dependent `quote` parameters (`.impl_quote`) are first-class roots**: Any `quote` parameter bound on an `impl` block (for example, `impl Handle<target> where quote target: *Vec<u64>`) participates in `read`, `write`, `kill`, `connect`, cross-root alias invalidation, and local reachability (`check_local`) verification on completely equal footing with explicit function parameters (`.param`) and closure environment parameters (`.env_param`). Omitting `outcomes` on a `pub fn` method inside a `quote`-parameterized `impl` never grants permission to `kill` or alias `target.buffer()`.
+2. **Conservative trait `default_bound`**: When a `trait` method omits an explicit `outcomes` clause, its default contract bound strictly **forbids** `kill`ing any parameter or `quote`-bound buffer and **forbids** bypassing indirect `connect` (`indirect > 0`) or global/TLS write checks during trait conformance (`conformance.check_bounds`). Any `impl` that kills a parameter or `quote` target buffer must conform to an explicit `outcomes` declaration on the `trait` method so that both generic (`G :- Trait`) and dynamic (`*dyn Trait`) callers verify modularly without UAF.
+
 #### Precision Rules for `connect`
 
 Because `connect(source, dst)` expresses how dependency edges propagate through pointers, struct fields, and by-value parameters, Flurry specifies three distinct source forms precisely:

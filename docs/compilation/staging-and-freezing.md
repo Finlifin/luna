@@ -66,6 +66,14 @@ Three semantic invariants govern residual execution across both stages:
 2. **Control dependencies gate `comptime` side effects**: When a compile-time branch condition (such as `inline if cond`) is not yet determined, the compiler must never speculatively execute `comptime` side effects in both branches. Only the taken branch executes once `cond` becomes concrete.
 3. **Exact execution counts across queries and retries**: Default-argument computations, explicit `comptime` calls, and deferred expressions follow their own evaluation rules. Re-entering a query or resuming a suspended local goal never grants permission to execute a required `comptime` operation more than once.
 
+### Stage-Invariant Contract Enforcement (`const`, `static`, and Residualization)
+
+Evaluating or binding a value in `const`, `static`, or `comptime` never exempts it from runtime safety contracts once it enters the runtime universe (`U₀`):
+
+1. **Verification of `const` and `static` initializers**: Every `refines` predicate (including callback refinements such as `refines { nonescaping_args(itself) }`), memory contract, and affine/linear obligation attached to a `const` or `static` declaration must be verified by the same verification pipeline as runtime functions—never skipped because the item is a top-level constant or static.
+2. **Phase-independent `target_feature` function-pointer checks (DR-0017)**: Coercing a `^attrs.target_feature(...)` function to an ordinary function pointer must be rejected uniformly in `comptime_phase`, `const`/`static` initializers, and `runtime_phase` alike.
+3. **No `comptime`-only types in runtime bindings or generic instantiations**: Generic runtime calls and runtime `let`/`var` bindings must reject `comptime`-only types (`Integer`, `Float`, `Type`, etc.) during elaboration (`luna check`) rather than letting them leak into IIR verification.
+
 ## Common Examples
 
 ### One Frozen Open Definition Instantiated Twice Independently

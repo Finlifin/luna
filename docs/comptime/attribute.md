@@ -236,6 +236,12 @@ fn identity(value: u32) -> u32 {
 
 `attrs.abi` constructs an official entry through a normal comptime call. Runtime functions and function types accept target-supported conventions, subject to empty effect rows and FFI representability. Structs and unions accept only `.c` representation. Check aggregate layout separately.
 
+Normative FFI boundary rules for `^attrs.abi(.c)`:
+
+- **External declarations require `unsafe` and are forbidden in `pure` functions**: Invoking a bodyless external `^attrs.abi(.c)` declaration crosses an unverified foreign boundary and therefore requires an explicit `unsafe` context (unless explicitly wrapped in a verified safe primitive) and is forbidden inside `pure fn`.
+- **Variadic C ABI restrictions**: `Linear` values and non-C-layout aggregates may not cross C variadic (`...`) boundaries.
+- **Caller/callee ABI symmetry**: Target C ABI classification (SysV AMD64 / AAPCS64 aggregate eightbytes, `i128`, and floating-point registers) must be strictly symmetric across callers, exported callees, and callbacks, driven by a single shared ABI classifier across LLVM and native backends.
+
 ### Attaching and Reading User-Defined Metadata
 
 The key `some_attr` below is an illustrative user metadata key carrying no built-in runtime behavior:

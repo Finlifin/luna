@@ -145,7 +145,7 @@ To see how the four pipeline stages cooperate deterministically on `offset = (z 
 An `asserts P` statement asserts a **static proof obligation**: every reachable control-flow path arriving at that program point must already satisfy `P`.
 
 - **Forward-only justification**: Proof evidence comes strictly from the state and facts established prior to that point. A subsequent statement can never retroactively justify an earlier `asserts`.
-- **Observation-only predicate**: `P` may only observe the current state; it may not mutate external state to make itself true.
+- **Observation-only predicate (effect/purity whitelist)**: `P` in `asserts`, `requires`, `ensures`, `invariant`, and `decreases` is checked via an **effect/purity-system whitelist** rather than a local AST assignment blacklist. Only provably side-effect-free `pure` expressions and side-effect-free `Drop` cleanups are permitted; calls to impure or argument-mutating (`P2`) functions, unverified trait witness calls, effectful operations, and `resume` are rejected.
 - **Fact publication**: Once `asserts P` is proved, subsequent statements may rely on `P` as long as none of the storage locations or state versions supporting `P` are invalidated.
 
 ```flurry
