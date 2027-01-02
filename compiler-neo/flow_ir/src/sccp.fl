@@ -3775,172 +3775,190 @@ where use std.mem.alloc_binding
                         any_spliced = true;
                     }
                 }
-            } else if scrut_v.is_node_out() {
-                -- Rewrite `gamma_switch(cmov_select(cond, k_t, k_e))` directly into
-                -- `gamma_branch(cond, arm_t, arm_e)` (or splice single arm when `arm_t == arm_e`),
-                -- eliminating niche/tag `cmov` + second compare chains on `OptionCase`/`discrete_tag`.
-                if FlowNodeId.from_index(scrut_v.slot_index()) is sel_nid? do {
-                    if graph.hot_row(sel_nid) is sel_hot? do {
-                        if
-                            not sel_hot.flags.is_dead
-                                and sel_hot.op == .int_binary
-                                and sel_hot.flags.is_packet
-                        {
-                            if graph.decode_packet(sel_nid) is spkt? do {
-                                if
-                                    spkt.val_in.len_usize() == 3usize
-                                        and graph.packet_aux(spkt, 0usize) == FlowIntBinOp.cmov_select.code()
-                                {
-                                    let cond_v = graph.packet_val_in(spkt, 0usize).unwrap();
-                                    let tv_v = graph.packet_val_in(spkt, 1usize).unwrap();
-                                    let ev_v = graph.packet_val_in(spkt, 2usize).unwrap();
-                                    let tl = resolve_val_lat(
-                                        node_lat.as_slice(),
-                                        arg_lat.as_slice(),
-                                        Slice<PathRefine>.empty(),
-                                        tv_v,
-                                    );
-                                    let el = resolve_val_lat(
-                                        node_lat.as_slice(),
-                                        arg_lat.as_slice(),
-                                        Slice<PathRefine>.empty(),
-                                        ev_v,
-                                    );
+            } else {
+                -- Rewrite `gamma_switch(cmov_select(cond, k_t, k_e))` or
+                -- `gamma_switch(cond: bool)` directly into `gamma_branch(cond, arm_t, arm_e)`
+                -- (or splice single arm when `arm_t == arm_e`), eliminating niche/tag `cmov` +
+                -- second compare chains and canonicalizing 2-way `bool` switches for downstream
+                -- if-conversion, hoisting, and return-guard folding.
+                var branch_cond_opt: ?FlowValId = null;
+                var branch_kt = 0u64;
+                var branch_ke = 0u64;
+                if scrut_v.is_node_out() {
+                    if FlowNodeId.from_index(scrut_v.slot_index()) is sel_nid? do {
+                        if graph.hot_row(sel_nid) is sel_hot? do {
+                            if
+                                not sel_hot.flags.is_dead
+                                    and sel_hot.op == .int_binary
+                                    and sel_hot.flags.is_packet
+                            {
+                                if graph.decode_packet(sel_nid) is spkt? do {
                                     if
-                                        (
-                                            tl,
-                                            el,
-                                        ) is (
-                                            .const_int { value: kt, ty: _ },
-                                            .const_int { value: ke, ty: _ },
-                                        ) do
+                                        spkt.val_in.len_usize() == 3usize
+                                            and graph.packet_aux(spkt, 0usize) == FlowIntBinOp.cmov_select.code()
                                     {
-                                        let num_cases =
-                                            graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
-                                        let default_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-                                        if pkt.aux.len_usize() == 2usize + 2usize * num_cases {
-                                            let domain = graph.switch_tag_domain(scrut_v);
-                                            let key_t = domain.key(kt);
-                                            let key_e = domain.key(ke);
-                                            var arm_t_opt: ?FlowRegionId = null;
-                                            var arm_e_opt: ?FlowRegionId = null;
-                                            var all_arms =
-                                                Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
-                                            for ci in 0usize..num_cases {
-                                                let tag_i =
-                                                    graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
-                                                if
-                                                    graph
-                                                        .packet_aux(pkt, 3usize + 2usize * ci)
-                                                        .and_then(|w: u32| FlowRegionId.new(w)) is arid? do
-                                                {
-                                                    all_arms.try_push(arid)!;
-                                                    let cw = domain.case_word(tag_i).as(u64);
-                                                    if cw == key_t and arm_t_opt.is_none() {
-                                                        arm_t_opt = arid;
-                                                    }
-                                                    if cw == key_e and arm_e_opt.is_none() {
-                                                        arm_e_opt = arid;
-                                                    }
-                                                }
-                                            }
-                                            if default_raw != 0u32 {
-                                                if FlowRegionId.new(default_raw) is drid? do {
-                                                    all_arms.try_push(drid)!;
-                                                    if arm_t_opt.is_none() {
-                                                        arm_t_opt = drid;
-                                                    }
-                                                    if arm_e_opt.is_none() {
-                                                        arm_e_opt = drid;
-                                                    }
-                                                }
-                                            }
-                                            if (arm_t_opt, arm_e_opt) is (arm_t?, arm_e?) do {
-                                                if arm_t.raw_u32() == arm_e.raw_u32() {
-                                                    let spliced =
-                                                        try_splice_single_region(
-                                                            graph,
-                                                            hot.region,
-                                                            nid,
-                                                            arm_t,
-                                                            all_arms.as_slice(),
-                                                        )!;
-                                                    if spliced {
-                                                        report.switches_folded.* += 1u32;
-                                                        any_rewrote = true;
-                                                        any_spliced = true;
-                                                    }
-                                                } else if
-                                                    (
-                                                        graph.region_row(arm_t),
-                                                        graph.region_row(arm_e),
-                                                    ) is (tr?, er?) do
-                                                {
-                                                    let t_args = tr.args.len_usize();
-                                                    if
-                                                        t_args == er.args.len_usize()
-                                                            and (t_args == 0usize
-                                                                or t_args + 1usize == pkt.val_in.len_usize())
-                                                    {
-                                                        for ui in 0usize..all_arms.len() {
-                                                            let urid = all_arms[ui].*;
-                                                            continue while urid.raw_u32() == arm_t.raw_u32()
-                                                                or urid.raw_u32() == arm_e.raw_u32();
-                                                            try_clear_dead_region_subtree(graph, urid)!;
-                                                        }
-                                                        var words = Vec<u32, .A = A, .allocator = alloc>.new();
-                                                        words.try_push(pkt.val_in.len())!;
-                                                        words.try_push(pkt.state_in.len())!;
-                                                        words.try_push(pkt.val_out_tys.len())!;
-                                                        words.try_push(pkt.state_out.len())!;
-                                                        words.try_push(cond_v.raw_u32())!;
-                                                        for k in 1usize..pkt.val_in.len_usize() {
-                                                            words
-                                                                .try_push(
-                                                                    graph
-                                                                        .extra_word(pkt.val_in.start_usize() + k)
-                                                                        .unwrap(),
-                                                                )!;
-                                                        }
-                                                        for k in 0usize..pkt.state_in.len_usize() {
-                                                            words
-                                                                .try_push(
-                                                                    graph
-                                                                        .extra_word(pkt.state_in.start_usize() + k)
-                                                                        .unwrap(),
-                                                                )!;
-                                                        }
-                                                        for k in 0usize..pkt.val_out_tys.len_usize() {
-                                                            words
-                                                                .try_push(
-                                                                    graph
-                                                                        .extra_word(pkt.val_out_tys.start_usize() + k)
-                                                                        .unwrap(),
-                                                                )!;
-                                                        }
-                                                        for k in 0usize..pkt.state_out.len_usize() {
-                                                            words
-                                                                .try_push(
-                                                                    graph
-                                                                        .extra_word(pkt.state_out.start_usize() + k)
-                                                                        .unwrap(),
-                                                                )!;
-                                                        }
-                                                        words.try_push(arm_t.raw_u32())!;
-                                                        words.try_push(arm_e.raw_u32())!;
-                                                        let span = graph.try_push_extra_words(words.as_slice())!;
-                                                        var next_hot = hot;
-                                                        next_hot.op = .gamma_branch;
-                                                        next_hot.data = pack2(span.start(), span.len());
-                                                        graph.try_update_hot_row(nid, next_hot)!;
-                                                        report.switches_folded.* += 1u32;
-                                                        any_rewrote = true;
-                                                        any_spliced = true;
-                                                    }
-                                                }
-                                            }
+                                        let cond_v = graph.packet_val_in(spkt, 0usize).unwrap();
+                                        let tv_v = graph.packet_val_in(spkt, 1usize).unwrap();
+                                        let ev_v = graph.packet_val_in(spkt, 2usize).unwrap();
+                                        let tl = resolve_val_lat(
+                                            node_lat.as_slice(),
+                                            arg_lat.as_slice(),
+                                            Slice<PathRefine>.empty(),
+                                            tv_v,
+                                        );
+                                        let el = resolve_val_lat(
+                                            node_lat.as_slice(),
+                                            arg_lat.as_slice(),
+                                            Slice<PathRefine>.empty(),
+                                            ev_v,
+                                        );
+                                        if
+                                            (
+                                                tl,
+                                                el,
+                                            ) is (
+                                                .const_int { value: kt, ty: _ },
+                                                .const_int { value: ke, ty: _ },
+                                            ) do
+                                        {
+                                            branch_cond_opt = cond_v;
+                                            branch_kt = kt;
+                                            branch_ke = ke;
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+                if branch_cond_opt.is_none() {
+                    if val_type_of(graph, scrut_v) is sty? do {
+                        if sty.term() == TermId.ty_bool {
+                            branch_cond_opt = scrut_v;
+                            branch_kt = 1u64;
+                            branch_ke = 0u64;
+                        }
+                    }
+                }
+                if branch_cond_opt is cond_v? do {
+                    let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                    let default_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    if pkt.aux.len_usize() == 2usize + 2usize * num_cases {
+                        let domain = graph.switch_tag_domain(scrut_v);
+                        let key_t = domain.key(branch_kt);
+                        let key_e = domain.key(branch_ke);
+                        var arm_t_opt: ?FlowRegionId = null;
+                        var arm_e_opt: ?FlowRegionId = null;
+                        var all_arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                        for ci in 0usize..num_cases {
+                            let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
+                            if
+                                graph
+                                    .packet_aux(pkt, 3usize + 2usize * ci)
+                                    .and_then(|w: u32| FlowRegionId.new(w)) is arid? do
+                            {
+                                all_arms.try_push(arid)!;
+                                let cw = domain.case_word(tag_i).as(u64);
+                                if cw == key_t and arm_t_opt.is_none() {
+                                    arm_t_opt = arid;
+                                }
+                                if cw == key_e and arm_e_opt.is_none() {
+                                    arm_e_opt = arid;
+                                }
+                            }
+                        }
+                        if default_raw != 0u32 {
+                            if FlowRegionId.new(default_raw) is drid? do {
+                                all_arms.try_push(drid)!;
+                                if arm_t_opt.is_none() {
+                                    arm_t_opt = drid;
+                                }
+                                if arm_e_opt.is_none() {
+                                    arm_e_opt = drid;
+                                }
+                            }
+                        }
+                        if (arm_t_opt, arm_e_opt) is (arm_t?, arm_e?) do {
+                            if arm_t.raw_u32() == arm_e.raw_u32() {
+                                let spliced =
+                                    try_splice_single_region(
+                                        graph,
+                                        hot.region,
+                                        nid,
+                                        arm_t,
+                                        all_arms.as_slice(),
+                                    )!;
+                                if spliced {
+                                    report.switches_folded.* += 1u32;
+                                    any_rewrote = true;
+                                    any_spliced = true;
+                                }
+                            } else if
+                                (
+                                    graph.region_row(arm_t),
+                                    graph.region_row(arm_e),
+                                ) is (tr?, er?) do
+                            {
+                                let t_args = tr.args.len_usize();
+                                if
+                                    t_args == er.args.len_usize()
+                                        and (t_args == 0usize
+                                            or t_args + 1usize == pkt.val_in.len_usize())
+                                {
+                                    for ui in 0usize..all_arms.len() {
+                                        let urid = all_arms[ui].*;
+                                        continue while urid.raw_u32() == arm_t.raw_u32()
+                                            or urid.raw_u32() == arm_e.raw_u32();
+                                        try_clear_dead_region_subtree(graph, urid)!;
+                                    }
+                                    var words = Vec<u32, .A = A, .allocator = alloc>.new();
+                                    words.try_push(pkt.val_in.len())!;
+                                    words.try_push(pkt.state_in.len())!;
+                                    words.try_push(pkt.val_out_tys.len())!;
+                                    words.try_push(pkt.state_out.len())!;
+                                    words.try_push(cond_v.raw_u32())!;
+                                    for k in 1usize..pkt.val_in.len_usize() {
+                                        words
+                                            .try_push(
+                                                graph
+                                                    .extra_word(pkt.val_in.start_usize() + k)
+                                                    .unwrap(),
+                                            )!;
+                                    }
+                                    for k in 0usize..pkt.state_in.len_usize() {
+                                        words
+                                            .try_push(
+                                                graph
+                                                    .extra_word(pkt.state_in.start_usize() + k)
+                                                    .unwrap(),
+                                            )!;
+                                    }
+                                    for k in 0usize..pkt.val_out_tys.len_usize() {
+                                        words
+                                            .try_push(
+                                                graph
+                                                    .extra_word(pkt.val_out_tys.start_usize() + k)
+                                                    .unwrap(),
+                                            )!;
+                                    }
+                                    for k in 0usize..pkt.state_out.len_usize() {
+                                        words
+                                            .try_push(
+                                                graph
+                                                    .extra_word(pkt.state_out.start_usize() + k)
+                                                    .unwrap(),
+                                            )!;
+                                    }
+                                    words.try_push(arm_t.raw_u32())!;
+                                    words.try_push(arm_e.raw_u32())!;
+                                    let span = graph.try_push_extra_words(words.as_slice())!;
+                                    var next_hot = hot;
+                                    next_hot.op = .gamma_branch;
+                                    next_hot.data = pack2(span.start(), span.len());
+                                    graph.try_update_hot_row(nid, next_hot)!;
+                                    report.switches_folded.* += 1u32;
+                                    any_rewrote = true;
+                                    any_spliced = true;
                                 }
                             }
                         }
@@ -5100,7 +5118,7 @@ where use std.mem.alloc_binding
 
     if cfg.enable_gamma_switch_fold and cfg.enable_path_refinement {
         let _ = try_scalarize_packed_gammas(graph, cfg.pointer_bits)!;
-        let _ = try_simplify_identity_bool_switches_and_pure_gammas(graph)!;
+        let _ = try_simplify_identity_bool_switches_and_pure_gammas(graph, cfg.enable_trivial_phi_elim)!;
         let _ = try_collapse_gamma_err_wrap_elim(graph, report.ref)!;
         let _ = try_cse_dominated_int_binary(graph, report.ref)!;
     }
@@ -5111,6 +5129,7 @@ where use std.mem.alloc_binding
 
 fn try_simplify_identity_bool_switches_and_pure_gammas(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
+    enable_trivial_phi_elim: bool,
 ) -> ![AllocErr, FlowErr] bool
 where use std.mem.alloc_binding
 {
@@ -5124,9 +5143,10 @@ where use std.mem.alloc_binding
             or not hot.flags.is_packet
             or not graph.env_of(nid).unwrap().is_empty();
 
-        -- 1. Strip unused state chains from `gamma_branch` whose arm subtrees are 100% pure
-        --    (no state edges, volatile ops, traps, or exits) so `if_convert` can selectify them.
-        if hot.op == .gamma_branch and hot.flags.has_state_edge {
+        -- 1. Fold pure identity `gamma_branch(cond: bool) -> bool` (`then => 1, else => 0`)
+        --    directly to `cond`, or strip unused state chains from pure `gamma_branch`es so
+        --    `if_convert` can selectify them.
+        if hot.op == .gamma_branch {
             let pkt? = graph.decode_packet(nid) else { continue; }
             continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 2usize;
             let tr? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else { continue; }
@@ -5136,32 +5156,61 @@ where use std.mem.alloc_binding
                 not packed_gamma_region_has_state_or_exit(graph, tr, 0usize)
                     and not packed_gamma_region_has_state_or_exit(graph, er, 0usize)
             {
-                let arms = [tr, er];
-                for ai in 0usize..2usize {
-                    var arow = graph.region_row(arms[ai]).unwrap();
-                    arow.state_in = ExtraSlice.EMPTY;
-                    arow.state_out = ExtraSlice.EMPTY;
-                    graph.try_update_region_row(arms[ai], arow)!;
-                }
-                var vout = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
-                for k in 0usize..pkt.val_out_tys.len_usize() {
-                    vout.try_push(graph.extra_word(pkt.val_out_tys.start_usize() + k).unwrap())!;
-                }
                 let cond_v = graph.packet_val_in(pkt, 0usize).unwrap();
-                hot.data =
-                    mem2reg_promote.try_encode_packet_raw_tys(
-                        graph,
-                        [cond_v].as_slice(),
-                        Slice<StateChainId>.empty(),
-                        vout.as_slice(),
-                        Slice<StateChainId>.empty(),
-                        [tr.raw_u32(), er.raw_u32()].as_slice(),
-                    )!;
-                hot.flags.has_state_edge = false;
-                hot.flags.no_trap = true;
-                hot.flags = hot.flags.with_purity(.p5);
-                graph.try_update_hot_row(nid, hot)!;
-                changed = true;
+                if
+                    enable_trivial_phi_elim
+                        and hot.result_ty.term() == TermId.ty_bool
+                        and pkt.val_out_tys.len_usize() == 1usize
+                        and val_type_of(graph, cond_v) == hot.result_ty
+                {
+                    if (graph.region_row(tr), graph.region_row(er)) is (row1?, row0?) do {
+                        if row1.results.len_usize() == 1usize and row0.results.len_usize() == 1usize {
+                            let v1 = FlowValId.new(graph.extra_word(row1.results.start_usize()).unwrap());
+                            let v0 = FlowValId.new(graph.extra_word(row0.results.start_usize()).unwrap());
+                            if (v1, v0) is (v1_id?, v0_id?) do {
+                                if flow_const_int_of(graph, v1_id) == 1u64 and flow_const_int_of(graph, v0_id) == 0u64 {
+                                    let br_val = FlowValId.out_at(nid.raw_u32()).unwrap();
+                                    try_apply_val_remaps_global(
+                                        graph,
+                                        [ValRemapPair { old_val: br_val, new_val: cond_v }].as_slice(),
+                                    )!;
+                                    let _ = try_mark_node_dead(graph, nid)!;
+                                    try_clear_dead_region_subtree(graph, tr)!;
+                                    try_clear_dead_region_subtree(graph, er)!;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if hot.flags.has_state_edge {
+                    let arms = [tr, er];
+                    for ai in 0usize..2usize {
+                        var arow = graph.region_row(arms[ai]).unwrap();
+                        arow.state_in = ExtraSlice.EMPTY;
+                        arow.state_out = ExtraSlice.EMPTY;
+                        graph.try_update_region_row(arms[ai], arow)!;
+                    }
+                    var vout = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
+                    for k in 0usize..pkt.val_out_tys.len_usize() {
+                        vout.try_push(graph.extra_word(pkt.val_out_tys.start_usize() + k).unwrap())!;
+                    }
+                    hot.data =
+                        mem2reg_promote.try_encode_packet_raw_tys(
+                            graph,
+                            [cond_v].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            vout.as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [tr.raw_u32(), er.raw_u32()].as_slice(),
+                        )!;
+                    hot.flags.has_state_edge = false;
+                    hot.flags.no_trap = true;
+                    hot.flags = hot.flags.with_purity(.p5);
+                    graph.try_update_hot_row(nid, hot)!;
+                    changed = true;
+                }
             }
             continue;
         }
@@ -5431,18 +5480,20 @@ where use std.mem.alloc_binding
         let err_pkt = if tag_t != 0u32 { pt } else { pe };
         let ok_pkt = if tag_t != 0u32 { pe } else { pt };
 
-        -- Verify `ew_err` payload fits in `ret_bytes`, and `err_rid.state_in` covers all `ret_pkt.state_in`.
+        -- Verify `ew_err` payload fits in `ret_bytes`, and `ehot.region.state_in` covers all `ret_pkt.state_in`
+        -- (any chain missing from `g_nid`/`err_rid`/`ok_rid` is threaded through as a passthrough edge).
         let err_payload_bytes = graph.packet_aux(err_pkt, 1usize).unwrap_or(u32.MAX);
         continue while 8u32.saturating_add(err_payload_bytes) > ret_bytes;
         let err_row = graph.region_row(err_rid).unwrap();
+        let ok_row = graph.region_row(ok_rid).unwrap();
         var ret_states = Vec<StateChainId, .A = A, .allocator = alloc>.new();
         var states_ok = true;
         for si in 0usize..ret_pkt.state_in.len_usize() {
             let need = graph.packet_state_in(ret_pkt, si).unwrap();
             ret_states.try_push(need)!;
             var found = false;
-            for sj in 0usize..err_row.state_in.len_usize() {
-                if graph.extra_word(err_row.state_in.start_usize() + sj) == need.raw_u32() {
+            for sj in 0usize..erow.state_in.len_usize() {
+                if graph.extra_word(erow.state_in.start_usize() + sj) == need.raw_u32() {
                     found = true;
                     break;
                 }
@@ -5525,6 +5576,30 @@ where use std.mem.alloc_binding
                     graph.cold_row(enid).unwrap(),
                     RuntimeEnvId.empty,
                 )!;
+        -- Build unified state list (`g_nid`'s existing states + any missing `ret_states` from `erow`).
+        var g_states = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+        var g_state_words = Vec<u32, .A = A, .allocator = alloc>.new();
+        for si in 0usize..gpkt.state_in.len_usize() {
+            let s = graph.packet_state_in(gpkt, si).unwrap();
+            g_states.try_push(s)!;
+            g_state_words.try_push(s.raw_u32())!;
+        }
+        for si in 0usize..ret_states.len() {
+            let s = ret_states[si].*;
+            var dup = false;
+            for sj in 0usize..g_states.len() {
+                if g_states[sj].* == s {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                g_states.try_push(s)!;
+                g_state_words.try_push(s.raw_u32())!;
+            }
+        }
+        let g_st_slice = graph.try_push_extra_words(g_state_words.as_slice())!;
+
         var new_err_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(err_row.nodes.len_usize() + 1usize)!;
         for k in err_row.nodes.start_usize()..err_row.nodes.end_usize() {
             new_err_nodes.try_push(graph.extra_word(k).unwrap())!;
@@ -5533,12 +5608,13 @@ where use std.mem.alloc_binding
         var err_row_upd = err_row;
         err_row_upd.nodes = graph.try_push_extra_words(new_err_nodes.as_slice())!;
         err_row_upd.results = ExtraSlice.EMPTY;
+        err_row_upd.state_in = g_st_slice;
+        err_row_upd.state_out = g_st_slice;
         graph.try_update_region_row(err_rid, err_row_upd)!;
 
         -- 2. Kill `ew_ok` in `ok_rid`; if `ok_val` dominates `g_nid`, remap `enid -> ok_val` directly
         --    and make `g_nid` void (unlocks immediate `mem2reg` on `stack_slot` `ok_val`!).
         let _ = try_mark_node_dead(graph, ew_ok)!;
-        let ok_row = graph.region_row(ok_rid).unwrap();
         var new_ok_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(ok_row.nodes.len_usize())!;
         for k in ok_row.nodes.start_usize()..ok_row.nodes.end_usize() {
             let rw = graph.extra_word(k).unwrap();
@@ -5559,6 +5635,8 @@ where use std.mem.alloc_binding
 
         var ok_row_upd = ok_row;
         ok_row_upd.nodes = graph.try_push_extra_words(new_ok_nodes.as_slice())!;
+        ok_row_upd.state_in = g_st_slice;
+        ok_row_upd.state_out = g_st_slice;
         let g_keeps_out = has_val_out and not ok_dominates_g;
         if g_keeps_out {
             ok_row_upd.results = graph.try_push_extra_words([ok_val_opt.unwrap().raw_u32()].as_slice())!;
@@ -5567,11 +5645,7 @@ where use std.mem.alloc_binding
         }
         graph.try_update_region_row(ok_rid, ok_row_upd)!;
 
-        -- 3. Re-encode `g_nid` with updated `val_out_tys` (`[ehot.result_ty]` or empty).
-        var g_states = Vec<StateChainId, .A = A, .allocator = alloc>.new();
-        for si in 0usize..gpkt.state_in.len_usize() {
-            g_states.try_push(graph.packet_state_in(gpkt, si).unwrap())!;
-        }
+        -- 3. Re-encode `g_nid` with updated `val_out_tys` (`[ehot.result_ty]` or empty) and unified states.
         let g_cond = graph.packet_val_in(gpkt, 0usize).unwrap();
         let g_vout = [ehot.result_ty];
         var ghot_upd = ghot;

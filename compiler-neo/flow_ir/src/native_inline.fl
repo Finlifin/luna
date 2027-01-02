@@ -330,6 +330,22 @@ fn directly_propagates_sret(graph: *FlowGraph, nid: FlowNodeId) -> bool {
         and graph.packet_aux(pkt, 3usize) == FLOW_RET_ABI_SRET
 }
 
+fn is_lowerable_catch_err_elim(graph: *FlowGraph, nid: FlowNodeId) -> bool {
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while hot.op != .err_elim or hot.flags.is_volatile;
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    return false while pkt.val_in.len_usize() != 1usize
+        or pkt.aux.len_usize() < 4usize
+        or graph.packet_aux(pkt, 0usize) != 0u32;
+    let raw_crid = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+    let crid? = FlowRegionId.new(raw_crid) else { return false; }
+    let crow? = graph.region_row(crid) else { return false; }
+    crow.owner_node == nid
+        and crow.args.len_usize() == 1usize
+        and crow.results.is_empty()
+        and trailing_return(graph, crow).is_some()
+}
+
 fn forwards_call_error(caller: *FlowGraph, call: FlowNodeId) -> bool {
     let hot? = caller.hot_row(call) else { return false; }
     let pkt? = caller.decode_packet(call) else { return false; }
@@ -3269,10 +3285,13 @@ fn lift_nested_gamma_early_exit(
     let ret_pkt? = graph.decode_packet(last) else { return false; }
     let ret_spec? = ReturnExitSpec.decode(graph, ret_pkt) else { return false; }
     let abi = ret_spec.abi;
-    return false while abi != FLOW_RET_ABI_SCALAR and abi != FLOW_RET_ABI_PAIR16;
-    let no_result = root_row.results.is_empty();
-    let arity = if no_result { 0usize } else { 1usize }
+    let is_sret = abi == FLOW_RET_ABI_SRET;
+    return false while abi != FLOW_RET_ABI_SCALAR and abi != FLOW_RET_ABI_PAIR16 and not is_sret;
+    let no_result = not is_sret and root_row.results.is_empty();
+    let arity = if no_result { 0usize } else if is_sret { 2usize } else { 1usize }
     return false while ret_pkt.val_in.len_usize() != arity;
+    let sret_dst_opt = if is_sret { graph.packet_val_in(ret_pkt, 1usize) } else { null }
+    return false while is_sret and sret_dst_opt.is_none();
     let ty_bool? = TypeId.from_term(pool, TermId.ty_bool) else { return false; }
     let ty_unit? = TypeId.from_term(pool, TermId.ty_unit) else { return false; }
 
@@ -3320,8 +3339,11 @@ fn lift_nested_gamma_early_exit(
         let stop_pkt? = graph.decode_packet(stop) else { continue; }
         let stop_spec? = ReturnExitSpec.decode(graph, stop_pkt) else { continue; }
         continue while stop_pkt.val_in.len_usize() != arity or not stop_spec.compatible_with(ret_spec);
-        if abi == FLOW_RET_ABI_PAIR16 {
+        if abi == FLOW_RET_ABI_PAIR16 or is_sret {
             continue while not state_inputs_equal(graph, stop_pkt, ret_pkt);
+        }
+        if is_sret {
+            continue while graph.packet_val_in(stop_pkt, 1usize) != sret_dst_opt;
         }
         continue while no_result and (not stop_pkt.state_in.is_empty() or not stop_pkt.state_out.is_empty());
 
@@ -3673,6 +3695,12 @@ fn lift_nested_gamma_early_exit(
                 );
         let new_exit_data = if no_result {
             ret_spec.encode_packet(graph, Slice<FlowValId>.empty(), ret_states.as_slice())
+        } else if is_sret {
+            ret_spec.encode_packet(
+                graph,
+                [top_eval_opt.unwrap(), sret_dst_opt.unwrap()].as_slice(),
+                ret_states.as_slice(),
+            )
         } else {
             ret_spec.encode_packet(graph, [top_eval_opt.unwrap()].as_slice(), ret_states.as_slice())
         }
@@ -4427,7 +4455,9 @@ fn graph_has_pair_err_elim(graph: *FlowGraph) -> bool {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
-        return true while directly_propagates_pair(graph, nid) or directly_propagates_sret(graph, nid);
+        return true while directly_propagates_pair(graph, nid)
+            or directly_propagates_sret(graph, nid)
+            or is_lowerable_catch_err_elim(graph, nid);
     }
     false
 }
@@ -4440,7 +4470,8 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
     let lpkt? = callee.decode_packet(last) else { return false; }
     let ret_spec? = ReturnExitSpec.decode(callee, lpkt) else { return false; }
     let is_sret = ret_spec.abi == FLOW_RET_ABI_SRET;
-    return false while ret_spec.abi != FLOW_RET_ABI_PAIR16 and not is_sret;
+    let is_scalar = ret_spec.abi == FLOW_RET_ABI_SCALAR;
+    return false while ret_spec.abi != FLOW_RET_ABI_PAIR16 and not is_sret and not is_scalar;
     let sret_dst_opt = if is_sret { callee.packet_val_in(lpkt, 1usize) } else { null };
     return false while is_sret and sret_dst_opt.is_none();
     var ret_states = Vec<StateChainId>.new();
@@ -4458,23 +4489,30 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
         let enid = FlowNodeId.from_index(i).unwrap();
         let ehot? = callee.hot_row(enid) else { continue; }
         continue while ehot.flags.is_dead;
-        if is_sret {
-            continue while not directly_propagates_sret(callee, enid);
-        } else {
-            continue while not directly_propagates_pair(callee, enid);
+        let is_catch_prop = is_lowerable_catch_err_elim(callee, enid);
+        if not is_catch_prop {
+            if is_sret {
+                continue while not directly_propagates_sret(callee, enid);
+            } else if ret_spec.abi == FLOW_RET_ABI_PAIR16 {
+                continue while not directly_propagates_pair(callee, enid);
+            } else {
+                continue;
+            }
         }
         let epkt? = callee.decode_packet(enid) else { continue; }
         let ok_w = callee.packet_aux(epkt, 2usize).unwrap_or(0u32);
         continue while epkt.val_out_tys.len_usize() > 1usize;
-        if not is_sret {
+        if not is_sret and not is_catch_prop {
             continue while epkt.val_out_tys.len_usize() == 1usize and (ok_w == 0u32 or ok_w > 8u32);
         } else {
             continue while epkt.val_out_tys.len_usize() == 1usize and ok_w == 0u32;
-            continue while callee.packet_val_in(epkt, 1usize) != sret_dst_opt;
+            if not is_catch_prop {
+                continue while callee.packet_val_in(epkt, 1usize) != sret_dst_opt;
+            }
         }
         let err_max = callee.packet_aux(epkt, 4usize).unwrap_or(0u32);
         let err_copy_bytes = 8u32.saturating_add(err_max);
-        if is_sret {
+        if is_sret and not is_catch_prop {
             continue while err_copy_bytes > ret_spec.size_bytes or ret_spec.size_bytes <= 8u32;
         }
         let src? = callee.packet_val_in(epkt, 0usize) else { continue; }
@@ -4486,6 +4524,43 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
             states.push(callee.packet_state_in(epkt, si).unwrap());
         }
         continue while states.is_empty();
+        if is_catch_prop {
+            let crid = FlowRegionId.new(callee.packet_aux(epkt, 1usize).unwrap()).unwrap();
+            let crow = callee.region_row(crid).unwrap();
+            var catch_states_ok = true;
+            for csi in 0usize..crow.state_in.len_usize() {
+                let need_w = callee.extra_word(crow.state_in.start_usize() + csi).unwrap();
+                var found_st = false;
+                for si in 0usize..states.len() {
+                    if states.get(si).unwrap().raw_u32() == need_w {
+                        found_st = true;
+                        break;
+                    }
+                }
+                if not found_st {
+                    catch_states_ok = false;
+                    break;
+                }
+            }
+            continue while not catch_states_ok;
+        } else {
+            var ret_states_available = true;
+            for rsi in 0usize..ret_states.len() {
+                let need = ret_states.get(rsi).unwrap();
+                var found_st = false;
+                for si in 0usize..states.len() {
+                    if states.get(si).unwrap() == need {
+                        found_st = true;
+                        break;
+                    }
+                }
+                if not found_st {
+                    ret_states_available = false;
+                    break;
+                }
+            }
+            continue while not ret_states_available;
+        }
         let mem_st = [states.get(0usize).unwrap()];
 
         -- 1. `tag = mem_load(src, 0, u64)`
@@ -4568,128 +4643,129 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
                 );
         let is_err_v = FlowValId.out_at(cmp_nid.raw_u32()).unwrap();
 
-        -- 3. `err_arm`: canonical PAIR16 `early_exit(src, [FLOW_RET_ABI_PAIR16, 16u32])`
-        --    carrying the exact memory state chains expected by `last` (`lpkt`).
-        var ret_states_available = true;
-        for rsi in 0usize..ret_states.len() {
-            let need = ret_states.get(rsi).unwrap();
-            var found_st = false;
-            for si in 0usize..states.len() {
-                if states.get(si).unwrap() == need {
-                    found_st = true;
-                    break;
-                }
-            }
-            if not found_st {
-                ret_states_available = false;
-                break;
-            }
-        }
-        continue while not ret_states_available;
+        -- 3. `err_arm`: reuse existing propagating `catch_rid` directly, OR synthesize
+        --    canonical `early_exit` carrying the exact memory state chains expected by `last`.
         let st_words = Vec<u32>.with_capacity(states.len());
         var st_buf = st_words;
         for si in 0usize..states.len() {
             st_buf.push(states.get(si).unwrap().raw_u32());
         }
         let st_slice = callee.push_extra_words(st_buf.as_slice());
-        let err_arm =
-            callee
-                .append_region(
-                    FlowRegionRow {
-                        kind: .gamma,
-                        purity_bound: erow.purity_bound,
-                        owner_node: null,
-                        parent: erid,
-                        args: ExtraSlice.EMPTY,
-                        results: ExtraSlice.EMPTY,
-                        state_in: st_slice,
-                        state_out: st_slice,
-                        nodes: ExtraSlice.EMPTY,
-                    },
-                );
-        let exit_flags =
-            if ret_states.is_empty() { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
-        var err_nodes = Vec<u32>.new();
-        var exit_src = src;
-        if is_sret and err_copy_bytes < ret_spec.size_bytes {
-            let err_slot =
-                callee
-                    .append_node(
-                        FlowNodeHotRow {
-                            op: .stack_slot,
-                            flags: FlowNodeFlags.PURE_INLINE,
-                            region: err_arm,
-                            result_ty: ty_u64,
-                            data: ret_spec.size_bytes.as(u64),
-                        },
-                        FlowNodeColdRow {
-                            span: ItemRelSpan.SYNTHETIC,
-                            origin_inst: null,
-                            dialect_op: null,
-                            proof_tag: 0u32,
-                        },
-                        RuntimeEnvId.empty,
-                    );
-            let err_slot_v = FlowValId.out_at(err_slot.raw_u32()).unwrap();
-            let copy_data =
-                callee
-                    .encode_packet(
-                        [err_slot_v, src].as_slice(),
-                        mem_st.as_slice(),
-                        Slice<TypeId>.empty(),
-                        mem_st.as_slice(),
-                        [0u32, err_copy_bytes].as_slice(),
-                    );
-            let copy_nid =
-                callee
-                    .append_node(
-                        FlowNodeHotRow {
-                            op: .mem_store,
-                            flags: FlowNodeFlags.STATEFUL_PACKET,
-                            region: err_arm,
-                            result_ty: ty_unit,
-                            data: copy_data,
-                        },
-                        FlowNodeColdRow {
-                            span: ItemRelSpan.SYNTHETIC,
-                            origin_inst: null,
-                            dialect_op: null,
-                            proof_tag: 0u32,
-                        },
-                        RuntimeEnvId.empty,
-                    );
-            err_nodes.push(err_slot.raw_u32());
-            err_nodes.push(copy_nid.raw_u32());
-            exit_src = err_slot_v;
-        }
-        let exit_data = if is_sret {
-            ret_spec.encode_packet(callee, [exit_src, sret_dst_opt.unwrap()].as_slice(), ret_states.as_slice())
+        var err_arm = erid;
+        if is_catch_prop {
+            let crid = FlowRegionId.new(callee.packet_aux(epkt, 1usize).unwrap()).unwrap();
+            let crow = callee.region_row(crid).unwrap();
+            let err_arg_w = callee.extra_word(crow.args.start_usize()).unwrap();
+            let err_arg_v = FlowValId.new(err_arg_w).unwrap();
+            rewrite_val_uses(pool, callee, err_arg_v, src)!;
+            var cr_upd = callee.region_row(crid).unwrap();
+            cr_upd.args = ExtraSlice.EMPTY;
+            cr_upd.state_in = st_slice;
+            cr_upd.state_out = st_slice;
+            callee.try_update_region_row(crid, cr_upd)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
+            err_arm = crid;
         } else {
-            ret_spec.encode_packet(callee, [exit_src].as_slice(), ret_states.as_slice())
-        };
-        let exit_nid =
-            callee
-                .append_node(
-                    FlowNodeHotRow {
-                        op: .early_exit,
-                        flags: exit_flags,
-                        region: err_arm,
-                        result_ty: lhot.result_ty,
-                        data: exit_data,
-                    },
-                    FlowNodeColdRow {
-                        span: ItemRelSpan.SYNTHETIC,
-                        origin_inst: null,
-                        dialect_op: null,
-                        proof_tag: 0u32,
-                    },
-                    RuntimeEnvId.empty,
-                );
-        err_nodes.push(exit_nid.raw_u32());
-        var err_arm_row = callee.region_row(err_arm).unwrap();
-        err_arm_row.nodes = callee.push_extra_words(err_nodes.as_slice());
-        callee.try_update_region_row(err_arm, err_arm_row)! {
-            _ => return error LoweringErr.InvalidLowering,
+            err_arm =
+                callee
+                    .append_region(
+                        FlowRegionRow {
+                            kind: .gamma,
+                            purity_bound: erow.purity_bound,
+                            owner_node: null,
+                            parent: erid,
+                            args: ExtraSlice.EMPTY,
+                            results: ExtraSlice.EMPTY,
+                            state_in: st_slice,
+                            state_out: st_slice,
+                            nodes: ExtraSlice.EMPTY,
+                        },
+                    );
+            let exit_flags =
+                if ret_states.is_empty() { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
+            var err_nodes = Vec<u32>.new();
+            var exit_src = src;
+            if is_sret and err_copy_bytes < ret_spec.size_bytes {
+                let err_slot =
+                    callee
+                        .append_node(
+                            FlowNodeHotRow {
+                                op: .stack_slot,
+                                flags: FlowNodeFlags.PURE_INLINE,
+                                region: err_arm,
+                                result_ty: ty_u64,
+                                data: ret_spec.size_bytes.as(u64),
+                            },
+                            FlowNodeColdRow {
+                                span: ItemRelSpan.SYNTHETIC,
+                                origin_inst: null,
+                                dialect_op: null,
+                                proof_tag: 0u32,
+                            },
+                            RuntimeEnvId.empty,
+                        );
+                let err_slot_v = FlowValId.out_at(err_slot.raw_u32()).unwrap();
+                let copy_data =
+                    callee
+                        .encode_packet(
+                            [err_slot_v, src].as_slice(),
+                            mem_st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            mem_st.as_slice(),
+                            [0u32, err_copy_bytes].as_slice(),
+                        );
+                let copy_nid =
+                    callee
+                        .append_node(
+                            FlowNodeHotRow {
+                                op: .mem_store,
+                                flags: FlowNodeFlags.STATEFUL_PACKET,
+                                region: err_arm,
+                                result_ty: ty_unit,
+                                data: copy_data,
+                            },
+                            FlowNodeColdRow {
+                                span: ItemRelSpan.SYNTHETIC,
+                                origin_inst: null,
+                                dialect_op: null,
+                                proof_tag: 0u32,
+                            },
+                            RuntimeEnvId.empty,
+                        );
+                err_nodes.push(err_slot.raw_u32());
+                err_nodes.push(copy_nid.raw_u32());
+                exit_src = err_slot_v;
+            }
+            let exit_data = if is_sret {
+                ret_spec.encode_packet(callee, [exit_src, sret_dst_opt.unwrap()].as_slice(), ret_states.as_slice())
+            } else {
+                ret_spec.encode_packet(callee, [exit_src].as_slice(), ret_states.as_slice())
+            };
+            let exit_nid =
+                callee
+                    .append_node(
+                        FlowNodeHotRow {
+                            op: .early_exit,
+                            flags: exit_flags,
+                            region: err_arm,
+                            result_ty: lhot.result_ty,
+                            data: exit_data,
+                        },
+                        FlowNodeColdRow {
+                            span: ItemRelSpan.SYNTHETIC,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
+                        RuntimeEnvId.empty,
+                    );
+            err_nodes.push(exit_nid.raw_u32());
+            var err_arm_row = callee.region_row(err_arm).unwrap();
+            err_arm_row.nodes = callee.push_extra_words(err_nodes.as_slice());
+            callee.try_update_region_row(err_arm, err_arm_row)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
         }
 
         -- 4. `ok_arm`: empty for void-ok, `mem_load(src, 8, ok_w)` for scalar-ok,
