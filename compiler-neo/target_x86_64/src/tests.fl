@@ -21123,3 +21123,104 @@ test mul_and_mulhi_u64_fuse_into_single_mul_both_orders {
         std.panic.assert_eq(mulhi_count, 1usize);
     }
 }
+
+test copy_bytes_144_forward_uses_unrolled_simd_instead_of_rep_movsb {
+    -- Verify that medium copies (`16..=256` bytes, e.g. 144B `Author` struct)
+    -- use strictly non-overlapping unrolled SIMD chunks on the forward path
+    -- (1x `rep movsb` on the backward-overlap path only), while copies > 256B
+    -- keep `rep movsb` on both paths.
+    for mode in 0u32..3u32 {
+        var cb = CodeBuffer.with_capacity(256usize);
+        let bytes = if mode == 2u32 { 257u32 } else { 144u32 }
+        let use_vex = mode != 2u32;
+        let use_ymm = mode == 0u32;
+        cb.try_copy_bytes(bytes, .use_vex = use_vex, .use_ymm = use_ymm)! {
+            _ => std.panic.panic("try_copy_bytes"),
+        }
+        let resolved = cb.finish()! { _ => std.panic.panic("finish") };
+        let buf = resolved.as_bytes();
+        var rep_movsb_count = 0usize;
+        var std_count = 0usize;
+        var cld_count = 0usize;
+        for i in 0usize..buf.len() {
+            if i + 1usize < buf.len() and buf[i].* == 0xF3u8 and buf[i + 1usize].* == 0xA4u8 {
+                rep_movsb_count += 1usize;
+            }
+            if buf[i].* == 0xFDu8 {
+                std_count += 1usize;
+            }
+            if buf[i].* == 0xFCu8 {
+                cld_count += 1usize;
+            }
+        }
+        std.panic.assert(std_count >= 1usize);
+        std.panic.assert(cld_count >= 1usize);
+        if mode == 2u32 {
+            std.panic.assert_eq(rep_movsb_count, 2usize);
+        } else {
+            -- Only the backward-overlap path emits `rep movsb`.
+            std.panic.assert_eq(rep_movsb_count, 1usize);
+        }
+    }
+}
+
+test frame_values_forwards_sole_subword_store_with_unwritten_tail_padding {
+    -- Positive case: 32B local slot with a sole 1B store at offset +24 and
+    -- unwritten tail padding [+25..+32). An 8B `mov_rm64` load at offset +24
+    -- must forward via `movzx_r64_r8` and eliminate the dead 1B store.
+    for write_pad_byte in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let b0 = f.add_block().unwrap();
+        let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 32u32, align_bytes: 8u32, kind: .local_var }).unwrap();
+        let v_flag = f.new_vreg(.gpr64).unwrap();
+        let v_ptr = f.new_vreg(.gpr64).unwrap();
+        let v_ld = f.new_vreg(.gpr64).unwrap();
+
+        var sf = MachInstFlags.empty();
+        sf.has_mem_write = true;
+        var lf = MachInstFlags.empty();
+        lf.has_mem_read = true;
+        var tf = MachInstFlags.empty();
+        tf.is_terminator = true;
+
+        let i_lea = f.push_inst(X86MachOp.lea_disp.code(), [MachOperand.def_reg(v_ptr, .gpr64), MachOperand.slot_ref(slot, .gpr64)].as_slice()).unwrap();
+        let i_st0 = f.push_inst(X86MachOp.mov_mr8.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_flag, .gpr64), MachOperand.imm_i32(24i32)].as_slice(), .flags = sf).unwrap();
+        let i_st_pad = f.push_inst(X86MachOp.mov_mr8.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.imm_i32(1i32), MachOperand.imm_i32(25i32)].as_slice(), .flags = sf).unwrap();
+        let i_ld = f.push_inst(X86MachOp.mov_rm64.code(), [MachOperand.def_reg(v_ld, .gpr64), MachOperand.use_reg(v_ptr, .gpr64), MachOperand.imm_i32(24i32)].as_slice(), .flags = lf).unwrap();
+        let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_ld, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+        let empty_v = Slice<VReg>.empty();
+        let empty_b = Slice<MachBlockId>.empty();
+        if write_pad_byte {
+            f.set_block_contents(b0, [i_lea, i_st0, i_st_pad, i_ld, i_ret].as_slice(), [v_flag].as_slice(), empty_b, empty_b, empty_v).unwrap();
+        } else {
+            f.set_block_contents(b0, [i_lea, i_st0, i_ld, i_ret].as_slice(), [v_flag].as_slice(), empty_b, empty_b, empty_v).unwrap();
+        }
+
+        try_fold_frame_bases(f.ref, .forward = true)! {
+            _ => std.panic.panic("try_fold_frame_bases failed"),
+        }
+
+        let ld_row = f.inst_row(i_ld).unwrap();
+        if write_pad_byte {
+            -- Byte 25 was written: MUST NOT forward sole 1B store to 8B load.
+            std.panic.assert(ld_row.flags.has_mem_read);
+        } else {
+            -- Bytes 25..31 are unwritten padding: forward via `movzx_r64_r8` and elide dead store!
+            std.panic.assert(not ld_row.flags.has_mem_read);
+            std.panic.assert_eq(ld_row.opcode, X86MachOp.movzx_r64_r8.code());
+            var remaining_stores = 0usize;
+            let b0_insts = f.block_inst_slice(b0);
+            for k in 0usize..b0_insts.len() {
+                if f.inst_row(b0_insts[k].*).unwrap().flags.has_mem_write {
+                    remaining_stores += 1usize;
+                }
+            }
+            std.panic.assert_eq(remaining_stores, 0usize);
+        }
+
+        let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+    }
+}

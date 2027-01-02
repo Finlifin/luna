@@ -2214,6 +2214,7 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
             },
             .copy_bytes => {
                 gpr = builtin.math.bit_or(gpr, 0x00C2u16); -- rcx, rsi, rdi
+                vec = builtin.math.bit_or(vec, 0x8000u32); -- xmm15/ymm15
             },
             .jmp_tbl or .lut_load64 or .phf_tag_load32 => {
                 gpr = builtin.math.bit_or(gpr, 0x0C00u16); -- r10, r11

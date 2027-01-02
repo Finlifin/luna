@@ -974,6 +974,7 @@ fn try_emit_alu_bit_inst(
     op: X86MachOp,
     ops: Slice<MachOperand>,
     use_vex: bool,
+    emit_vzeroupper: bool,
     tuning: TuningFlags,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
@@ -1439,7 +1440,13 @@ where
             if src != 0i32 {
                 code.try_lea(Gpr64.rsi, MemAddr.disp(Gpr64.rsi, src))!;
             }
-            map_enc(code.try_copy_bytes(ops[4usize].*.payload))!;
+            map_enc(
+                code.try_copy_bytes(
+                    ops[4usize].*.payload,
+                    .use_vex = use_vex,
+                    .use_ymm = use_vex and emit_vzeroupper,
+                ),
+            )!;
             true
         },
         .rdtsc => {
@@ -3070,7 +3077,7 @@ where
     }
 
     return while try_emit_mov_lea_inst(func, op, ops, use_vex, preserve_flags, code)!;
-    return while try_emit_alu_bit_inst(func, op, ops, use_vex, tuning, code)!;
+    return while try_emit_alu_bit_inst(func, op, ops, use_vex, emit_vzeroupper, tuning, code)!;
     return while try_emit_simd_inst(func, op, ops, use_vex, code)!;
     return while try_emit_simd_avx512_inst(func, op, ops, code)!;
 

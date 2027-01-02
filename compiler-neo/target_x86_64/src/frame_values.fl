@@ -850,18 +850,17 @@ fn try_forward_frame_values(
             if dst_ok and dst.reg_class == .gpr64 and width == 8u32 and rel_lo == 0u32 {
                 var lo_opt: ?Word = null;
                 var hi_opt: ?Word = null;
-                if words[lo_idx].* is lo_w? and words[hi_idx].* is hi_w? do {
-                    if
-                        (lo_w.block == bi or predecessor == lo_w.block)
-                            and (hi_w.block == bi or predecessor == hi_w.block)
-                            and lo_w.slot == base.payload
-                            and hi_w.slot == base.payload
-                    {
+                if words[lo_idx].* is lo_w? do {
+                    if (lo_w.block == bi or predecessor == lo_w.block) and lo_w.slot == base.payload {
                         lo_opt = lo_w;
+                    }
+                }
+                if words[hi_idx].* is hi_w? do {
+                    if (hi_w.block == bi or predecessor == hi_w.block) and hi_w.slot == base.payload {
                         hi_opt = hi_w;
                     }
                 }
-                if lo_opt.is_none() {
+                if lo_opt.is_none() and hi_opt.is_none() {
                     if dom_single_idx is sidx? do {
                         let hw = (off / 4u32).as(usize);
                         if hw + 1usize < 8usize {
@@ -1139,6 +1138,46 @@ fn try_forward_frame_values(
                                         combined_ok = true;
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                -- Forward a sole sub-word store (1B/2B/4B at `off`) into an 8-byte
+                -- register load when all trailing bytes `[off + lo.width .. off + 8)`
+                -- are unwritten struct/enum tail padding. Eliminates 15-cycle partial
+                -- Store-To-Load Forwarding (STLF) stalls and unlocks dead-store elision.
+                if not combined_ok {
+                    if lo_opt is lo? do {
+                        let slot_size = func.spill_slots[si].size_bytes.*;
+                        let wbytes = locals[si].written_bytes.*;
+                        if
+                            lo.slot == base.payload
+                                and lo.offset == off
+                                and (lo.width == 1u32 or lo.width == 2u32 or lo.width == 4u32)
+                                and padding_unwritten(wbytes, slot_size, off + lo.width, 8u32 - lo.width)
+                        {
+                            let solo_rw: ?Tuple<X86MachOp, MachOperand> =
+                                if
+                                    lo.width == 4u32
+                                        and lo.src.role == .use_vreg
+                                        and lo.src.reg_class == .vec128
+                                        and not lo.src.is_kill()
+                                { (X86MachOp.vmovd_ry, lo.src) } else {
+                                    replacement(func, lo.src, .gpr64, lo.width, lo.width)
+                                }
+                            if solo_rw is (op, src)? do {
+                                row.opcode = op.code();
+                                row.mem_chain = 0u16;
+                                row.flags = MachInstFlags.empty();
+                                row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
+                                row.flags.is_copy = op == .mov_rr64;
+                                row.flags.is_remat = op == .mov_ri32;
+                                func.operands.set(start + 1usize, src);
+                                let _ = func.hot.set(id.index(), row);
+                                if block_rebuilt {
+                                    rebuilt.try_push(id)!;
+                                }
+                                combined_ok = true;
                             }
                         }
                     }
