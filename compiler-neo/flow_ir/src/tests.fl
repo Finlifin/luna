@@ -26442,3 +26442,290 @@ test native_inline_lifts_void_gamma_scalar_exit_from_multi_out_gamma {
     std.panic.assert(caller.flags_of(call_nid).unwrap().is_dead);
     verify_flow_graph(caller.ref).unwrap();
 }
+
+
+test sccp_unsigned_bound_cmp_masks_signed_neg_one_to_width {
+    var pool = SemanticPool.new();
+    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ty_i8 = TypeId.from_term(pool.ref, TermId.ty_i8).unwrap();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    var g = FlowGraph.new(test_phys_key(9950u32), SymId.empty);
+    let s0 = StateChainId.root_io;
+    let ptr_arg = g.alloc_region_arg_val().unwrap();
+    var root = FlowRegionRow {
+        kind: .fn_region,
+        parent: null,
+        owner_node: null,
+        purity_bound: .p1,
+        args: g.push_extra_words([ptr_arg.raw_u32()].as_slice()),
+        state_in: g.push_extra_words([s0.raw_u32()].as_slice()),
+        nodes: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_out: g.push_extra_words([s0.raw_u32()].as_slice()),
+    }
+    let root_rid = g.append_region(root);
+    g.root_region = root_rid;
+
+    -- 1-byte unsigned load has `val_unsigned_upper_bound == 0xFF`.
+    let load_nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u8,
+                    data: g
+                        .encode_packet(
+                            [ptr_arg].as_slice(),
+                            [s0].as_slice(),
+                            [ty_u8].as_slice(),
+                            [s0].as_slice(),
+                            [0u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let load_v = FlowValId.out_at(load_nid.raw_u32()).unwrap();
+    -- Signed -1i8 is canonically sign-extended to 0xFFFF_FFFF_FFFF_FFFF in 64-bit FlowIR.
+    let neg1_nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i8,
+                    data: u64.MAX,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let neg1_v = FlowValId.out_at(neg1_nid.raw_u32()).unwrap();
+
+    -- `load <u (u8)-1` (i.e. `load <u 255`) MUST NOT fold to `true` (false when load == 255).
+    let cmp_ult =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [load_v, neg1_v].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowCmpKind.ult.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    -- `load <=u (u8)-1` (i.e. `load <=u 255`) MUST still fold to `true`.
+    let cmp_ule =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [load_v, neg1_v].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowCmpKind.ule.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    root.nodes = g.push_extra_words([load_nid.raw_u32(), neg1_nid.raw_u32(), cmp_ult.raw_u32(), cmp_ule.raw_u32()].as_slice());
+    root.results =
+        g
+            .push_extra_words(
+                [
+                    FlowValId.out_at(cmp_ult.raw_u32()).unwrap().raw_u32(),
+                    FlowValId.out_at(cmp_ule.raw_u32()).unwrap().raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    expect_flow_void(g.try_update_region_row(root_rid, root));
+    verify_flow_graph(g.ref).unwrap();
+
+    let _rep = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.for_pointer_bytes(8u32)).unwrap();
+    let ult_row = g.hot_row(cmp_ult).unwrap();
+    std.panic.assert_eq(ult_row.op, FlowOpKind.scalar_cmp);
+    let ule_row = g.hot_row(cmp_ule).unwrap();
+    std.panic.assert_eq(ule_row.op, FlowOpKind.const_int);
+    std.panic.assert_eq(ule_row.data, 1u64);
+    verify_flow_graph(g.ref).unwrap();
+}
+
+test sccp_bool_logic_folds_non_canonical_booleans_by_nonzero {
+    var pool = SemanticPool.new();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    var g = FlowGraph.new(test_phys_key(9951u32), SymId.empty);
+    let s0 = StateChainId.root_io;
+    var root = FlowRegionRow {
+        kind: .fn_region,
+        parent: null,
+        owner_node: null,
+        purity_bound: .p1,
+        args: ExtraSlice.EMPTY,
+        state_in: g.push_extra_words([s0.raw_u32()].as_slice()),
+        nodes: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_out: g.push_extra_words([s0.raw_u32()].as_slice()),
+    }
+    let root_rid = g.append_region(root);
+    g.root_region = root_rid;
+
+    let k2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: 2u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let k4 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: 4u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let k0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: 0u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v2 = FlowValId.out_at(k2.raw_u32()).unwrap();
+    let v4 = FlowValId.out_at(k4.raw_u32()).unwrap();
+    let v0 = FlowValId.out_at(k0.raw_u32()).unwrap();
+
+    let n_not =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .bool_logic,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [v2].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_and =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .bool_logic,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [v2, v4].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_or =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .bool_logic,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [v2, v0].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [2u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    root.nodes = g.push_extra_words([k2.raw_u32(), k4.raw_u32(), k0.raw_u32(), n_not.raw_u32(), n_and.raw_u32(), n_or.raw_u32()].as_slice());
+    root.results =
+        g
+            .push_extra_words(
+                [
+                    FlowValId.out_at(n_not.raw_u32()).unwrap().raw_u32(),
+                    FlowValId.out_at(n_and.raw_u32()).unwrap().raw_u32(),
+                    FlowValId.out_at(n_or.raw_u32()).unwrap().raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    expect_flow_void(g.try_update_region_row(root_rid, root));
+    verify_flow_graph(g.ref).unwrap();
+
+    let _rep = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.for_pointer_bytes(8u32)).unwrap();
+    let r_not = g.hot_row(n_not).unwrap();
+    std.panic.assert_eq(r_not.op, FlowOpKind.const_int);
+    std.panic.assert_eq(r_not.data, 0u64);
+    let r_and = g.hot_row(n_and).unwrap();
+    std.panic.assert_eq(r_and.op, FlowOpKind.const_int);
+    std.panic.assert_eq(r_and.data, 1u64);
+    let r_or = g.hot_row(n_or).unwrap();
+    std.panic.assert_eq(r_or.op, FlowOpKind.const_int);
+    std.panic.assert_eq(r_or.data, 1u64);
+    verify_flow_graph(g.ref).unwrap();
+}

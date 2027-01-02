@@ -929,8 +929,22 @@ where use std.mem.alloc_binding
                 },
                 (.unknown, _) or (_, .unknown) => .unknown,
                 (_, .const_int { value: b, ty: bty }) => {
-                    let bm = if scalar_int_info(bty, .pointer_bits = ptr_bits) is (wb, false)? do {
+                    let info_l = if val_type_of(graph, lv) is lty? do {
+                        scalar_int_info(lty, .pointer_bits = ptr_bits)
+                    } else {
+                        null
+                    }
+                    let info_b = scalar_int_info(bty, .pointer_bits = ptr_bits);
+                    let bm = if info_b is (wb, sb)? do {
+                        if info_l is (wl, sl)? do {
+                            if wl != wb {
+                                return .overdefined while sl or sb
+                                    or not ((wl == 8u32 and wb == 1u32) or (wl == 1u32 and wb == 8u32));
+                            }
+                        }
                         mask_to_width(b, wb)
+                    } else if info_l is (wl, _)? do {
+                        mask_to_width(b, wl)
                     } else {
                         b
                     }
@@ -950,8 +964,22 @@ where use std.mem.alloc_binding
                     .overdefined
                 },
                 (.const_int { value: a, ty: aty }, _) => {
-                    let am = if scalar_int_info(aty, .pointer_bits = ptr_bits) is (wa, false)? do {
+                    let info_r = if val_type_of(graph, rv) is rty? do {
+                        scalar_int_info(rty, .pointer_bits = ptr_bits)
+                    } else {
+                        null
+                    }
+                    let info_a = scalar_int_info(aty, .pointer_bits = ptr_bits);
+                    let am = if info_a is (wa, sa)? do {
+                        if info_r is (wr, sr)? do {
+                            if wa != wr {
+                                return .overdefined while sa or sr
+                                    or not ((wa == 8u32 and wr == 1u32) or (wa == 1u32 and wr == 8u32));
+                            }
+                        }
                         mask_to_width(a, wa)
+                    } else if info_r is (wr, _)? do {
+                        mask_to_width(a, wr)
                     } else {
                         a
                     }
@@ -992,7 +1020,7 @@ where use std.mem.alloc_binding
                     .unknown => return .unknown,
                     .const_int { value: a, ty: _ } => {
                         return LatVal.const_int {
-                            value: bit_xor(bit_and(a, 1u64), 1u64),
+                            value: if a == 0u64 { 1u64 } else { 0u64 },
                             ty: hot.result_ty,
                         }
                     },
@@ -1002,7 +1030,13 @@ where use std.mem.alloc_binding
             let rv? = graph.packet_val_in(pkt, 1usize) else { return .overdefined; }
             let rl = resolve_val_lat(node_lat, arg_lat, refinements, rv);
             if sub == 1u32 {
-                -- logical AND: 0 & _ => 0; 1 & x => x
+                -- logical AND: 0 & _ => 0; non-zero & non-zero => 1; 1 & x => x
+                if (ll, rl) is (.const_int { value: a, ty: _ }, .const_int { value: b, ty: _ }) do {
+                    return LatVal.const_int {
+                        value: if a != 0u64 and b != 0u64 { 1u64 } else { 0u64 },
+                        ty: hot.result_ty,
+                    }
+                }
                 if ll is .const_int { value: v, ty: _ } do {
                     if v == 0u64 {
                         return LatVal.const_int { value: 0u64, ty: hot.result_ty }
@@ -1020,15 +1054,17 @@ where use std.mem.alloc_binding
                     }
                 }
                 (ll, rl) match {
-                    (
-                        .const_int { value: a, ty: _ },
-                        .const_int { value: b, ty: _ },
-                    ) => { LatVal.const_int { value: bit_and(bit_and(a, b), 1u64), ty: hot.result_ty } },
                     (.unknown, _) or (_, .unknown) => .unknown,
                     _ => .overdefined,
                 }
             } else {
-                -- logical OR: 1 | _ => 1; 0 | x => x
+                -- logical OR: non-zero | _ => 1; 0 | x => x
+                if (ll, rl) is (.const_int { value: a, ty: _ }, .const_int { value: b, ty: _ }) do {
+                    return LatVal.const_int {
+                        value: if a != 0u64 or b != 0u64 { 1u64 } else { 0u64 },
+                        ty: hot.result_ty,
+                    }
+                }
                 if ll is .const_int { value: v, ty: _ } do {
                     if v != 0u64 {
                         return LatVal.const_int { value: 1u64, ty: hot.result_ty }
@@ -1046,10 +1082,6 @@ where use std.mem.alloc_binding
                     }
                 }
                 (ll, rl) match {
-                    (
-                        .const_int { value: a, ty: _ },
-                        .const_int { value: b, ty: _ },
-                    ) => { LatVal.const_int { value: bit_and(bit_or(a, b), 1u64), ty: hot.result_ty } },
                     (.unknown, _) or (_, .unknown) => .unknown,
                     _ => .overdefined,
                 }

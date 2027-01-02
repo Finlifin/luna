@@ -305,9 +305,15 @@ where
                 and metas[si].direct_calls.* > 1u32
                 and callee_sum.hint.* != .always
         {
-            let cold_cap = (if discounted { 160u32 } else { 112u32 }).wrapping_mul(scale);
-            if available > cold_cap {
-                available = cold_cap;
+            if callee_sum.has_loop.* {
+                -- Do not duplicate multi-caller loop-bearing callees (e.g. `Layout.new`)
+                -- into non-loop / cold allocation paths where no loop call overhead is saved.
+                available = 0u32;
+            } else {
+                let cold_cap = (if discounted { 160u32 } else { 112u32 }).wrapping_mul(scale);
+                if available > cold_cap {
+                    available = cold_cap;
+                }
             }
         }
         let tiny_priority =
@@ -362,8 +368,10 @@ where
                             pending,
                             .allow_wrapper = allow_wrapper or is_always,
                             .call_limit = (if is_always {
-                                8usize
-                            } else if in_loop or single_caller {
+                                64usize
+                            } else if single_caller {
+                                24usize
+                            } else if in_loop {
                                 8usize
                             } else {
                                 4usize
