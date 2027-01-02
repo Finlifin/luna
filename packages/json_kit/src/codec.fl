@@ -12,7 +12,7 @@ use fast_num.{
     write_f64_finite_raw,
     write_num_ptr,
 }
-use reader.{JsonRawReader, parse_float_ptr, skip_ws_ptr}
+use reader.{JsonRawReader, JsonSingleInPlaceCursor, parse_float_ptr, skip_ws_ptr}
 use scanner.JsonScanner;
 use serialization.{
     BatchDecodeStatus,
@@ -192,11 +192,23 @@ where
         }
     }
 
+    ^inline_always
     fn decode_json_into(reader: *JsonRawReader, out: *Self, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr void {
         inline if T :- InPlaceDeserialize<.json, JsonRawReader> {
             T
                 .as(InPlaceDeserialize<.json, JsonRawReader>)
                 .deserialize_into(reader, DecodeBudget.at(depth, max_depth), unsafe { out.cast_ptr(MaybeUninit<Self>) })
+        } else if not (T :- CursorDeserialize<.json, JsonRawReader>) and Type.predicates.is_struct(T) {
+            let single = unsafe { reader.cast_ptr(JsonSingleInPlaceCursor) }
+            let slots = unsafe { Slice<MaybeUninit<Self>>.from_raw_parts(out.addr(), 1usize) }
+            let budget = DecodeBudget.at(depth, max_depth);
+            if T.as(Deserialize<.json>).try_deserialize_batch(single, budget, slots)! is _? do {
+                return;
+            }
+            let val = Self.decode_json_raw(reader, depth, max_depth)!;
+            unsafe {
+                out.write_ptr(val);
+            }
         } else {
             let val = Self.decode_json_raw(reader, depth, max_depth)!;
             unsafe {
@@ -750,6 +762,7 @@ where
         opt
     }
 
+    ^inline_always
     fn decode_json_into(reader: *JsonRawReader, out: *Self, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr void {
         if reader.try_consume_null() {
             let none_val: ?T = null;
@@ -758,7 +771,7 @@ where
             }
             return;
         }
-        inline if T :- InPlaceDeserialize<.json, JsonRawReader> and T :- OptionCase and Type.size_of(?T) == Type.size_of(T) {
+        inline if (T :- InPlaceDeserialize<.json, JsonRawReader> or (T :- Deserialize<.json> and not (T :- CursorDeserialize<.json, JsonRawReader>) and Type.predicates.is_struct(T))) and T :- OptionCase and Type.size_of(?T) == Type.size_of(T) {
             T.decode_json_into(reader, unsafe { out.cast_ptr(T) }, depth, max_depth)!;
         } else {
             let val = T.decode_json_raw(reader, depth, max_depth)!;

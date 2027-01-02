@@ -672,6 +672,24 @@ impl DecodeCursor for JsonRawReader {
     }
 }
 
+pub struct JsonSingleInPlaceCursor {
+    pub inner: JsonRawReader,
+}
+
+impl AsCell for JsonSingleInPlaceCursor {
+    spec fn as_cell(self) -> MemoryView = self.inner'cell;
+}
+
+impl DecodeCursor for JsonSingleInPlaceCursor {
+    fn byte_offset(*self) -> usize {
+        self.inner.byte_offset()
+    }
+
+    fn remaining_bytes(*self) -> usize {
+        self.inner.remaining_bytes()
+    }
+}
+
 impl JsonRawReader {
     pub fn from_str(input: str) -> &input Self {
         let len = input.len();

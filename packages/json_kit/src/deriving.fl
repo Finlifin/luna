@@ -15,7 +15,7 @@ use formatting.{
 }
 use meta;
 use meta.math.{bit_u64, low_bits_u64}
-use reader.{JsonRawReader, RawKeySpan, skip_ws_ptr}
+use reader.{JsonRawReader, JsonSingleInPlaceCursor, RawKeySpan, skip_ws_ptr}
 use serialization.{
     BatchDecodeStatus,
     BatchDeserialize,
@@ -367,7 +367,7 @@ where
     outcomes decode_into_effect(reader, reader.*'reach, fptr) and read(fptr) and modify(seen_mask),
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
-    inline if T :- InPlaceDeserialize<.json, JsonRawReader> {
+    inline if T :- InPlaceDeserialize<.json, JsonRawReader> or (T :- Deserialize<.json> and not (T :- CursorDeserialize<.json, JsonRawReader>) and Type.predicates.is_struct(T)) {
         T.decode_json_into(reader, fptr, next_depth, max_depth)!;
         seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
         return;
@@ -1777,6 +1777,23 @@ where
     }
 }
 
+^inline_always
+pub fn decode_struct_into_slot(
+    cursor: *JsonSingleInPlaceCursor,
+    budget: DecodeBudget,
+    slots: Slice<MaybeUninit<T>>,
+) -> !DeserializeErr BatchDecodeStatus
+where
+    T: Type,
+    requires Type.predicates.is_struct(T),
+    outcomes decode_into_effect(cursor, cursor.*'reach, slots'reach) and read(slots'reach),
+{
+    return BatchDecodeStatus.more_needed(0usize) while slots.len() == 0usize;
+    let out = unsafe { slots.as_ptr() }
+    decode_struct_into<T>(unsafe { cursor.cast_ptr(JsonRawReader) }, budget, out)!;
+    BatchDecodeStatus.completed(1usize)
+}
+
 pub fn decode_struct_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: Slice<MaybeUninit<T>>) -> &reader.* !DeserializeErr BatchDecodeStatus
 where
     T: Type,
@@ -2936,6 +2953,7 @@ pub derive fn from_json for Deserialize<.json> {
         }
     }
 
+    ^inline_always
     fn try_deserialize_batch(
         cursor: *C,
         budget: DecodeBudget,
@@ -2947,6 +2965,8 @@ pub derive fn from_json for Deserialize<.json> {
     {
         inline if C == JsonRawReader and Type.predicates.is_struct(Self) {
             return decode_struct_batch<Self>(cursor, budget, slots)!;
+        } else if C == JsonSingleInPlaceCursor and Type.predicates.is_struct(Self) {
+            return decode_struct_into_slot<Self>(cursor, budget, slots)!;
         } else {
             null
         }
