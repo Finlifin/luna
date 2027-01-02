@@ -408,6 +408,8 @@ pub enum X86MachOp {
     sub_checked_ri = 365,
     adc_rr64 = 366,
     sbb_rr64 = 367,
+    adc_ri32 = 368,
+    sbb_ri32 = 369,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;

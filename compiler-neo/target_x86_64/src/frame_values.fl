@@ -1319,6 +1319,33 @@ where use std.mem.alloc_binding
     null
 }
 
+fn peel_block_copy(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bi: usize,
+    range_start: usize,
+    v_start: VReg,
+    def_block: Slice<u32>,
+    def_pos: Slice<u32>,
+) -> VReg
+where use std.mem.alloc_binding
+{
+    var cur = v_start;
+    for _ in 0usize..4usize {
+        break while cur.index() >= def_block.len() or def_block[cur.index()].* != bi.as(u32);
+        let p = def_pos[cur.index()].*.as(usize);
+        let row? = func.inst_row(func.block_insts[range_start + p].*) else { break; }
+        break while row.opcode != X86MachOp.mov_rr64.code()
+            or row.operands.len_usize() != 2usize
+            or row.mem_chain != 0u16
+            or row.flags.has_side_effect;
+        let src = func.operands[row.operands.start_usize() + 1usize].*;
+        break while not src.is_use() or src.reg_class != .gpr64;
+        let next? = src.as_vreg() else { break; }
+        cur = next;
+    }
+    cur
+}
+
 fn has_tied_use_between(
     func: *MachFunc<.A = A, .allocator = alloc>,
     range_start: usize,
@@ -1454,8 +1481,35 @@ where use std.mem.alloc_binding
                                 for swap in 0u32..2u32 {
                                     break while fused;
                                     continue while swap == 1u32 and op_hi != .add_rr64;
-                                    let mid_v = if swap == 0u32 { lv } else { rv }
+                                    let raw_mid_v = if swap == 0u32 { lv } else { rv }
                                     let carry_v = if swap == 0u32 { rv } else { lv }
+                                    -- Peel optional single-use `mov_rr64` copy emitted by `isel_arith` before `tied_use`.
+                                    var mid_v = raw_mid_v;
+                                    var mid_copy_pos: ?usize = null;
+                                    if
+                                        mid_v.index() < n_vregs
+                                            and use_counts.get(mid_v.index()).unwrap() == 1u32
+                                            and def_block.get(mid_v.index()).unwrap() == bi.as(u32)
+                                    {
+                                        let cp = def_pos.get(mid_v.index()).unwrap().as(usize);
+                                        if cp < pos {
+                                            let crow = func.inst_row(func.block_insts[rstart + cp].*).unwrap();
+                                            if
+                                                crow.opcode == X86MachOp.mov_rr64.code()
+                                                    and crow.operands.len_usize() == 2usize
+                                                    and crow.mem_chain == 0u16
+                                                    and not crow.flags.has_side_effect
+                                            {
+                                                let csrc = func.operands[crow.operands.start_usize() + 1usize].*;
+                                                if csrc.is_use() and csrc.reg_class == .gpr64 {
+                                                    if csrc.as_vreg() is next_v? do {
+                                                        mid_copy_pos = cp;
+                                                        mid_v = next_v;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     continue while mid_v.index() >= n_vregs
                                         or use_counts.get(mid_v.index()).unwrap() != 1u32
                                         or def_block.get(mid_v.index()).unwrap() != bi.as(u32);
@@ -1520,6 +1574,8 @@ where use std.mem.alloc_binding
                                                 }
                                             }
                                             if cm.carry_single_use and not other_flag_user {
+                                                let cx = peel_block_copy(func, bi, rstart, cm.cmp_x, def_block.as_slice(), def_pos.as_slice());
+                                                let cy = peel_block_copy(func, bi, rstart, cm.cmp_y, def_block.as_slice(), def_pos.as_slice());
                                                 var lp = cm.cmp_pos;
                                                 while lp > 0usize {
                                                     lp -= 1usize;
@@ -1532,12 +1588,21 @@ where use std.mem.alloc_binding
                                                         let l1 = func.operands[ls + 1usize].*.as_vreg();
                                                         let l2 = func.operands[ls + 2usize].*.as_vreg();
                                                         if op_hi == .sub_rr64 and lr.opcode == X86MachOp.sub_rr64.code() {
-                                                            if l1 == cm.cmp_x and l2 == cm.cmp_y {
-                                                                elide_cmp = true;
+                                                            if l1 is v1? and l2 is v2? do {
+                                                                let p1 = peel_block_copy(func, bi, rstart, v1, def_block.as_slice(), def_pos.as_slice());
+                                                                let p2 = peel_block_copy(func, bi, rstart, v2, def_block.as_slice(), def_pos.as_slice());
+                                                                if p1 == cx and p2 == cy {
+                                                                    elide_cmp = true;
+                                                                }
                                                             }
                                                         } else if op_hi == .add_rr64 and lr.opcode == X86MachOp.add_rr64.code() {
-                                                            if l0 == cm.cmp_x and (l1 == cm.cmp_y or l2 == cm.cmp_y) {
-                                                                elide_cmp = true;
+                                                            if l0 is v0? and l1 is v1? and l2 is v2? do {
+                                                                let p0 = peel_block_copy(func, bi, rstart, v0, def_block.as_slice(), def_pos.as_slice());
+                                                                let p1 = peel_block_copy(func, bi, rstart, v1, def_block.as_slice(), def_pos.as_slice());
+                                                                let p2 = peel_block_copy(func, bi, rstart, v2, def_block.as_slice(), def_pos.as_slice());
+                                                                if p0 == cx and (p1 == cy or p2 == cy) {
+                                                                    elide_cmp = true;
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1570,13 +1635,22 @@ where use std.mem.alloc_binding
                                         }
                                         rebuilt.try_push(new_cmp)!;
                                     }
-                                    -- Neutralize `mid_pos` (and `cmp_pos` when `lo_pos` already set CF).
+                                    -- Neutralize `mid_pos`, optional `mid_copy_pos`, and `cmp_pos` when `lo_pos` set CF.
                                     var nop_row = func.inst_row(id_mid).unwrap();
                                     nop_row.opcode = X86MachOp.nop.code();
                                     nop_row.mem_chain = 0u16;
                                     nop_row.flags = MachInstFlags.empty();
                                     nop_row.operands = ExtraSlice.EMPTY;
                                     let _ = func.hot.set(id_mid.index(), nop_row);
+                                    if mid_copy_pos is mcp? do {
+                                        let id_cp = func.block_insts[rstart + mcp].*;
+                                        var cp_nop = func.inst_row(id_cp).unwrap();
+                                        cp_nop.opcode = X86MachOp.nop.code();
+                                        cp_nop.mem_chain = 0u16;
+                                        cp_nop.flags = MachInstFlags.empty();
+                                        cp_nop.operands = ExtraSlice.EMPTY;
+                                        let _ = func.hot.set(id_cp.index(), cp_nop);
+                                    }
                                     if elide_cmp {
                                         let id_cmp = func.block_insts[rstart + cm.cmp_pos].*;
                                         var cnop = func.inst_row(id_cmp).unwrap();
@@ -1598,6 +1672,136 @@ where use std.mem.alloc_binding
                                     func.operands.set(s_hi + 2usize, MachOperand.use_reg(b_hi, RegClass.gpr64));
                                     let _ = func.hot.set(id_hi.index(), row_hi);
                                     fused = true;
+                                }
+                                -- Carry-only propagation (`acc_hi + carry` -> `adc $0, acc_hi`,
+                                -- `acc_hi - borrow` -> `sbb $0, acc_hi`) when `b_hi == 0` was folded away.
+                                if not fused {
+                                    for swap in 0u32..2u32 {
+                                        break while fused;
+                                        continue while swap == 1u32 and op_hi != .add_rr64;
+                                        let other_v = if swap == 0u32 { lv } else { rv }
+                                        let carry_v = if swap == 0u32 { rv } else { lv }
+                                        continue while swap == 1u32
+                                            and (other_v.index() >= n_vregs
+                                                or use_counts.get(other_v.index()).unwrap() != 1u32);
+                                        let cm? = match_carry_setcc(
+                                            func,
+                                            bi,
+                                            rstart,
+                                            carry_v,
+                                            def_block.as_slice(),
+                                            def_pos.as_slice(),
+                                            use_counts.as_slice(),
+                                        ) else {
+                                            continue;
+                                        }
+                                        var flag_pos: ?usize = null;
+                                        var fp = pos;
+                                        while fp > 0usize {
+                                            fp -= 1usize;
+                                            let fr = func.inst_row(func.block_insts[rstart + fp].*).unwrap();
+                                            if fr.flags.defs_flags {
+                                                flag_pos = fp;
+                                                break;
+                                            }
+                                        }
+                                        var need_emit_cmp = true;
+                                        var elide_cmp = false;
+                                        if flag_pos is fpos? do {
+                                            if fpos == cm.cmp_pos and cm.cc_is_b {
+                                                need_emit_cmp = false;
+                                                var other_flag_user = false;
+                                                for up in (cm.cmp_pos + 1usize)..pos {
+                                                    continue while up == cm.set_pos;
+                                                    let ur = func.inst_row(func.block_insts[rstart + up].*).unwrap();
+                                                    if ur.flags.uses_flags {
+                                                        other_flag_user = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if cm.carry_single_use and not other_flag_user {
+                                                    let cx = peel_block_copy(func, bi, rstart, cm.cmp_x, def_block.as_slice(), def_pos.as_slice());
+                                                    let cy = peel_block_copy(func, bi, rstart, cm.cmp_y, def_block.as_slice(), def_pos.as_slice());
+                                                    var lp = cm.cmp_pos;
+                                                    while lp > 0usize {
+                                                        lp -= 1usize;
+                                                        let lr = func.inst_row(func.block_insts[rstart + lp].*).unwrap();
+                                                        continue while not lr.flags.defs_flags;
+                                                        if lr.operands.len_usize() == 3usize and lr.mem_chain == 0u16 {
+                                                            let ls = lr.operands.start_usize();
+                                                            let l0 = func.operands[ls].*.as_vreg();
+                                                            let l1 = func.operands[ls + 1usize].*.as_vreg();
+                                                            let l2 = func.operands[ls + 2usize].*.as_vreg();
+                                                            if op_hi == .sub_rr64 and lr.opcode == X86MachOp.sub_rr64.code() {
+                                                                if l1 is v1? and l2 is v2? do {
+                                                                    let p1 = peel_block_copy(func, bi, rstart, v1, def_block.as_slice(), def_pos.as_slice());
+                                                                    let p2 = peel_block_copy(func, bi, rstart, v2, def_block.as_slice(), def_pos.as_slice());
+                                                                    if p1 == cx and p2 == cy {
+                                                                        elide_cmp = true;
+                                                                    }
+                                                                }
+                                                            } else if op_hi == .add_rr64 and lr.opcode == X86MachOp.add_rr64.code() {
+                                                                if l0 is v0? and l1 is v1? and l2 is v2? do {
+                                                                    let p0 = peel_block_copy(func, bi, rstart, v0, def_block.as_slice(), def_pos.as_slice());
+                                                                    let p1 = peel_block_copy(func, bi, rstart, v1, def_block.as_slice(), def_pos.as_slice());
+                                                                    let p2 = peel_block_copy(func, bi, rstart, v2, def_block.as_slice(), def_pos.as_slice());
+                                                                    if p0 == cx and (p1 == cy or p2 == cy) {
+                                                                        elide_cmp = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if need_emit_cmp {
+                                            continue while not cm.carry_single_use
+                                                or has_tied_use_between(func, rstart, cm.cmp_pos, pos, cm.cmp_x)
+                                                or has_tied_use_between(func, rstart, cm.cmp_pos, pos, cm.cmp_y);
+                                            var cflags = MachInstFlags.empty();
+                                            cflags.defs_flags = true;
+                                            let new_cmp = func
+                                                .try_push_inst(
+                                                    X86MachOp.cmp_rr64.code(),
+                                                    [
+                                                        MachOperand.use_reg(cm.cmp_x, RegClass.gpr64),
+                                                        MachOperand.use_reg(cm.cmp_y, RegClass.gpr64),
+                                                    ].as_slice(),
+                                                    .flags = cflags,
+                                                )! {
+                                                _ => continue,
+                                            }
+                                            if not block_rebuilt {
+                                                for prev_p in 0usize..pos {
+                                                    rebuilt.try_push(func.block_insts[rstart + prev_p].*)!;
+                                                }
+                                                block_rebuilt = true;
+                                            }
+                                            rebuilt.try_push(new_cmp)!;
+                                        }
+                                        if elide_cmp {
+                                            let id_cmp = func.block_insts[rstart + cm.cmp_pos].*;
+                                            var cnop = func.inst_row(id_cmp).unwrap();
+                                            cnop.opcode = X86MachOp.nop.code();
+                                            cnop.mem_chain = 0u16;
+                                            cnop.flags = MachInstFlags.empty();
+                                            cnop.operands = ExtraSlice.EMPTY;
+                                            let _ = func.hot.set(id_cmp.index(), cnop);
+                                        }
+                                        row_hi.opcode = if op_hi == .add_rr64 {
+                                            X86MachOp.adc_ri32.code()
+                                        } else {
+                                            X86MachOp.sbb_ri32.code()
+                                        }
+                                        row_hi.flags.uses_flags = true;
+                                        row_hi.flags.defs_flags = true;
+                                        func.operands.set(s_hi + 1usize, MachOperand.tied_use(other_v, RegClass.gpr64, 0u8));
+                                        func.operands.set(s_hi + 2usize, MachOperand.imm_i32(0i32));
+                                        let _ = func.hot.set(id_hi.index(), row_hi);
+                                        fused = true;
+                                    }
                                 }
                             }
                         }

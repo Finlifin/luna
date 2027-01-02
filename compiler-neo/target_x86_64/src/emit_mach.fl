@@ -1466,6 +1466,8 @@ impl ReloadState {
             or .sub_rr64
             or .adc_rr64
             or .sbb_rr64
+            or .adc_ri32
+            or .sbb_ri32
             or .imul_rr64
             or .imul_rri32
             or .and_rr64

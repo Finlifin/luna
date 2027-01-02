@@ -992,6 +992,20 @@ where
             code.try_imul_r64(resolve_operand_gpr(func, ops[2usize].*)!)!;
             true
         },
+        .adc_ri32 or .sbb_ri32 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let imm = ops[2usize].*.payload.as(i32);
+            if dst != lhs {
+                code.try_mov_rr64(dst, lhs)!;
+            }
+            if op == .adc_ri32 {
+                code.try_adc_ri32(dst, imm)!;
+            } else {
+                code.try_sbb_ri32(dst, imm)!;
+            }
+            true
+        },
         .adc_rr64 or .sbb_rr64 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
