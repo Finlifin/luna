@@ -1314,8 +1314,9 @@ where
         p_hops += 1usize;
     }
 
-    -- Prepend any hoisted callee `stack_slot`s into `caller_root.nodes` (distinct from `target_region`).
-    if not hoisted_root_nids.is_empty() and target_region != caller_root {
+    -- Prepend any hoisted callee `stack_slot`s into `caller_root.nodes` (including when
+    -- `target_region == caller_root`, since child-region `stack_slot`s hoist to `hoisted_root_nids`).
+    if not hoisted_root_nids.is_empty() {
         if caller.region_row(caller_root) is cr_row? do {
             var next_root = Vec<u32>.new();
             for hi in 0usize..hoisted_root_nids.len() {
@@ -3884,9 +3885,135 @@ fn move_guard_suffix(
     true
 }
 
+pure fn is_widenable_sret_exit(ep: ReturnExitSpec, ret: ReturnExitSpec) -> bool =
+    ep.abi == FLOW_RET_ABI_SRET
+        and ret.abi == FLOW_RET_ABI_SRET
+        and ep.size_bytes > 8u32
+        and ep.size_bytes < ret.size_bytes;
+
+-- Promote a short SRET `early_exit(ep_val, sret_dst, ep_bytes)` (e.g. 32B error payload
+-- in a 152B SRET return) into a full-size `ret_bytes` `stack_slot` initialized by copying
+-- only the `ep_bytes` valid bytes, so the error arm can join with the full-size ok return
+-- without out-of-bounds stack reads.
+fn promote_short_sret_exit_val(
+    pool: *SemanticPool,
+    graph: *FlowGraph,
+    arm_rid: FlowRegionId,
+    stop_nid: FlowNodeId,
+    ep_val: FlowValId,
+    ep_bytes: u32,
+    ret_bytes: u32,
+    mem_st: StateChainId,
+) -> !LoweringErr FlowValId {
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(LoweringErr.InvalidLowering)!;
+    let ty_unit = TypeId.from_term(pool, TermId.ty_unit).ok_or(LoweringErr.InvalidLowering)!;
+    let wide_slot =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: arm_rid,
+                    result_ty: ty_u64,
+                    data: ret_bytes.as(u64),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let wide_v = FlowValId.out_at(wide_slot.raw_u32()).unwrap();
+    let copy_data =
+        graph
+            .encode_packet(
+                [wide_v, ep_val].as_slice(),
+                [mem_st].as_slice(),
+                Slice<TypeId>.empty(),
+                [mem_st].as_slice(),
+                [0u32, ep_bytes].as_slice(),
+            );
+    let copy_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: arm_rid,
+                    result_ty: ty_unit,
+                    data: copy_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    replace_apply_in_region_nodes(
+        graph,
+        arm_rid,
+        stop_nid,
+        [wide_slot.raw_u32(), copy_nid.raw_u32(), stop_nid.raw_u32()].as_slice(),
+    )!;
+    wide_v
+}
+
+-- Redirect a multi-output guard's primary output (`joined`) and any `region_out(joined, k)`
+-- projections to the continuing arm's `results[0..out_count]` before folding the suffix into
+-- the continuing arm.
+fn rewrite_guard_multi_outputs(
+    pool: *SemanticPool,
+    graph: *FlowGraph,
+    guard: FlowNodeId,
+    rest_rid: FlowRegionId,
+    out_count: usize,
+) -> !LoweringErr bool {
+    return true while out_count == 0usize;
+    let crow? = graph.region_row(rest_rid) else { return false; }
+    return false while crow.results.len_usize() != out_count;
+    var res_vals = Vec<FlowValId>.with_capacity(out_count);
+    for k in 0usize..out_count {
+        let rw? = graph.extra_word(crow.results.start_usize() + k) else { return false; }
+        let rv? = FlowValId.new(rw) else { return false; }
+        res_vals.push(rv);
+    }
+    let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
+    if out_count > 1usize {
+        var ro_nodes = Vec<FlowNodeId>.new();
+        var ro_vals = Vec<FlowValId>.new();
+        for ni in 0usize..graph.node_count() {
+            let rnid = FlowNodeId.from_index(ni).unwrap();
+            let rhot? = graph.hot_row(rnid) else { continue; }
+            continue while rhot.flags.is_dead or rhot.op != .region_out or not rhot.flags.is_packet;
+            let rpkt? = graph.decode_packet(rnid) else { continue; }
+            continue while graph.packet_val_in(rpkt, 0usize) != joined;
+            let out_idx = graph.packet_aux(rpkt, 0usize).unwrap_or(0u32).as(usize);
+            return false while out_idx < 1usize or out_idx >= out_count;
+            ro_nodes.push(rnid);
+            ro_vals.push(res_vals.get(out_idx).unwrap());
+        }
+        for ri in 0usize..ro_nodes.len() {
+            let rnid = ro_nodes.get(ri).unwrap();
+            let rval = ro_vals.get(ri).unwrap();
+            rewrite_val_uses(pool, graph, FlowValId.out_at(rnid.raw_u32()).unwrap(), rval)!;
+            var rhot = graph.hot_row(rnid).unwrap();
+            rhot.flags.is_dead = true;
+            graph.try_update_hot_row(rnid, rhot)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
+        }
+    }
+    rewrite_val_uses(pool, graph, joined, res_vals.get(0usize).unwrap())!;
+    true
+}
+
 -- Fold a `gamma_switch` guard with exactly one continuing alternative
 -- (handling both void and value-returning functions, and switches whose
--- continuing arm produced a value consumed by the suffix).
+-- continuing arm produced one or more values consumed by the suffix).
 fn fold_switch_guard(
     pool: *SemanticPool,
     graph: *FlowGraph,
@@ -3904,8 +4031,8 @@ fn fold_switch_guard(
 ) -> !LoweringErr bool {
     var branch = graph.hot_row(guard).unwrap();
     let packet? = graph.decode_packet(guard) else { return false; }
+    let guard_out_count = packet.val_out_tys.len_usize();
     return false while packet.val_in.len() != 1u32
-        or packet.val_out_tys.len_usize() > 1usize
         or not branch.flags.has_state_edge
         or branch.flags.has_dialect_ext;
     let count? = graph.packet_aux(packet, 0usize) else { return false; }
@@ -3918,9 +4045,9 @@ fn fold_switch_guard(
     var arms = Vec<FlowRegionId>.new();
     var stops = Vec<?FlowNodeId>.new();
     var exit_vals = Vec<?FlowValId>.new();
+    var exit_short_bytes = Vec<u32>.new();
     var next: ?FlowRegionId = null;
     var returns = 0usize;
-    let guard_had_result = packet.val_out_tys.len_usize() == 1usize;
 
     let total_arms = count.as(usize) + if def_raw != 0u32 { 1usize } else { 0usize }
     for i in 0usize..total_arms {
@@ -3953,10 +4080,11 @@ fn fold_switch_guard(
             if hot.op == .early_exit {
                 let ep? = graph.decode_packet(node) else { return false; }
                 let ep_spec? = ReturnExitSpec.decode(graph, ep) else { return false; }
+                let widen_sret = sret and is_widenable_sret_exit(ep_spec, ret_spec);
                 return false while not exit_types_compatible(hot.result_ty, exit.result_ty, no_result)
                     or hot.flags.is_volatile
                     or ep.val_in.len_usize() != arity
-                    or not ep_spec.compatible_with(ret_spec);
+                    or (not ep_spec.compatible_with(ret_spec) and not widen_sret);
                 if sret {
                     return false while graph.packet_val_in(ep, 1usize) != graph.packet_val_in(ret, 1usize)
                         or ep.state_in.len_usize() != 1usize
@@ -3969,35 +4097,36 @@ fn fold_switch_guard(
                     and (not ep.state_in.is_empty() or not ep.state_out.is_empty());
                 stops.push(node);
                 exit_vals.push(if no_result { null } else { graph.packet_val_in(ep, 0usize) });
+                exit_short_bytes.push(if widen_sret { ep_spec.size_bytes } else { 0u32 });
                 returns += 1usize;
                 continue;
             }
             if hot.op == .runtime_trap {
                 stops.push(null);
                 exit_vals.push(null);
+                exit_short_bytes.push(0u32);
                 continue;
             }
         }
         return false while next.is_some();
-        return false while (guard_had_result and arm.results.len_usize() != 1usize)
-            or (not guard_had_result and not arm.results.is_empty());
+        return false while arm.results.len_usize() != guard_out_count;
         next = id;
         stops.push(null);
         exit_vals.push(null);
+        exit_short_bytes.push(0u32);
     }
     let continuation? = next else { return false; }
     return false while returns == 0usize;
 
     let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
-    if guard_had_result {
-        let crow = graph.region_row(continuation).unwrap();
-        let cw? = graph.extra_word(crow.results.start_usize()) else { return false; }
-        let cont_val? = FlowValId.new(cw) else { return false; }
-        rewrite_val_uses(pool, graph, joined, cont_val)!;
+    if guard_out_count > 0usize {
+        return false while not (rewrite_guard_multi_outputs(pool, graph, guard, continuation, guard_out_count)!);
     }
     let cur_row = graph.region_row(root).unwrap();
     let tail_opt: ?FlowValId = if no_result {
         null
+    } else if at_root {
+        graph.packet_val_in(ret, 0usize)
     } else {
         let tw? = graph.extra_word(cur_row.results.start_usize()) else { return false; }
         FlowValId.new(tw)
@@ -4052,6 +4181,23 @@ fn fold_switch_guard(
         let id = arms.get(i).unwrap();
         var arm = graph.region_row(id).unwrap();
         if stops.get(i).unwrap() is stop? do {
+            var ev_out = exit_vals.get(i).unwrap();
+            let short_b = exit_short_bytes.get(i).unwrap();
+            if short_b != 0u32 {
+                let mem_st = graph.packet_state_in(ret, 0usize).unwrap();
+                ev_out =
+                    promote_short_sret_exit_val(
+                        pool,
+                        graph,
+                        id,
+                        stop,
+                        ev_out.unwrap(),
+                        short_b,
+                        ret_spec.size_bytes,
+                        mem_st,
+                    )!;
+                arm = graph.region_row(id).unwrap();
+            }
             var early = graph.hot_row(stop).unwrap();
             early.flags.is_dead = true;
             graph.try_update_hot_row(stop, early)! {
@@ -4063,7 +4209,7 @@ fn fold_switch_guard(
                 break while raw == stop.raw_u32();
             }
             if not no_result {
-                let ev = exit_vals.get(i).unwrap().unwrap();
+                let ev = ev_out.unwrap();
                 arm.results = graph.push_extra_words([ev.raw_u32()].as_slice());
             } else {
                 arm.results = ExtraSlice.EMPTY;
@@ -4178,9 +4324,9 @@ fn fold_region_guard(
         }
         continue while branch.op != .gamma_branch;
         let pkt? = graph.decode_packet(guard) else { continue; }
+        let guard_out_count = pkt.val_out_tys.len_usize();
         continue while pkt.val_in.len_usize() != 1usize
             or pkt.aux.len_usize() != 2usize
-            or pkt.val_out_tys.len_usize() > 1usize
             or not branch.flags.has_state_edge;
         let left? = FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()) else { continue; }
         let right? = FlowRegionId.new(graph.packet_aux(pkt, 1usize).unwrap()) else { continue; }
@@ -4222,10 +4368,12 @@ fn fold_region_guard(
             let rep? = graph.decode_packet(rstop) else { continue; }
             let lep_spec? = ReturnExitSpec.decode(graph, lep) else { continue; }
             let rep_spec? = ReturnExitSpec.decode(graph, rep) else { continue; }
+            let widen_l = sret and is_widenable_sret_exit(lep_spec, ret_spec);
+            let widen_r = sret and is_widenable_sret_exit(rep_spec, ret_spec);
             continue while lep.val_in.len_usize() != arity
                 or rep.val_in.len_usize() != arity
-                or not lep_spec.compatible_with(ret_spec)
-                or not rep_spec.compatible_with(ret_spec);
+                or (not lep_spec.compatible_with(ret_spec) and not widen_l)
+                or (not rep_spec.compatible_with(ret_spec) and not widen_r);
             if sret {
                 continue while graph.packet_val_in(lep, 1usize) != graph.packet_val_in(ret, 1usize)
                     or graph.packet_val_in(rep, 1usize) != graph.packet_val_in(ret, 1usize)
@@ -4254,8 +4402,36 @@ fn fold_region_guard(
             }
             let results = [exit.result_ty];
             if not no_result {
-                let lv = graph.packet_val_in(lep, 0usize).unwrap();
-                let rv = graph.packet_val_in(rep, 0usize).unwrap();
+                var lv = graph.packet_val_in(lep, 0usize).unwrap();
+                var rv = graph.packet_val_in(rep, 0usize).unwrap();
+                if widen_l {
+                    let mem_st = graph.packet_state_in(ret, 0usize).unwrap();
+                    lv = promote_short_sret_exit_val(
+                        pool,
+                        graph,
+                        left,
+                        lstop,
+                        lv,
+                        lep_spec.size_bytes,
+                        ret_spec.size_bytes,
+                        mem_st,
+                    )!;
+                    lrow_m = graph.region_row(left).unwrap();
+                }
+                if widen_r {
+                    let mem_st = graph.packet_state_in(ret, 0usize).unwrap();
+                    rv = promote_short_sret_exit_val(
+                        pool,
+                        graph,
+                        right,
+                        rstop,
+                        rv,
+                        rep_spec.size_bytes,
+                        ret_spec.size_bytes,
+                        mem_st,
+                    )!;
+                    rrow_m = graph.region_row(right).unwrap();
+                }
                 lrow_m.results = graph.push_extra_words([lv.raw_u32()].as_slice());
                 rrow_m.results = graph.push_extra_words([rv.raw_u32()].as_slice());
                 branch.result_ty = exit.result_ty;
@@ -4335,9 +4511,7 @@ fn fold_region_guard(
         let next = if le.is_some() { right } else { left }
         var done = graph.region_row(taken).unwrap();
         var rest = graph.region_row(next).unwrap();
-        let guard_had_result = pkt.val_out_tys.len_usize() == 1usize;
-        continue while (guard_had_result and rest.results.len_usize() != 1usize)
-            or (not guard_had_result and not rest.results.is_empty());
+        continue while rest.results.len_usize() != guard_out_count;
         let stop = if le is id? do { id } else { re.unwrap() }
         var early = graph.hot_row(stop).unwrap();
         continue while early.flags.is_dead
@@ -4346,7 +4520,9 @@ fn fold_region_guard(
             or not exit_types_compatible(early.result_ty, exit.result_ty, no_result);
         let ep? = graph.decode_packet(stop) else { continue; }
         let ep_spec? = ReturnExitSpec.decode(graph, ep) else { continue; }
-        continue while ep.val_in.len_usize() != arity or not ep_spec.compatible_with(ret_spec);
+        let widen_sret = sret and is_widenable_sret_exit(ep_spec, ret_spec);
+        continue while ep.val_in.len_usize() != arity
+            or (not ep_spec.compatible_with(ret_spec) and not widen_sret);
         if sret {
             continue while graph.packet_val_in(ep, 1usize) != graph.packet_val_in(ret, 1usize)
                 or ep.state_in.len_usize() != 1usize
@@ -4358,12 +4534,24 @@ fn fold_region_guard(
         continue while no_result and (not ep.state_in.is_empty() or not ep.state_out.is_empty());
         let cond = graph.packet_val_in(pkt, 0usize).unwrap();
         let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
-        let exit_val_opt: ?FlowValId = if no_result { null } else { graph.packet_val_in(ep, 0usize) }
+        var exit_val_opt: ?FlowValId = if no_result { null } else { graph.packet_val_in(ep, 0usize) }
 
-        if guard_had_result {
-            let cw? = graph.extra_word(rest.results.start_usize()) else { continue; }
-            let cont_val? = FlowValId.new(cw) else { continue; }
-            rewrite_val_uses(pool, graph, joined, cont_val)!;
+        if guard_out_count > 0usize {
+            continue while not (rewrite_guard_multi_outputs(pool, graph, guard, next, guard_out_count)!);
+        }
+        if widen_sret {
+            let mem_st = graph.packet_state_in(ret, 0usize).unwrap();
+            exit_val_opt =
+                promote_short_sret_exit_val(
+                    pool,
+                    graph,
+                    taken,
+                    stop,
+                    exit_val_opt.unwrap(),
+                    ep_spec.size_bytes,
+                    ret_spec.size_bytes,
+                    mem_st,
+                )!;
         }
         let cur_row = graph.region_row(root).unwrap();
         done = graph.region_row(taken).unwrap();

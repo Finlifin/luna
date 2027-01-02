@@ -2493,6 +2493,13 @@ where use std.mem.alloc_binding
                 }
             }
             let anchor_pos? = copies_pos_in_region(graph, anchor_nid, anchor_rid) else { continue; }
+            let snap_pos = if opt_load_nid is ln? do {
+                let lpos? = copies_pos_in_region(graph, ln, anchor_rid) else { continue; }
+                continue while lpos >= anchor_pos;
+                lpos
+            } else {
+                anchor_pos
+            };
 
             -- Every remapped use (`ptr_field` / direct read) must be strictly after `anchor_pos`
             -- within `anchor_rid` (so it is dominated by `src_slot` / `root_arg`).
@@ -2589,7 +2596,7 @@ where use std.mem.alloc_binding
                                 src_ok = false;
                                 break;
                             }
-                            if wpos >= anchor_pos {
+                            if wpos >= snap_pos {
                                 src_ok = false;
                                 break;
                             }
@@ -2655,7 +2662,7 @@ where use std.mem.alloc_binding
                 continue while not copies_region_reads_safe(
                     graph,
                     anchor_rid,
-                    anchor_pos + 1usize,
+                    snap_pos + 1usize,
                     read_uses.as_slice(),
                     saw_write.ref,
                     0usize,
