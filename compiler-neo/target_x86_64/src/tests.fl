@@ -21790,3 +21790,151 @@ test emit_mach_refuses_mov_add_lea_when_reuse_flags_elides_trailing_cmp {
     std.panic.assert(has_add);
     std.panic.assert(not has_lea);
 }
+
+test narrow_bit_rotl_rotr_u8_u16_u32_soundness_isel_and_tpde {
+    -- Regression test for #0651: narrow `u8`/`u16`/`u32` `bit_rotl`/`bit_rotr`
+    -- (both constant and variable shift counts) MUST NOT lower to 64-bit `rol`/`ror`!
+    var pool = SemanticPool.new();
+    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ty_u16 = TypeId.from_term(pool.ref, TermId.ty_u16).unwrap();
+    let ty_u32 = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_sysv();
+    let widths = [(ty_u8, 8u32), (ty_u16, 16u32), (ty_u32, 32u32)];
+    let ops = [FlowIntBinOp.bit_rotl, FlowIntBinOp.bit_rotr];
+    for wi in 0usize..3usize {
+        let (ty, bits) = widths[wi].*;
+        for oi in 0usize..2usize {
+            let op = ops[oi].*;
+            for is_const in 0usize..2usize {
+                var g = FlowGraph.new(key.physical, SymId.empty);
+                let p_x = g.alloc_region_arg_val().unwrap();
+                let p_s = g.alloc_region_arg_val().unwrap();
+                let root_rid =
+                    g
+                        .append_region(
+                            FlowRegionRow {
+                                kind: .fn_region,
+                                purity_bound: PurityTier.p5,
+                                owner_node: null,
+                                parent: null,
+                                args: g.push_extra_words([p_x.raw_u32(), p_s.raw_u32()].as_slice()),
+                                results: ExtraSlice.EMPTY,
+                                state_in: ExtraSlice.EMPTY,
+                                state_out: ExtraSlice.EMPTY,
+                                nodes: ExtraSlice.EMPTY,
+                            },
+                        );
+                g.root_region = root_rid;
+                let cold = FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                }
+                var rhs_val = p_s;
+                var nodes = Vec<u32>.new();
+                if is_const == 1usize {
+                    let n_c =
+                        g
+                            .append_node(
+                                FlowNodeHotRow {
+                                    op: .const_int,
+                                    flags: FlowNodeFlags.PURE_INLINE,
+                                    region: root_rid,
+                                    result_ty: ty,
+                                    data: 3u64,
+                                },
+                                cold,
+                                RuntimeEnvId.empty,
+                            );
+                    rhs_val = FlowValId.out_at(n_c.raw_u32()).unwrap();
+                    nodes.push(n_c.raw_u32());
+                }
+                let n_rot =
+                    g
+                        .append_node(
+                            FlowNodeHotRow {
+                                op: .int_binary,
+                                flags: FlowNodeFlags.PURE_PACKET,
+                                region: root_rid,
+                                result_ty: ty,
+                                data: g
+                                    .encode_packet(
+                                        [p_x, rhs_val].as_slice(),
+                                        Slice<StateChainId>.empty(),
+                                        [ty].as_slice(),
+                                        Slice<StateChainId>.empty(),
+                                        [op.code(), 0u32].as_slice(),
+                                    ),
+                            },
+                            cold,
+                            RuntimeEnvId.empty,
+                        );
+                nodes.push(n_rot.raw_u32());
+                let v_rot = FlowValId.out_at(n_rot.raw_u32()).unwrap();
+                var rrow = g.region_row(root_rid).unwrap();
+                rrow.nodes = g.push_extra_words(nodes.as_slice());
+                rrow.results = g.push_extra_words([v_rot.raw_u32()].as_slice());
+                g.try_update_region_row(root_rid, rrow)! {
+                    _ => std.panic.panic("update narrow rot root failed"),
+                }
+
+                var mfunc = lower_flow_to_mach_x86(
+                    g.ref,
+                    IselConfig { call_conv: CallingConv.sysv64, features: IsaFeatureMask.x86_64_v3() },
+                )! {
+                    _ => std.panic.panic("ISel narrow rot failed"),
+                }
+                var seen_64_rot = false;
+                var seen_32_rot_imm = false;
+                for ii in 0usize..mfunc.inst_count() {
+                    let row = mfunc.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+                    if
+                        row.opcode == X86MachOp.rol_ri8.code()
+                            or row.opcode == X86MachOp.ror_ri8.code()
+                            or row.opcode == X86MachOp.rol_cl64.code()
+                            or row.opcode == X86MachOp.ror_cl64.code()
+                    {
+                        seen_64_rot = true;
+                    }
+                    if
+                        row.opcode == X86MachOp.rol_ri8_w32.code()
+                            or row.opcode == X86MachOp.ror_ri8_w32.code()
+                    {
+                        seen_32_rot_imm = true;
+                    }
+                }
+                std.panic.assert(not seen_64_rot);
+                if bits == 32u32 and is_const == 1usize {
+                    std.panic.assert(seen_32_rot_imm);
+                }
+
+                let _ = allocate_chordal(mfunc.ref, target).unwrap();
+                let _ = materialize_spills_and_remats(mfunc.ref, target).unwrap();
+                verify_allocation(mfunc.ref, target).unwrap();
+                let out = emit_mach_func_x86(
+                    mfunc.ref,
+                    EmitMachConfig {
+                        key: key,
+                        hydrate_group: HydrateGroupId.primary,
+                        target: target,
+                        features: IsaFeatureMask.x86_64_v3(),
+                    },
+                ).unwrap();
+                std.panic.assert(out.code_bytes >= 4usize);
+
+                let tpde = compile_flow_tpde(
+                    g.ref,
+                    TpdeConfig {
+                        key: key,
+                        hydrate_group: HydrateGroupId.primary,
+                        call_conv: CallingConv.sysv64,
+                        features: IsaFeatureMask.x86_64_v3(),
+                    },
+                ).unwrap();
+                std.panic.assert(tpde.code_bytes >= 4usize);
+            }
+        }
+    }
+}

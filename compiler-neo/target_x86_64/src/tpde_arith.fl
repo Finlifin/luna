@@ -566,6 +566,7 @@ where use std.mem.alloc_binding
         lhs_v: FlowValId,
         sh: u8,
         out_slot: usize,
+        .result_bits: u32 = 64u32,
     ) -> ![AllocErr, X86CodegenErr] void {
         let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
         let dst_reg = self.try_acquire_reg() match {
@@ -582,13 +583,59 @@ where use std.mem.alloc_binding
             self.release_use(l_guard);
             return error e;
         }
-        let sh6 = sh'bitvec[0..6];
-        let r_sh = bin_op match {
-            .bit_shl => self.code.try_shl_ri8(dst_reg, sh6),
-            .bit_shr => self.code.try_shr_ri8(dst_reg, sh6),
-            .bit_sar => self.code.try_sar_ri8(dst_reg, sh6),
-            .bit_rotl => self.code.try_rol_ri8(dst_reg, sh6),
-            _ => self.code.try_ror_ri8(dst_reg, sh6),
+        let r_sh = if (bin_op == .bit_rotl or bin_op == .bit_rotr) and result_bits < 64u32 {
+            let s = sh.as(u32) % result_bits;
+            if result_bits == 32u32 {
+                if s == 0u32 {
+                    self.code.try_mov_rr32(dst_reg, dst_reg)
+                } else {
+                    let s5 = s'bitvec[0..5];
+                    if bin_op == .bit_rotl {
+                        self.code.try_rol_ri8_w32(dst_reg, s5)
+                    } else {
+                        self.code.try_ror_ri8_w32(dst_reg, s5)
+                    }
+                }
+            } else {
+                let rz = if result_bits == 8u32 {
+                    self.code.try_movzx_r64_r8(dst_reg, dst_reg)
+                } else {
+                    self.code.try_movzx_r64_r16(dst_reg, dst_reg)
+                }
+                if rz is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                if s == 0u32 {
+                    rz
+                } else {
+                    let lsh = if bin_op == .bit_rotl { s } else { result_bits - s }
+                    let rsh = result_bits - lsh;
+                    let r1 = self.code.try_mov_rr64(Gpr64.r11, dst_reg);
+                    if r1 is error e do { self.regs.unlock_reg(d_guard); self.release_use(l_guard); return error e; }
+                    let r2 = self.code.try_shl_ri8(dst_reg, lsh'bitvec[0..6]);
+                    if r2 is error e do { self.regs.unlock_reg(d_guard); self.release_use(l_guard); return error e; }
+                    let r3 = self.code.try_shr_ri8(Gpr64.r11, rsh'bitvec[0..6]);
+                    if r3 is error e do { self.regs.unlock_reg(d_guard); self.release_use(l_guard); return error e; }
+                    let r4 = self.code.try_or_rr64(dst_reg, Gpr64.r11);
+                    if r4 is error e do { self.regs.unlock_reg(d_guard); self.release_use(l_guard); return error e; }
+                    if result_bits == 8u32 {
+                        self.code.try_movzx_r64_r8(dst_reg, dst_reg)
+                    } else {
+                        self.code.try_movzx_r64_r16(dst_reg, dst_reg)
+                    }
+                }
+            }
+        } else {
+            let sh6 = sh'bitvec[0..6];
+            bin_op match {
+                .bit_shl => self.code.try_shl_ri8(dst_reg, sh6),
+                .bit_shr => self.code.try_shr_ri8(dst_reg, sh6),
+                .bit_sar => self.code.try_sar_ri8(dst_reg, sh6),
+                .bit_rotl => self.code.try_rol_ri8(dst_reg, sh6),
+                _ => self.code.try_ror_ri8(dst_reg, sh6),
+            }
         }
         self.regs.unlock_reg(d_guard);
         self.release_use(l_guard);
@@ -797,7 +844,8 @@ where use std.mem.alloc_binding
                 },
                 .bit_shl or .bit_shr or .bit_sar or .bit_rotl or .bit_rotr => {
                     if imm >= 0i32 and imm < 64i32 {
-                        self.try_emit_int_binary_imm_shift(bin_op, lhs_v, imm.as(u8), out_slot)!;
+                        let sh_bits = graph.result_ty_of(nid).and_then(|t| scalar_int_bit_width(t)).unwrap_or(64u32);
+                        self.try_emit_int_binary_imm_shift(bin_op, lhs_v, imm.as(u8), out_slot, .result_bits = sh_bits)!;
                         return;
                     }
                 },
@@ -833,7 +881,52 @@ where use std.mem.alloc_binding
 
         bin_op match {
             .bit_shl or .bit_shr or .bit_sar or .bit_rotl or .bit_rotr => {
-                if feats.bmi2 and (bin_op == .bit_shl or bin_op == .bit_shr or bin_op == .bit_sar) {
+                let rot_bits = graph.result_ty_of(nid).and_then(|t| scalar_int_bit_width(t)).unwrap_or(64u32);
+                if (bin_op == .bit_rotl or bin_op == .bit_rotr) and rot_bits < 64u32 {
+                    -- Narrow `u8`/`u16`/`u32` variable rotate via `r11`/`r10` (preserving live `rcx`):
+                    -- `s = r & (W-1); inv_s = (-s) & (W-1); ((x << s) | (x >> inv_s)) & mask`.
+                    let save_rcx = r_reg != Gpr64.rcx and dst_reg != Gpr64.rcx;
+                    if save_rcx {
+                        let p1 = self.code.try_push_r(Gpr64.rcx);
+                        if p1 is error e do { self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    }
+                    let mask_c = (rot_bits - 1u32).as(i32);
+                    let r_zx = when {
+                        rot_bits == 8u32 => self.code.try_movzx_r64_r8(Gpr64.r11, l_reg),
+                        rot_bits == 16u32 => self.code.try_movzx_r64_r16(Gpr64.r11, l_reg),
+                        else => self.code.try_mov_rr32(Gpr64.r11, l_reg),
+                    }
+                    if r_zx is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_dup = self.code.try_mov_rr64(Gpr64.r10, Gpr64.r11);
+                    if r_dup is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_rcx = if r_reg != Gpr64.rcx { self.code.try_mov_rr64(Gpr64.rcx, r_reg) } else { r_dup }
+                    if r_rcx is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_m1 = self.code.try_and_ri32(Gpr64.rcx, mask_c);
+                    if r_m1 is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_s1 = if bin_op == .bit_rotl { self.code.try_shl_cl(Gpr64.r11) } else { self.code.try_shr_cl(Gpr64.r11) }
+                    if r_s1 is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_neg = self.code.try_neg_r64(Gpr64.rcx);
+                    if r_neg is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_m2 = self.code.try_and_ri32(Gpr64.rcx, mask_c);
+                    if r_m2 is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_s2 = if bin_op == .bit_rotl { self.code.try_shr_cl(Gpr64.r10) } else { self.code.try_shl_cl(Gpr64.r10) }
+                    if r_s2 is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    let r_or = self.code.try_or_rr64(Gpr64.r11, Gpr64.r10);
+                    if r_or is error e do { if save_rcx { let _ = self.code.try_pop_r(Gpr64.rcx); } self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    if save_rcx {
+                        let p2 = self.code.try_pop_r(Gpr64.rcx);
+                        if p2 is error e do { self.regs.unlock_reg(d_guard); self.release_use(r_guard); self.release_use(l_guard); return error e; }
+                    }
+                    let mv_out = when {
+                        rot_bits == 8u32 => self.code.try_movzx_r64_r8(dst_reg, Gpr64.r11),
+                        rot_bits == 16u32 => self.code.try_movzx_r64_r16(dst_reg, Gpr64.r11),
+                        else => self.code.try_mov_rr32(dst_reg, Gpr64.r11),
+                    }
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    mv_out!;
+                } else if feats.bmi2 and (bin_op == .bit_shl or bin_op == .bit_shr or bin_op == .bit_sar) {
                     let sh_res = bin_op match {
                         .bit_shl => self.code.try_shlx_rrr64(dst_reg, l_reg, r_reg),
                         .bit_shr => self.code.try_shrx_rrr64(dst_reg, l_reg, r_reg),

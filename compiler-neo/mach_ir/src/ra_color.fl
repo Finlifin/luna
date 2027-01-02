@@ -845,7 +845,456 @@ struct CallSave {
     loc: PhysLoc,
 }
 
-derive Clone, Copy for CallSave;
+derive Clone, Copy, Eq for CallSave;
+
+-- Second-chance post-eviction recoloring:
+-- Dominator-preorder chordal coloring can spill a hot VReg in an early block
+-- because all registers are occupied by long-lived outer values, and then later
+-- evict (or loop-split) one of those outer values, leaving its physical register
+-- completely unoccupied across the earlier block. Re-attempt coloring spilled
+-- VRegs in descending spill-weight order into any physical register that is
+-- strictly free throughout their entire live range (respecting all clobber,
+-- call-forbidden, fixed, early-def, sibling-def, and loop-split constraints).
+fn recolor_spilled_vregs_post_eviction(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    live: *LivenessInfo,
+    loop_map: *NaturalLoopMap,
+    tied_next: Slice<?VReg>,
+    loop_splits: *Vec<LoopSplit>,
+    vreg_forbidden: *Vec<Array<u32, 4usize>>,
+    constraints: *Vec<VRegConstraint>,
+    vreg_weights: *Vec<u64>,
+    vreg_affinity: *Vec<?VReg>,
+    fixed_hints: Slice<?PReg>,
+    peer_avoid: *EdgePeerAvoid,
+    spilled: *Vec<bool>,
+    last_use: *Vec<i32>,
+    last_use_touched: *Vec<usize>,
+) -> u32
+where
+    use std.mem.alloc_binding,
+    outcomes
+        func.mutate_outcomes(alloc)
+            and modify(live, spilled, last_use, last_use_touched)
+            and read(
+                loop_map,
+                tied_next,
+                loop_splits,
+                vreg_forbidden,
+                constraints,
+                vreg_weights,
+                vreg_affinity,
+                fixed_hints,
+                peer_avoid,
+            )
+            and kill(
+                spilled.sub_view(0usize, spilled.length()),
+                last_use.sub_view(0usize, last_use.length()),
+                last_use_touched.storage_view(),
+            ),
+{
+    let vc = func.vreg_count();
+    let nb = func.block_count();
+    var is_tied = Vec<bool>.with_capacity(vc);
+    var def_block = Vec<usize>.with_capacity(vc);
+    for _ in 0usize..vc {
+        is_tied.push(false);
+        def_block.push(usize.MAX);
+    }
+    for bi in 0usize..nb {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let params = func.block_param_slice(bid);
+        for pi in 0usize..params.len() {
+            def_block.set(params[pi].*.index(), bi);
+        }
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.is_def() {
+                    if op.as_vreg() is dv? do {
+                        def_block.set(dv.index(), bi);
+                    }
+                }
+                if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        is_tied.set(tv.index(), true);
+                    }
+                    let def_idx = op.aux_u8.as(usize);
+                    if def_idx < ops.len() {
+                        if ops[def_idx].*.as_vreg() is tdv? do {
+                            is_tied.set(tdv.index(), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_loop_splits = not loop_splits.is_empty();
+    var cands = Vec<VReg>.new();
+    for vi in 0usize..vc {
+        continue while not spilled.get(vi).unwrap();
+        continue while is_tied.get(vi).unwrap();
+        continue while def_block.get(vi).unwrap() == usize.MAX;
+        -- Skip dead spilled defs (never used): promoting them only risks extra callee saves.
+        continue while live.last_pos_global.get(vi).unwrap() <= live.first_pos_global.get(vi).unwrap();
+        let v = VReg.from_index(vi).unwrap();
+        continue while has_loop_splits and has_any_split_for_vreg(loop_splits, v);
+        let loc? = func.assigned_loc(v) else { continue; }
+        continue while not loc.is_stack();
+        let cls = func.vreg_class(v).unwrap_or(.gpr64);
+        continue while not (cls matches .gpr32 or .gpr64 or .vec128 or .vec256 or .vec512);
+        cands.push(v);
+    }
+    return 0u32 while cands.is_empty();
+
+    -- Sort candidates by descending spill weight (tie-break by lower VReg index).
+    for i in 1usize..cands.len() {
+        let key = cands.get(i).unwrap();
+        let key_w = vreg_weights.get(key.index()).unwrap();
+        var j = i;
+        while j > 0usize {
+            let prev = cands.get(j - 1usize).unwrap();
+            let prev_w = vreg_weights.get(prev.index()).unwrap();
+            if prev_w < key_w or (prev_w == key_w and prev.index() > key.index()) {
+                cands.set(j, prev);
+                j -= 1usize;
+            } else {
+                break;
+            }
+        }
+        cands.set(j, key);
+    }
+
+    let nc = cands.len();
+    var cand_slot = Vec<usize>.with_capacity(vc);
+    for _ in 0usize..vc {
+        cand_slot.push(usize.MAX);
+    }
+    var cand_bank = Vec<usize>.with_capacity(nc);
+    for ci in 0usize..nc {
+        let v = cands.get(ci).unwrap();
+        let cls = func.vreg_class(v).unwrap_or(.gpr64);
+        cand_bank.push(cls.bank_index());
+    }
+
+    var interfere = Vec<u32>.with_capacity(nc);
+    for _ in 0usize..nc {
+        interfere.push(0u32);
+    }
+    var live_cands = Vec<usize>.new();
+    var total_recolored = 0u32;
+
+    for _round in 0usize..6usize {
+        var remaining = 0usize;
+        for ci in 0usize..nc {
+            let v = cands.get(ci).unwrap();
+            if spilled.get(v.index()).unwrap() {
+                cand_slot.set(v.index(), ci);
+                interfere.set(ci, 0u32);
+                remaining += 1usize;
+            } else {
+                cand_slot.set(v.index(), usize.MAX);
+            }
+        }
+        break while remaining == 0usize;
+
+        -- Single linear forward pass across all blocks to compute exact interfering
+        -- physical register bitmasks for every remaining spilled candidate.
+        for bi in 0usize..nb {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            reset_and_fill_block_last_use(func, live, bid, last_use, last_use_touched);
+            let n_insts = func.block_inst_slice(bid).len();
+
+            var reg_used = Array<u32, 4usize>.from_repeat(0u32);
+            live_cands.clear();
+            let live_ins = live.live_in_slice(bi);
+            for li in 0usize..live_ins.len() {
+                let vi = live_ins[li].*.as(usize);
+                continue while last_use.get(vi).unwrap() < 0i32;
+                let v = VReg.from_index(vi).unwrap();
+                continue while has_loop_splits and is_vreg_split_at(loop_splits, loop_map, bi, v);
+                if func.assigned_loc(v) is loc? do {
+                    if loc.as_reg() is p? do {
+                        let bk = p.bank_bits().as(usize);
+                        reg_used[bk].* = builtin.math.bit_or(reg_used[bk].*, 1u32.wrapping_shl(p.hw_index().as(u32)));
+                    }
+                }
+                let cs = cand_slot.get(vi).unwrap();
+                if cs != usize.MAX {
+                    live_cands.push(cs);
+                }
+            }
+
+            -- Block parameters at entry (all simultaneous destinations).
+            var param_regs = Array<u32, 4usize>.from_repeat(0u32);
+            let params = func.block_param_slice(bid);
+            for pi in 0usize..params.len() {
+                let pv = params[pi].*;
+                if func.assigned_loc(pv) is loc? do {
+                    if loc.as_reg() is p? do {
+                        let bk = p.bank_bits().as(usize);
+                        param_regs[bk].* =
+                            builtin.math.bit_or(param_regs[bk].*, 1u32.wrapping_shl(p.hw_index().as(u32)));
+                    }
+                }
+            }
+            for li in 0usize..live_cands.len() {
+                let ci = live_cands.get(li).unwrap();
+                let bk = cand_bank.get(ci).unwrap();
+                let entry_mask = builtin.math.bit_or(reg_used[bk].*, param_regs[bk].*);
+                interfere.set(ci, builtin.math.bit_or(interfere.get(ci).unwrap(), entry_mask));
+            }
+            for pi in 0usize..params.len() {
+                let pv = params[pi].*;
+                let cs = cand_slot.get(pv.index()).unwrap();
+                if cs != usize.MAX {
+                    let bk = cand_bank.get(cs).unwrap();
+                    let mask = builtin.math.bit_or(reg_used[bk].*, param_regs[bk].*);
+                    interfere.set(cs, builtin.math.bit_or(interfere.get(cs).unwrap(), mask));
+                    if last_use.get(pv.index()).unwrap() >= 0i32 {
+                        live_cands.push(cs);
+                    }
+                }
+                if last_use.get(pv.index()).unwrap() >= 0i32 {
+                    if func.assigned_loc(pv) is loc? do {
+                        if loc.as_reg() is p? do {
+                            let bk = p.bank_bits().as(usize);
+                            reg_used[bk].* =
+                                builtin.math.bit_or(reg_used[bk].*, 1u32.wrapping_shl(p.hw_index().as(u32)));
+                        }
+                    }
+                }
+            }
+
+            -- Walk instructions in block order.
+            for ii in 0usize..n_insts {
+                let iid = func.block_inst_slice(bid)[ii].*;
+                let ops = func.inst_operands(iid);
+                let ii_i32 = ii.as(i32);
+
+                var input_mask = Array<u32, 4usize>.from_repeat(0u32);
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    continue while not op.is_use();
+                    if op.as_vreg() is uv? do {
+                        if func.assigned_loc(uv) is uloc? do {
+                            if uloc.as_reg() is up? do {
+                                let bk = up.bank_bits().as(usize);
+                                input_mask[bk].* =
+                                    builtin.math.bit_or(input_mask[bk].*, 1u32.wrapping_shl(up.hw_index().as(u32)));
+                            }
+                        }
+                    }
+                }
+
+                -- Handle early_def_vreg BEFORE expiring dead uses at `ii`.
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    continue while op.role != .early_def_vreg;
+                    if op.as_vreg() is dv? do {
+                        let cs = cand_slot.get(dv.index()).unwrap();
+                        if cs != usize.MAX {
+                            let bk = cand_bank.get(cs).unwrap();
+                            let mask = builtin.math.bit_or(reg_used[bk].*, input_mask[bk].*);
+                            interfere.set(cs, builtin.math.bit_or(interfere.get(cs).unwrap(), mask));
+                        } else if func.assigned_loc(dv) is dloc? do {
+                            if dloc.as_reg() is dp? do {
+                                let dbk = dp.bank_bits().as(usize);
+                                let dbit = 1u32.wrapping_shl(dp.hw_index().as(u32));
+                                for li in 0usize..live_cands.len() {
+                                    let ci = live_cands.get(li).unwrap();
+                                    if cand_bank.get(ci).unwrap() == dbk {
+                                        interfere.set(ci, builtin.math.bit_or(interfere.get(ci).unwrap(), dbit));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                -- Expire uses whose last_use is `ii`.
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    continue while not op.is_use();
+                    if op.as_vreg() is uv? do {
+                        continue while last_use.get(uv.index()).unwrap() != ii_i32;
+                        if func.assigned_loc(uv) is uloc? do {
+                            if uloc.as_reg() is up? do {
+                                let bk = up.bank_bits().as(usize);
+                                let ubit = 1u32.wrapping_shl(up.hw_index().as(u32));
+                                reg_used[bk].* =
+                                    builtin.math.bit_and(reg_used[bk].*, builtin.math.bit_xor(ubit, u32.MAX));
+                            }
+                        }
+                        let cs = cand_slot.get(uv.index()).unwrap();
+                        if cs != usize.MAX {
+                            var ri = 0usize;
+                            while ri < live_cands.len() {
+                                if live_cands.get(ri).unwrap() == cs {
+                                    let _ = live_cands.swap_remove(ri);
+                                } else {
+                                    ri += 1usize;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                -- Collect all physical registers defined/clobbered by `ii`.
+                var def_regs = Array<u32, 4usize>.from_repeat(0u32);
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .fixed_def or op.role == .clobber_preg {
+                        if op.as_fixed_preg() is fp? do {
+                            let fbk = fp.bank_bits().as(usize);
+                            def_regs[fbk].* =
+                                builtin.math.bit_or(def_regs[fbk].*, 1u32.wrapping_shl(fp.hw_index().as(u32)));
+                        }
+                    }
+                    if op.is_def() {
+                        if op.as_vreg() is dv? do {
+                            if func.assigned_loc(dv) is dloc? do {
+                                if dloc.as_reg() is dp? do {
+                                    let dbk = dp.bank_bits().as(usize);
+                                    def_regs[dbk].* =
+                                        builtin
+                                            .math
+                                            .bit_or(def_regs[dbk].*, 1u32.wrapping_shl(dp.hw_index().as(u32)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                -- Every live-through candidate interferes with all defs/clobbers of `ii`.
+                for li in 0usize..live_cands.len() {
+                    let ci = live_cands.get(li).unwrap();
+                    let bk = cand_bank.get(ci).unwrap();
+                    interfere.set(ci, builtin.math.bit_or(interfere.get(ci).unwrap(), def_regs[bk].*));
+                }
+
+                -- Record interference for candidate defs and activate live defs.
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    continue while not op.is_def();
+                    if op.as_vreg() is dv? do {
+                        let cs = cand_slot.get(dv.index()).unwrap();
+                        if cs != usize.MAX {
+                            let bk = cand_bank.get(cs).unwrap();
+                            let mask = builtin.math.bit_or(reg_used[bk].*, def_regs[bk].*);
+                            interfere.set(cs, builtin.math.bit_or(interfere.get(cs).unwrap(), mask));
+                            if last_use.get(dv.index()).unwrap() > ii_i32 {
+                                live_cands.push(cs);
+                            }
+                        } else if last_use.get(dv.index()).unwrap() > ii_i32 {
+                            if func.assigned_loc(dv) is dloc? do {
+                                if dloc.as_reg() is dp? do {
+                                    let dbk = dp.bank_bits().as(usize);
+                                    reg_used[dbk].* =
+                                        builtin
+                                            .math
+                                            .bit_or(reg_used[dbk].*, 1u32.wrapping_shl(dp.hw_index().as(u32)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Greedy recoloring in descending spill-weight order.
+        -- Commit at most one candidate per physical register per round so two candidates
+        -- promoted in the same round can never collide; subsequent rounds recompute exact
+        -- CFG interference so non-interfering candidates can still share a freed register.
+        var round_used_regs = Array<u32, 4usize>.from_repeat(0u32);
+        var round_recolored = 0u32;
+        for ci in 0usize..nc {
+            let v = cands.get(ci).unwrap();
+            continue while not spilled.get(v.index()).unwrap();
+            let cls = func.vreg_class(v).unwrap_or(.gpr64);
+            let bk = cls.bank_index();
+            let bi = def_block.get(v.index()).unwrap();
+            var split_forbid =
+                loop_split_forbid_mask(loop_splits, loop_map, func, live, tied_next, bi, v, bk);
+            if has_loop_splits {
+                -- Also forbid any active LoopSplit's register if `v` is defined outside that
+                -- loop and live-in to its header (would be clobbered by the exit restore).
+                for si in 0usize..loop_splits.len() {
+                    let sp = loop_splits.get(si).unwrap();
+                    continue while sp.preg.bank_bits().as(usize) != bk;
+                    continue while func.assigned_loc(sp.vreg).unwrap() != PhysLoc.from_reg(sp.preg);
+                    continue while loop_map.contains(sp.loop_idx, bi);
+                    let lp = loop_map.loops.get(sp.loop_idx.index()).unwrap();
+                    if live.is_live_in(lp.header, v.index()) {
+                        split_forbid =
+                            builtin.math.bit_or(split_forbid, 1u32.wrapping_shl(sp.preg.hw_index().as(u32)));
+                    }
+                }
+            }
+            let forbid =
+                builtin
+                    .math
+                    .bit_or(
+                        builtin
+                            .math
+                            .bit_or(vreg_forbidden.get(v.index()).unwrap()[bk].*, interfere.get(ci).unwrap()),
+                        builtin.math.bit_or(split_forbid, round_used_regs[bk].*),
+                    );
+            let alloc_mask = target.allocable_mask_for_class(cls);
+            var chosen: ?PReg = null;
+            if constraints.get(v.index()).unwrap().fixed is fr? do {
+                if fr.bank_bits().as(usize) == bk {
+                    let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
+                    if
+                        builtin.math.bit_and(alloc_mask, fbit) != 0u32
+                            and builtin.math.bit_and(forbid, fbit) == 0u32
+                    {
+                        chosen = fr;
+                    }
+                }
+            } else {
+                let aff_pref =
+                    resolve_affinity_preg_with_hints(
+                        func,
+                        vreg_affinity,
+                        fixed_hints,
+                        v,
+                        bk,
+                        .forbid_mask = forbid,
+                    );
+                let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity, v, bk);
+                let pref_mask =
+                    if cls == .vec512 and target.has_avx512_zmm32() { 0xFFFF_0000u32 } else { 0u32 }
+                chosen =
+                    pick_free_preg_with_avoid(
+                        bk,
+                        alloc_mask,
+                        forbid,
+                        aff_pref,
+                        null,
+                        dv_avoid,
+                        .caller_saved_mask = target.caller_saved_mask(bk),
+                        .prefer_mask = pref_mask,
+                    );
+            }
+            if chosen is pr? do {
+                func.vreg_assigned.set(v.index(), PhysLoc.from_reg(pr));
+                spilled.set(v.index(), false);
+                round_used_regs[bk].* =
+                    builtin.math.bit_or(round_used_regs[bk].*, 1u32.wrapping_shl(pr.hw_index().as(u32)));
+                round_recolored += 1u32;
+                total_recolored += 1u32;
+            }
+        }
+        break while round_recolored == 0u32;
+    }
+
+    total_recolored
+}
 
 -- Shared Chordal RA implementation reusing a precomputed `LivenessInfo` (used by both
 -- `allocate_chordal` and `allocate_hybrid_3tier` to avoid redundant liveness passes).
@@ -909,6 +1358,7 @@ where
     var spilled_count = 0u32;
     var remat_count = 0u32;
     var coalesced = 0u32;
+    var any_eviction = false;
 
     -- Reusable per-block buffers hoisted outside the dominator-preorder loop.
     var active_vregs = Vec<VReg>.new();
@@ -1021,6 +1471,7 @@ where
                                 bk,
                             )!;
                         if ev_f.evicted {
+                            any_eviction = true;
                             if ev_f.was_remat {
                                 remat_count += 1u32;
                             } else {
@@ -1103,6 +1554,9 @@ where
                             pv_clobber_forbid,
                         )!;
                     chosen_reg = ev.reg;
+                    if ev.reg.is_some() {
+                        any_eviction = true;
+                    }
                     spilled_count += ev.spilled_delta;
                     remat_count += ev.remat_delta;
                 }
@@ -1447,6 +1901,7 @@ where
                                     bk,
                                 )!;
                             if ev_f.evicted {
+                                any_eviction = true;
                                 if ev_f.was_remat {
                                     remat_count += 1u32;
                                 } else {
@@ -1585,6 +2040,9 @@ where
                                 dv_clobber_forbid,
                             )!;
                         chosen = ev.reg;
+                        if ev.reg.is_some() {
+                            any_eviction = true;
+                        }
                         spilled_count += ev.spilled_delta;
                         remat_count += ev.remat_delta;
                     }
@@ -1627,6 +2085,28 @@ where
                 }
             }
         }
+    }
+
+    if spilled_count > 0u32 and any_eviction {
+        let recovered =
+            recolor_spilled_vregs_post_eviction(
+                func,
+                target,
+                live,
+                loop_map.ref,
+                tied_next.as_slice(),
+                loop_splits.ref,
+                vreg_forbidden.ref,
+                constraints.ref,
+                vreg_weights.ref,
+                vreg_affinity.ref,
+                fixed_hints.as_slice(),
+                peer_avoid.ref,
+                spilled.ref,
+                last_use.ref,
+                last_use_touched.ref,
+            );
+        spilled_count = spilled_count.saturating_sub(recovered);
     }
 
     -- A later high-pressure use may evict the value globally or split it across a loop.

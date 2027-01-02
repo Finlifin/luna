@@ -7070,3 +7070,70 @@ test pre_ra_ddg_propagates_fixed_binding_across_tied_use_chain {
     let _ = ddg;
     std.panic.assert(ddg2.has_edge(0usize, 1usize));
 }
+
+test chordal_post_eviction_recolor_recovers_earlier_spilled_vreg {
+    -- Tight 2-GPR target (`rax`, `rcx`, scratch `r11`/`r10`):
+    -- `v_long1` and `v_long2` are defined at entry and occupy both regs when `v_early`
+    -- is defined (so `v_early` initially spills because `v_long1`/`v_long2` have higher
+    -- weight or cannot be evicted yet). Later, a `fixed_def` on `v_long2`'s register
+    -- (or higher-weight def) evicts `v_long2` retroactively, leaving its register
+    -- completely free across `v_early`'s live range. Post-eviction second-chance
+    -- recoloring MUST promote `v_early` into that freed register and pass verification!
+    let target = RegTargetConfig {
+        gpr_allocable_mask: 0x0003u32, -- rax (0) and rcx (1)
+        gpr_callee_saved_mask: 0x0000u32,
+        gpr_caller_saved_mask: 0x0003u32,
+        vec_allocable_mask: 0x0001u32,
+        vec_callee_saved_mask: 0u32,
+        vec_caller_saved_mask: 0x0001u32,
+        gpr_scratch: PReg.gp(11u8),
+        gpr_scratch2: PReg.gp(10u8),
+        vec_scratch: PReg.vec_reg(15u8),
+        vec_scratch2: PReg.vec_reg(14u8),
+        issue_width: 4u8,
+        arch: .x86_64,
+    }
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+
+    let v_long1 = f.new_vreg(.gpr64).unwrap();
+    let v_long2 = f.new_vreg(.gpr64).unwrap();
+    let v_early = f.new_vreg(.gpr64).unwrap();
+    let v_t1 = f.new_vreg(.gpr64).unwrap();
+    let v_fixed = f.new_vreg(.gpr64).unwrap();
+    let v_fixed2 = f.new_vreg(.gpr64).unwrap();
+    let v_out = f.new_vreg(.gpr64).unwrap();
+
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- Entry defines v_long1 (rax) and v_long2 (rcx).
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(v_long1, .gpr64)].as_slice()).unwrap();
+    let i1 = f.push_inst(1u16, [MachOperand.def_reg(v_long2, .gpr64)].as_slice()).unwrap();
+    -- v_early defined while both v_long1 and v_long2 are live -> initially spills.
+    let i2 = f.push_inst(1u16, [MachOperand.def_reg(v_early, .gpr64)].as_slice()).unwrap();
+    let i3 = f.push_inst(1u16, [MachOperand.def_reg(v_t1, .gpr64), MachOperand.use_reg(v_early, .gpr64)].as_slice()).unwrap();
+    -- Later: fixed_defs on BOTH rax and rcx force eviction of BOTH v_long1 and v_long2!
+    let i4 = f.push_inst(1u16, [MachOperand.fixed_def_reg(v_fixed, .gpr64, rax), MachOperand.use_reg(v_t1, .gpr64)].as_slice()).unwrap();
+    let i5 = f.push_inst(1u16, [MachOperand.fixed_def_reg(v_fixed2, .gpr64, rcx), MachOperand.use_reg(v_fixed, .gpr64)].as_slice()).unwrap();
+    -- Final uses of v_long1 and v_long2 so they were live across i2..i5.
+    let i6 = f.push_inst(1u16, [MachOperand.def_reg(v_out, .gpr64), MachOperand.use_reg(v_long1, .gpr64), MachOperand.use_reg(v_long2, .gpr64), MachOperand.use_reg(v_fixed2, .gpr64)].as_slice()).unwrap();
+    let i7 = f.push_inst(8u16, [MachOperand.fixed_use_reg(v_out, .gpr64, rax)].as_slice(), .flags = ret_f).unwrap();
+
+    f.set_block_contents(
+        b0,
+        [i0, i1, i2, i3, i4, i5, i6, i7].as_slice(),
+        Slice<VReg>.empty(),
+        Slice<MachBlockId>.empty(),
+        Slice<MachBlockId>.empty(),
+        Slice<VReg>.empty(),
+    ).unwrap();
+
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    -- Both v_long1 and v_long2 were evicted by i4/i5, so their regs were completely free
+    -- across i2..i3 -> post-eviction recoloring MUST recover v_early into a physical register!
+    std.panic.assert(f.assigned_loc(v_early).unwrap().as_reg().is_some());
+}
