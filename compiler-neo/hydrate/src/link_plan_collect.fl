@@ -880,6 +880,7 @@ fn build_gc_graph(
 
 fn run_ipra_stage(
     headers: Slice<*CguProductHeader>,
+    relocations: Slice<Slice<CompactReloc>>,
     symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     run_ipra: bool,
@@ -887,7 +888,7 @@ fn run_ipra_stage(
     abort_sym: ?SymId,
 ) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>>
 where
-    outcomes read(headers, headers'reach, symtab, cgu_import_sym_ids) and heap_effect(),
+    outcomes read(headers, headers'reach, relocations, relocations'reach, symtab, cgu_import_sym_ids) and heap_effect(),
 {
     let cgu_count = headers.len();
     if not run_ipra or cgu_count == 0usize {
@@ -902,6 +903,7 @@ where
         return (0u64, Vec<AppliedIpraPatch>.new());
     }
 
+    let has_relocs = relocations.len() == cgu_count;
     var ipra_in = Vec<IpraFnSummary>.try_with_capacity(cgu_count)!;
     var call_pairs = Vec<Tuple<u32, u32>>.new();
     var all_patches = Vec<PatchPointEntry>.new();
@@ -931,17 +933,41 @@ where
             }
         }
         let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
-        for im_i in 0usize..imp_ids.len() {
-            let gid = imp_ids.get(im_i).unwrap();
-            let slot = symtab.slot_ref(gid).unwrap();
-            if slot.winner_rank() >= RANK_WEAK {
-                if slot.winner_cgu() is wc? do {
-                    let target_h = headers[wc.index()].*;
-                    continue while target_h.key.kind.* == .data_unit;
-                    call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
+        let rows = if has_relocs { relocations[cgu_i].* } else { Slice<CompactReloc>.empty() }
+        let use_exact_ipra_relocs =
+            has_relocs
+                and not rows.is_empty()
+                and (h.section_tocs.len() > 1usize or not h.bb_layout.is_empty());
+        if use_exact_ipra_relocs {
+            for ri in 0usize..rows.len() {
+                let .imported { index } = rows[ri].*.target else { continue; }
+                let im_i = index.as(usize);
+                continue while im_i >= imp_ids.len();
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_rank() >= RANK_WEAK {
+                    if slot.winner_cgu() is wc? do {
+                        let target_h = headers[wc.index()].*;
+                        continue while target_h.key.kind.* == .data_unit;
+                        call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
+                    }
+                } else if slot.is_extern_c_import.* or slot.winner_rank() == RANK_SHARED {
+                    summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
                 }
-            } else if slot.is_extern_c_import.* or slot.winner_rank() == RANK_SHARED {
-                summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
+            }
+        } else {
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_rank() >= RANK_WEAK {
+                    if slot.winner_cgu() is wc? do {
+                        let target_h = headers[wc.index()].*;
+                        continue while target_h.key.kind.* == .data_unit;
+                        call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
+                    }
+                } else if slot.is_extern_c_import.* or slot.winner_rank() == RANK_SHARED {
+                    summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
+                }
             }
         }
         ipra_in.try_push(summary)!;
@@ -1346,7 +1372,15 @@ where
 
     let abort_sym = strings.lookup("flurry_runtime_abort");
     let (ipra_saved_bytes, applied_ipra_patches) =
-        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra, config.arch, abort_sym)!;
+        run_ipra_stage(
+            headers,
+            relocations,
+            reg.symtab.ref,
+            reg.cgu_import_sym_ids.ref,
+            run_ipra,
+            config.arch,
+            abort_sym,
+        )!;
 
     var icf_leaders = Vec<GlobalSecId>.try_with_capacity(total_secs)!;
     var icf_folded_count: usize = 0usize;
