@@ -6981,3 +6981,49 @@ test post_ra_sched_reorders_block_with_edits_and_remaps_positions {
     std.panic.assert_eq(f.edits.get(0usize).unwrap().pos_in_block, 1u32);
     verify_allocation(f.ref, target).unwrap();
 }
+
+test frame_layout_forbids_aliasing_spill_slots_touching_at_same_boundary_pos {
+    -- Regression test for `rollup` (`rehash_to__fl_0`): an edge-arg spill slot
+    -- with `live_end == P` and a `loop_boundary_split` save slot with `live_start == P`
+    -- both execute at the same edge boundary `P` (`mov %rsi, [slotB]; mov [slotA], %rsi`).
+    -- Because `[live_start, live_end]` are inclusive global positions, `frame_layout`
+    -- MUST NOT alias slots touching at `live_end == live_start` (only strictly disjoint `live_end < live_start`).
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    var f = MachFunc.new(SymId.empty);
+    let _ = f.add_block().unwrap();
+    let s_edge_arg = f.add_spill_slot(
+        SpillSlotDesc {
+            size_bytes: 8u32,
+            align_bytes: 8u32,
+            kind: .spill,
+            live_start: 2u32,
+            live_end: 5u32,
+        },
+    ).unwrap();
+    let s_loop_split = f.add_spill_slot(
+        SpillSlotDesc {
+            size_bytes: 8u32,
+            align_bytes: 8u32,
+            kind: .spill,
+            live_start: 5u32,
+            live_end: 10u32,
+        },
+    ).unwrap();
+    let s_strictly_later = f.add_spill_slot(
+        SpillSlotDesc {
+            size_bytes: 8u32,
+            align_bytes: 8u32,
+            kind: .spill,
+            live_start: 6u32,
+            live_end: 9u32,
+        },
+    ).unwrap();
+
+    let summary = compute_frame_layout(f.ref, target).unwrap();
+    let off_arg = f.spill_slots[s_edge_arg.index()].rbp_offset.*;
+    let off_split = f.spill_slots[s_loop_split.index()].rbp_offset.*;
+    let off_later = f.spill_slots[s_strictly_later.index()].rbp_offset.*;
+    std.panic.assert(off_arg != off_split);
+    std.panic.assert_eq(off_arg, off_later);
+    std.panic.assert_eq(summary.reused_spill_slots, 1u32);
+}

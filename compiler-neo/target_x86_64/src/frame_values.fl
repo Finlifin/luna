@@ -209,6 +209,51 @@ fn bypass_low_use(
     func.operands.set(operand, src);
 }
 
+fn bypass_shift_count_mask(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    current: usize,
+    operand: usize,
+) where use std.mem.alloc_binding {
+    let arg = func.operands[operand].*;
+    return while (not arg.is_use() or arg.role == .tied_use_vreg)
+        or arg.reg_class != .gpr64
+        or arg.flags != 0u8;
+    let value? = arg.as_vreg() else { return; }
+    let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return; }
+    return while id.index() >= current or current - id.index() > 12usize;
+    let row = func.inst_row(id).unwrap();
+    return while row.mem_chain != 0u16
+        or row.operands.len_usize() != 3usize
+        or row.flags.has_side_effect;
+    let code? = X86MachOp.from_code(row.opcode) else { return; }
+    return while code != .and_ri32 and code != .and_ri32_w32;
+    let start = row.operands.start_usize();
+    return while func.operands[start].* != MachOperand.def_reg(value, .gpr64);
+    let imm_op = func.operands[start + 2usize].*;
+    return while imm_op.role != .imm32 or builtin.math.bit_and(imm_op.payload, 0x3Fu32) != 0x3Fu32;
+    var src = func.operands[start + 1usize].*;
+    if src.role == .tied_use_vreg {
+        -- `isel_arith` wraps `tied_use` in a fresh `mov_rr64(cp, orig)` copy; peel it safely.
+        let cp? = src.as_vreg() else { return; }
+        let cp_id? = func.vreg_def_inst.get(cp.index()).unwrap() else { return; }
+        return while cp_id.index() >= id.index() or id.index() - cp_id.index() > 4usize;
+        let cp_row = func.inst_row(cp_id).unwrap();
+        return while cp_row.opcode != X86MachOp.mov_rr64.code()
+            or cp_row.operands.len_usize() != 2usize
+            or cp_row.mem_chain != 0u16
+            or cp_row.flags.has_side_effect;
+        let orig = func.operands[cp_row.operands.start_usize() + 1usize].*;
+        return while orig.role != .use_vreg or orig.reg_class != .gpr64 or orig.flags != 0u8;
+        src = orig;
+    } else if src.role != .use_vreg or src.reg_class != .gpr64 or src.flags != 0u8 {
+        return;
+    }
+    let src_v? = src.as_vreg() else { return; }
+    var updated = arg;
+    updated.payload = src_v.raw_u32();
+    func.operands.set(operand, updated);
+}
+
 fn sign_extended32(
     func: *MachFunc<.A = A, .allocator = alloc>,
     src: MachOperand,
@@ -309,6 +354,21 @@ fn fold_redundant_extensions(
                 continue while count < 3usize;
                 bypass_low_use(func, i, base + 1usize, 4u32);
                 bypass_low_use(func, i, base + 2usize, 4u32);
+                continue;
+            }
+            if
+                op
+                    matches .shlx_rrr64
+                    or .shrx_rrr64
+                    or .sarx_rrr64
+                    or .shl_cl64
+                    or .shr_cl64
+                    or .sar_cl64
+                    or .rol_cl64
+                    or .ror_cl64
+            {
+                continue while count != 3usize;
+                bypass_shift_count_mask(func, i, base + 2usize);
                 continue;
             }
             let bytes = op match {

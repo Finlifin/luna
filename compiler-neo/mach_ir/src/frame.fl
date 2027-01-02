@@ -693,13 +693,16 @@ where
         }
 
         -- Check the actual displacement. Hot-slot repacking also consults
-        -- every alias before it can move this owner.
+        -- every alias before it can move this owner. `live_start` and `live_end`
+        -- are inclusive global positions (e.g., an edge-arg spill read and a
+        -- loop-boundary-split save both occur at `preheader.block_end_pos`), so
+        -- slots touching at `c.live_end == desc.live_start` interfere and MUST NOT alias.
         var assigned_off: ?i32 = null;
         if desc.kind == .spill and desc.live_end > desc.live_start {
             for ci in 0usize..spill_colors.len() {
                 let c = spill_colors.get(ci).unwrap();
                 if
-                    c.live_end <= desc.live_start
+                    c.live_end < desc.live_start
                         and c.size_bytes >= sz
                         and c.rbp_offset.as(i64) % al.as(i64) == 0i64
                 {

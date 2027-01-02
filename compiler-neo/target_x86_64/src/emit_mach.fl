@@ -1636,6 +1636,118 @@ fn scalar_merge_destination(
     XmmReg.from_u8(dst.hw_index())
 }
 
+struct LastCmp {
+    valid: bool = false,
+    op: u16 = 0u16,
+    lhs: u8 = 0u8,
+    rhs: u8 = 0u8,
+    imm: u32 = 0u32,
+    has_rhs: bool = false,
+}
+
+derive Clone, Copy for LastCmp;
+
+impl LastCmp {
+    pure fn touches_gpr(self, hw: u8) -> bool =
+        self.valid and (self.lhs == hw or (self.has_rhs and self.rhs == hw));
+
+    fn invalidate_on_edit(*self, src: PhysLoc, dst: PhysLoc) {
+        return while not self.valid.*;
+        if src.is_remat() {
+            -- Remat of `0` may emit `xor r32, r32` (clobbering RFLAGS).
+            self.valid.* = false;
+            return;
+        }
+        if dst.as_reg() is dp? do {
+            if dp.bank_bits() == 0u8 and self.*.touches_gpr(dp.hw_index()) {
+                self.valid.* = false;
+            }
+        }
+    }
+}
+
+fn operand_gpr_hw(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    op: MachOperand,
+) -> ?u8
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
+{
+    if op.as_fixed_preg() is fp? do {
+        return if fp.bank_bits() == 0u8 { fp.hw_index() } else { null };
+    }
+    let v = op.as_vreg()?;
+    let loc = func.assigned_loc(v)?;
+    let p = loc.as_reg()?;
+    if p.bank_bits() == 0u8 { p.hw_index() } else { null }
+}
+
+fn match_int_cmp_state(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    inst_id: MachInstId,
+) -> ?LastCmp
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
+{
+    let row = func.inst_row(inst_id)?;
+    return null while row.mem_chain != 0u16 or row.flags.has_side_effect or row.operands.len_usize() != 2usize;
+    let op = X86MachOp.from_code(row.opcode)?;
+    return null while not op.is_integer_cmp();
+    let ops = func.inst_operands(inst_id);
+    let lhs_hw = operand_gpr_hw(func, ops[0usize].*)?;
+    let is_rr = op matches .cmp_rr8 or .cmp_rr16 or .cmp_rr32 or .cmp_rr64;
+    if is_rr {
+        let rhs_hw = operand_gpr_hw(func, ops[1usize].*)?;
+        return LastCmp {
+            valid: true,
+            op: row.opcode,
+            lhs: lhs_hw,
+            rhs: rhs_hw,
+            imm: 0u32,
+            has_rhs: true,
+        };
+    }
+    return null while ops[1usize].role.* != .imm32;
+    LastCmp {
+        valid: true,
+        op: row.opcode,
+        lhs: lhs_hw,
+        rhs: 0u8,
+        imm: ops[1usize].payload.*,
+        has_rhs: false,
+    }
+}
+
+fn is_dead_remat_def(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    inst_id: MachInstId,
+    index: Slice<usize>,
+    start: usize,
+    end: usize,
+) -> bool
+where use std.mem.alloc_binding as { A = FA, alloc = fa }
+{
+    let row? = func.inst_row(inst_id) else { return false; }
+    return false while row.flags.has_side_effect
+        or row.flags.defs_flags
+        or row.flags.has_mem_read
+        or row.flags.has_mem_write
+        or row.flags.is_call
+        or row.flags.is_terminator;
+    let ops = func.inst_operands(inst_id);
+    return false while ops.is_empty() or not ops[0usize].*.is_def();
+    for oi in 1usize..ops.len() {
+        return false while ops[oi].*.is_def();
+    }
+    let v? = ops[0usize].*.as_vreg() else { return false; }
+    let loc? = func.assigned_loc(v) else { return false; }
+    return false while not loc.is_remat();
+    for i in start..end {
+        if not func.edits.get(index[i].*).unwrap().before_inst {
+            return false;
+        }
+    }
+    true
+}
+
 fn try_emit_block_body(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
@@ -1714,6 +1826,7 @@ where
     }
     var scratch = ScalarScratch {}
     var reloads = ReloadState {}
+    var last_cmp = LastCmp {}
     let meta = func.blocks.get(bi).unwrap();
     let break_merge = use_vex and code.avx512f.* and meta.loop_depth != 0u16 and not meta.is_cold;
     var clear: ?EarlyClear = null;
@@ -1724,6 +1837,9 @@ where
             if ready.pos == pos {
                 -- The complete span was checked for allocator edits.
                 code.try_setcc_r8(ready.cc, ready.dst)!;
+                if last_cmp.touches_gpr(ready.dst.raw_u8()) {
+                    last_cmp.valid = false;
+                }
                 clear = null;
                 scratch = ScalarScratch {}
                 reloads.known = 0u32;
@@ -1736,6 +1852,7 @@ where
                 if cmp.load.from_edit {
                     try_emit_memory_compare(code, cmp)!;
                 }
+                last_cmp.valid = false;
                 scratch = ScalarScratch {}
                 reloads.known = 0u32;
                 continue;
@@ -1773,6 +1890,7 @@ where
                 reloads.edit_source(func, ed)
             }
             continue while src == ed.dst;
+            last_cmp.invalidate_on_edit(src, ed.dst);
             scratch = ScalarScratch {}
             if matched is (hw, pkind, delta, callee_raw_sym)? do {
                 let lbl = map_enc(code.try_alloc_label())!;
@@ -1833,6 +1951,7 @@ where
                         pending_tables,
                         .use_vex = use_vex,
                     )!;
+                    last_cmp.valid = false;
                     continue;
                 }
             }
@@ -1841,6 +1960,7 @@ where
             if pos + 1usize == cmp.position {
                 if not cmp.load.from_edit {
                     try_emit_memory_compare(code, cmp)!;
+                    last_cmp.valid = false;
                     continue;
                 }
             }
@@ -1901,6 +2021,15 @@ where
             )!
         }
         if not handled {
+            if
+                folded_reload.is_none()
+                    and deferred_shift.is_none()
+                    and is_dead_remat_def(func, inst_id, index, start, end)
+            {
+                -- Defining instruction of a `PhysLoc.remat` VReg with no after-edits:
+                -- every use rematerializes the value directly, so emitting into scratch is dead.
+                continue;
+            }
             let preserve_flags = flags_live_after.get(pos).unwrap_or(false);
             if allow_clear and preserve_flags and clear.is_none() {
                 if
@@ -1914,6 +2043,7 @@ where
                     ) is next? do
                 {
                     code.try_xor_rr32(next.dst, next.dst)!;
+                    last_cmp.valid = false;
                     reloads.forget(next.dst.raw_u8());
                     clear = next;
                 }
@@ -1930,9 +2060,11 @@ where
             let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
             if folded_reload is fr? do {
                 try_emit_folded_reload(code, fr)!;
+                last_cmp.valid = false;
                 scratch = ScalarScratch {}
                 reloads.forget(fr.dst.raw_u8());
             } else if deferred_shift is (sop, sreg, total)? do {
+                last_cmp.valid = false;
                 scratch = ScalarScratch {}
                 let cnt = total'bitvec[0..6];
                 if sop == .shr_ri8 {
@@ -1942,10 +2074,78 @@ where
                 }
                 deferred_shift = null;
             } else if tested {
+                last_cmp.valid = false;
                 scratch = ScalarScratch {}
             } else {
-                var fused_shift = false;
-                if not preserve_flags and pos + 1usize < n_inst {
+                var elided_cmp = false;
+                if match_int_cmp_state(func, inst_id) is cur_cmp? do {
+                    if
+                        last_cmp.valid
+                            and last_cmp.op == cur_cmp.op
+                            and last_cmp.lhs == cur_cmp.lhs
+                            and last_cmp.has_rhs == cur_cmp.has_rhs
+                            and ((cur_cmp.has_rhs and last_cmp.rhs == cur_cmp.rhs)
+                                or (not cur_cmp.has_rhs and last_cmp.imm == cur_cmp.imm))
+                    {
+                        elided_cmp = true;
+                    } else {
+                        last_cmp = cur_cmp;
+                    }
+                } else if func.inst_row(inst_id) is cur_row? do {
+                    let cur_op_opt = X86MachOp.from_code(cur_row.opcode);
+                    let preserves_flags = if cur_op_opt is cop_tag? do {
+                        not cur_row.flags.defs_flags
+                            and not cur_row.flags.is_call
+                            and not cur_row.flags.has_side_effect
+                            and not cur_row.flags.is_terminator
+                            and (cop_tag
+                                matches .setcc_r8
+                                or .cmovcc_rr64
+                                or .mov_rr64
+                                or .mov_rr32
+                                or .movzx_r64_r8
+                                or .movzx_r64_r16
+                                or .movsxd_rr
+                                or .mov_rm64
+                                or .mov_rm32
+                                or .movzx_r64_m8
+                                or .movzx_r64_m16
+                                or .mov_mr64
+                                or .mov_mr32
+                                or .mov_mr16
+                                or .mov_mr8
+                                or .lea_disp
+                                or .lea_sib
+                                or .mov_ri64
+                                or .nop)
+                    } else {
+                        false
+                    }
+                    if not preserves_flags {
+                        last_cmp.valid = false;
+                    } else if last_cmp.valid {
+                        let cur_ops = func.inst_operands(inst_id);
+                        for oi in 0usize..cur_ops.len() {
+                            let cop = cur_ops[oi].*;
+                            continue while not cop.is_def() and cop.role != .clobber_preg;
+                            if cop.reg_class == .gpr64 {
+                                if operand_gpr_hw(func, cop) is dg? do {
+                                    if last_cmp.touches_gpr(dg) {
+                                        last_cmp.valid = false;
+                                        break;
+                                    }
+                                } else {
+                                    last_cmp.valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    last_cmp.valid = false;
+                }
+                var fused_shift = elided_cmp;
+                if not fused_shift and not preserve_flags and pos + 1usize < n_inst {
                     var has_after = false;
                     for ei in start..end {
                         if not func.edits.get(index[ei].*).unwrap().before_inst {
@@ -2025,6 +2225,7 @@ where
             }
             reloads.after_inst(func, inst_id);
         } else {
+            last_cmp.valid = false;
             scratch = ScalarScratch {}
             reloads.known = 0u32;
         }
@@ -2047,6 +2248,7 @@ where
                 reloads.edit_source(func, ed)
             }
             continue while src == ed.dst;
+            last_cmp.invalidate_on_edit(src, ed.dst);
             scratch = ScalarScratch {}
             if matched is (hw, pkind, delta, callee_raw_sym)? do {
                 let lbl = map_enc(code.try_alloc_label())!;

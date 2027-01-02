@@ -14,7 +14,7 @@ use emit_mach_inst.try_emit_phys_move;
 use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.{BranchKind, CodeOffset, CodeReloc, LabelEntry, LabelFixup, LabelId, RelocKind}
-use frame_values.try_fuse_carry_borrow_chains;
+use frame_values.{fold_redundant_extensions, try_fuse_carry_borrow_chains}
 use isa.{
     Avx2Cap,
     Avx512BwCap,
@@ -21415,4 +21415,172 @@ test carry_borrow_chain_peels_isel_mov_copies_and_fuses_adc_ri32_zero {
             },
         ).unwrap();
     }
+}
+
+test shift_count_bypasses_redundant_and_63_mask {
+    -- Verify `fold_redundant_extensions` redirects `shrx_rrr64`'s count operand
+    -- past `mov_rr64(cp, n); and_ri32(m, tied_use(cp, 0), 0x3F)` directly to `n`.
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_val = f.new_vreg(.gpr64).unwrap();
+    let v_cnt = f.new_vreg(.gpr64).unwrap();
+    let v_cp = f.new_vreg(.gpr64).unwrap();
+    let v_masked = f.new_vreg(.gpr64).unwrap();
+    let v_out = f.new_vreg(.gpr64).unwrap();
+
+    var cf = MachInstFlags.empty();
+    cf.is_copy = true;
+    var df = MachInstFlags.empty();
+    df.defs_flags = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_cp = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_cp, .gpr64), MachOperand.use_reg(v_cnt, .gpr64)].as_slice(), .flags = cf).unwrap();
+    let i_and = f.push_inst(X86MachOp.and_ri32.code(), [MachOperand.def_reg(v_masked, .gpr64), MachOperand.tied_use(v_cp, .gpr64, 0u8), MachOperand.imm_i32(63i32)].as_slice(), .flags = df).unwrap();
+    let i_shr = f.push_inst(X86MachOp.shrx_rrr64.code(), [MachOperand.def_reg(v_out, .gpr64), MachOperand.use_reg(v_val, .gpr64), MachOperand.use_reg(v_masked, .gpr64)].as_slice()).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_out, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_cp, i_and, i_shr, i_ret].as_slice(), [v_val, v_cnt].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    fold_redundant_extensions(f.ref);
+    let shr_ops = f.inst_operands(i_shr);
+    std.panic.assert_eq(shr_ops[2usize].*.as_vreg(), v_cnt);
+
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test emit_mach_elides_dead_remat_def_and_redundant_cmp {
+    -- Verify:
+    -- 1. A pure `mov_ri32` defining a `PhysLoc.remat` VReg with no after-edits is NOT emitted.
+    -- 2. Two identical `cmp_ri8(rdx, 0x2d)` separated only by `setcc_r8(r8, .e)` emit only ONE `cmp $0x2d, %dl`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_rem = f.new_vreg(.gpr64).unwrap();
+    let v_ch = f.new_vreg(.gpr64).unwrap();
+    let v_eq = f.new_vreg(.gpr64).unwrap();
+    let v_yes = f.new_vreg(.gpr64).unwrap();
+    let v_no = f.new_vreg(.gpr64).unwrap();
+    let v_sel = f.new_vreg(.gpr64).unwrap();
+
+    var rf = MachInstFlags.empty();
+    rf.is_remat = true;
+    var df = MachInstFlags.empty();
+    df.defs_flags = true;
+    var uf = MachInstFlags.empty();
+    uf.uses_flags = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_rem = f.push_inst(X86MachOp.mov_ri32.code(), [MachOperand.fixed_def_reg(v_rem, .gpr64, PReg.gp(11u8).unwrap()), MachOperand.imm_i32(0x38i32)].as_slice(), .flags = rf).unwrap();
+    let i_cmp1 = f.push_inst(X86MachOp.cmp_ri8.code(), [MachOperand.use_reg(v_ch, .gpr64), MachOperand.imm_i32(0x2di32)].as_slice(), .flags = df).unwrap();
+    let i_set = f.push_inst(X86MachOp.setcc_r8.code(), [MachOperand.def_reg(v_eq, .gpr64), MachOperand.imm_i32(CondCode.e.raw_u8().as(i32))].as_slice(), .flags = uf).unwrap();
+    let i_cmp2 = f.push_inst(X86MachOp.cmp_ri8.code(), [MachOperand.use_reg(v_ch, .gpr64), MachOperand.imm_i32(0x2di32)].as_slice(), .flags = df).unwrap();
+    let i_cmov = f.push_inst(
+        X86MachOp.cmovcc_rr64.code(),
+        [
+            MachOperand.def_reg(v_sel, .gpr64),
+            MachOperand.tied_use(v_no, .gpr64, 0u8),
+            MachOperand.use_reg(v_yes, .gpr64),
+            MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+        ].as_slice(),
+        .flags = uf,
+    ).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_sel, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_rem, i_cmp1, i_set, i_cmp2, i_cmov, i_ret].as_slice(), [v_ch, v_yes, v_no].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    f.try_assign_vreg(v_rem, PhysLoc.from_remat(0x38u32).unwrap())! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_ch, PhysLoc.from_reg(PReg.gp(2u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_eq, PhysLoc.from_reg(PReg.gp(8u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_yes, PhysLoc.from_reg(PReg.gp(9u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_no, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_sel, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    var cmp_count = 0usize;
+    var found_dead_r11_mov = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        for k in 0usize..bytes.len() {
+            -- `cmp $0x2d, %dl`: `80 FA 2D`
+            if k + 2usize < bytes.len() and bytes[k].* == 0x80u8 and bytes[k + 1usize].* == 0xFAu8 and bytes[k + 2usize].* == 0x2Du8 {
+                cmp_count += 1usize;
+            }
+            -- `mov $0x38, %r11d`: `41 BB 38 00 00 00`
+            if k + 5usize < bytes.len() and bytes[k].* == 0x41u8 and bytes[k + 1usize].* == 0xBBu8 and bytes[k + 2usize].* == 0x38u8 {
+                found_dead_r11_mov = true;
+            }
+        }
+    }
+    std.panic.assert_eq(cmp_count, 1usize);
+    std.panic.assert(not found_dead_r11_mov);
+}
+
+test emit_mach_last_cmp_invalidates_across_mov_ri32_zero_xor {
+    -- Regression guard: `mov_ri32(dst, 0)` emits `xor r32, r32` (clobbering RFLAGS)
+    -- when `preserve_flags == false`, so `LastCmp` MUST NOT elide an identical `cmp`
+    -- that follows `mov_ri32(dst, 0)`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_ch = f.new_vreg(.gpr64).unwrap();
+    let v_eq = f.new_vreg(.gpr64).unwrap();
+    let v_z = f.new_vreg(.gpr64).unwrap();
+    let v_eq2 = f.new_vreg(.gpr64).unwrap();
+
+    var df = MachInstFlags.empty();
+    df.defs_flags = true;
+    var uf = MachInstFlags.empty();
+    uf.uses_flags = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_cmp1 = f.push_inst(X86MachOp.cmp_ri8.code(), [MachOperand.use_reg(v_ch, .gpr64), MachOperand.imm_i32(0x2di32)].as_slice(), .flags = df).unwrap();
+    let i_set1 = f.push_inst(X86MachOp.setcc_r8.code(), [MachOperand.def_reg(v_eq, .gpr64), MachOperand.imm_i32(CondCode.e.raw_u8().as(i32))].as_slice(), .flags = uf).unwrap();
+    let i_zero = f.push_inst(X86MachOp.mov_ri32.code(), [MachOperand.def_reg(v_z, .gpr64), MachOperand.imm_i32(0i32)].as_slice()).unwrap();
+    let i_cmp2 = f.push_inst(X86MachOp.cmp_ri8.code(), [MachOperand.use_reg(v_ch, .gpr64), MachOperand.imm_i32(0x2di32)].as_slice(), .flags = df).unwrap();
+    let i_set2 = f.push_inst(X86MachOp.setcc_r8.code(), [MachOperand.def_reg(v_eq2, .gpr64), MachOperand.imm_i32(CondCode.e.raw_u8().as(i32))].as_slice(), .flags = uf).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_eq2, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_cmp1, i_set1, i_zero, i_cmp2, i_set2, i_ret].as_slice(), [v_ch].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    f.try_assign_vreg(v_ch, PhysLoc.from_reg(PReg.gp(2u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_eq, PhysLoc.from_reg(PReg.gp(8u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_z, PhysLoc.from_reg(PReg.gp(9u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_eq2, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    var cmp_count = 0usize;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        for k in 0usize..bytes.len() {
+            if k + 2usize < bytes.len() and bytes[k].* == 0x80u8 and bytes[k + 1usize].* == 0xFAu8 and bytes[k + 2usize].* == 0x2Du8 {
+                cmp_count += 1usize;
+            }
+        }
+    }
+    std.panic.assert_eq(cmp_count, 2usize);
 }
