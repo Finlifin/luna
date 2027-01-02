@@ -2406,3 +2406,56 @@ test wave11_relocation_accurate_gc_eliminates_stale_inlined_imports {
     std.panic.assert_eq(out_p2.build_id, out_p3.elf.build_id);
     std.panic.assert_eq(out_p2.bytes.as_slice(), out_p3.elf.bytes.as_slice());
 }
+
+test wave13_deep_call_chain_freq_propagation_reaches_depth_8_without_saturation {
+    var strings = StringPool.new();
+    let empty_relocs = Slice<CompactReloc>.empty();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+    let empty_ipra = IpraFnSummary.empty();
+
+    let code16 = [
+        0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8,
+        0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0xC3u8,
+    ];
+    var code512 = Vec<u8>.with_capacity(512usize);
+    for _ in 0usize..511usize {
+        code512.push(0x90u8);
+    }
+    code512.push(0xC3u8);
+
+    let bb16 = [
+        BbLayoutEntry { section_idx: 0u32, rel_offset: 0u32, byte_len: 16u32, exec_weight: 10u32, flags: 0u16, _pad0: 0u16 },
+    ];
+    let e_hot = [
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(0u32).unwrap(), weight: 64u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+    ];
+    let e_start = [
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(0u32).unwrap(), weight: 64u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(1u32).unwrap(), weight: 1u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+    ];
+
+    -- Depth-8 hot chain: _start -> d1 -> d2 -> d3 -> d4 -> d5 -> d6 -> deep_hot_big (512B)
+    -- vs tiny 16B lukewarm function `tiny_warm` called directly by `_start` with weight 1.
+    let p0 = build_single_sec_cgu(strings.ref, 1800u32, "_start", .text_hot, code16.as_slice(), ["d1", "tiny_warm"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_start.as_slice(), empty_pp, .role = EntryRole.domain_entry(strings.intern("_start").unwrap()));
+    let p1 = build_single_sec_cgu(strings.ref, 1801u32, "d1", .text_hot, code16.as_slice(), ["d2"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_hot.as_slice(), empty_pp);
+    let p2 = build_single_sec_cgu(strings.ref, 1802u32, "d2", .text_hot, code16.as_slice(), ["d3"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_hot.as_slice(), empty_pp);
+    let p3 = build_single_sec_cgu(strings.ref, 1803u32, "d3", .text_hot, code16.as_slice(), ["d4"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_hot.as_slice(), empty_pp);
+    let p4 = build_single_sec_cgu(strings.ref, 1804u32, "d4", .text_hot, code16.as_slice(), ["d5"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_hot.as_slice(), empty_pp);
+    let p5 = build_single_sec_cgu(strings.ref, 1805u32, "d5", .text_hot, code16.as_slice(), ["d6"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_hot.as_slice(), empty_pp);
+    let p6 = build_single_sec_cgu(strings.ref, 1806u32, "d6", .text_hot, code16.as_slice(), ["deep_hot_big"].as_slice(), empty_relocs, empty_ipra, bb16.as_slice(), e_hot.as_slice(), empty_pp);
+    let p7 = build_single_sec_cgu(strings.ref, 1807u32, "deep_hot_big", .text_hot, code512.as_slice(), Slice<str>.empty(), empty_relocs, empty_ipra, empty_bb, empty_edge, empty_pp);
+    let p8 = build_single_sec_cgu(strings.ref, 1808u32, "tiny_warm", .text_hot, code16.as_slice(), Slice<str>.empty(), empty_relocs, empty_ipra, empty_bb, empty_edge, empty_pp);
+
+    let cfg = LinkConfig.default_exec();
+    let hdrs = [p0.header.ref, p1.header.ref, p2.header.ref, p3.header.ref, p4.header.ref, p5.header.ref, p6.header.ref, p7.header.ref, p8.header.ref];
+    let plan = compute_global_link_plan(hdrs.as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("plan failed"),
+    }
+    let va_deep_hot = plan.placed_sections.get(7usize).unwrap().vaddr;
+    let va_tiny_warm = plan.placed_sections.get(8usize).unwrap().vaddr;
+    -- Even though `deep_hot_big` is at depth 7 and 32x larger than `tiny_warm`,
+    -- 16-pass damped propagation places `deep_hot_big` BEFORE `tiny_warm`!
+    std.panic.assert(va_deep_hot < va_tiny_warm);
+}

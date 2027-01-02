@@ -511,47 +511,77 @@ where
         }
     }
 
-    -- Interprocedural static call-frequency propagation (4 top-down relaxation passes
-    -- from entry): a callee called at loop-depth 0 inside a hot caller (e.g.
-    -- `walk -> leave -> materialize`, `hash_entry_slices -> xxh64 -> finalize_tail`)
-    -- inherits its caller's hot frequency, while a rarely-called function with a local
-    -- loop does not hijack the front of `.text`.
-    let max_freq: u64 = 1_000_000u64;
+    -- Interprocedural damped BFI-style static call-frequency propagation (up to 16
+    -- top-down passes from entry, matching real call depths up to 17+ without
+    -- saturating). Dividing by caller out-degree (PageRank / BFI style) prevents
+    -- high-fan-out dispatch functions from inflating lukewarm callees, while loop
+    -- multipliers (1x / 4x / 16x / 64x) let deep hot call chains (`scan`, `walk`,
+    -- `leave`, `expression`, `validate`) retain 100x-10000x higher frequency than
+    -- small lukewarm functions instead of flatlining at a low cap.
+    let max_freq: u64 = 1_000_000_000u64;
+    var out_deg = Vec<u64>.try_with_capacity(n_hot)!;
     var fn_freq = Vec<u64>.try_with_capacity(n_hot)!;
     var next_freq = Vec<u64>.try_with_capacity(n_hot)!;
     for hi in 0usize..n_hot {
-        let init_f = if blocks[hi].*.is_entry { 16u64 } else { 1u64 }
+        let init_f = if blocks[hi].*.is_entry { 64u64 } else { 1u64 }
+        out_deg.try_push(0u64)!;
         fn_freq.try_push(init_f)!;
         next_freq.try_push(init_f)!;
     }
-    for _pass in 0usize..4usize {
+    for ei in 0usize..edges.len() {
+        let u = edges.get(ei).unwrap().from.as(usize);
+        if u < n_hot {
+            out_deg.set(u, out_deg.get(u).unwrap() + 1u64);
+        }
+    }
+    for _pass in 0usize..16usize {
+        var changed = false;
         for hi in 0usize..n_hot {
-            next_freq.set(hi, if blocks[hi].*.is_entry { 16u64 } else { 1u64 });
+            next_freq.set(hi, if blocks[hi].*.is_entry { 64u64 } else { 1u64 });
         }
         for ei in 0usize..edges.len() {
             let e = edges.get(ei).unwrap();
             let u = e.from.as(usize);
             let v = e.to.as(usize);
             continue while u >= n_hot or v >= n_hot;
-            let local_mult = e.weight.min(64u32).max(1u32).as(u64);
-            let contrib = fn_freq.get(u).unwrap().saturating_mul(local_mult).min(max_freq);
+            let loop_mult: u64 = when {
+                e.weight > 64u32 => 64u64,
+                e.weight > 8u32 => 16u64,
+                e.weight > 1u32 => 4u64,
+                else => 1u64,
+            }
+            let deg = out_deg.get(u).unwrap().max(1u64);
+            let base = (fn_freq.get(u).unwrap() / deg).max(1u64);
+            let contrib = base.saturating_mul(loop_mult).min(max_freq);
             let nv = next_freq.get(v).unwrap().saturating_add(contrib).min(max_freq);
             next_freq.set(v, nv);
         }
         for hi in 0usize..n_hot {
-            fn_freq.set(hi, next_freq.get(hi).unwrap());
+            let nf = next_freq.get(hi).unwrap();
+            if nf != fn_freq.get(hi).unwrap() {
+                changed = true;
+                fn_freq.set(hi, nf);
+            }
         }
+        break while not changed;
     }
 
     -- Scale edge weights and block execution weights by propagated interprocedural
     -- frequency so both Ext-TSP merging and cluster density sorting reflect true
-    -- transitive hotness.
+    -- transitive hotness across deep call chains.
     for ei in 0usize..edges.len() {
         var e = edges.get(ei).unwrap();
         let u = e.from.as(usize);
         if u < n_hot {
-            let local_mult = e.weight.min(64u32).max(1u32).as(u64);
-            let prop_w = fn_freq.get(u).unwrap().saturating_mul(local_mult).min(max_freq);
+            let loop_mult: u64 = when {
+                e.weight > 64u32 => 64u64,
+                e.weight > 8u32 => 16u64,
+                e.weight > 1u32 => 4u64,
+                else => 1u64,
+            }
+            let deg = out_deg.get(u).unwrap().max(1u64);
+            let base = (fn_freq.get(u).unwrap() / deg).max(1u64);
+            let prop_w = base.saturating_mul(loop_mult).min(max_freq);
             e.weight = prop_w.max(1u64).as(u32);
             edges.set(ei, e);
         }
