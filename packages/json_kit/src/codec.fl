@@ -982,7 +982,18 @@ where
     }
     var items = vec_with_cap_de<T, A, alloc>(cap)!;
     unsafe {
-        builtin.mem.copy_nonoverlapping(stack, items.as_ptr(), initial);
+        if initial <= 4usize {
+            let dst = items.as_ptr();
+            let step = elem_stride_for(T);
+            var idx = 0usize;
+            while idx < initial {
+                let off = idx.wrapping_mul(step);
+                dst.padding_add(off).write_ptr(stack.padding_add(off).read_ptr());
+                idx = idx.wrapping_add(1usize);
+            }
+        } else {
+            builtin.mem.copy_nonoverlapping(stack, items.as_ptr(), initial);
+        }
         items.set_len(initial);
     }
     var count = initial;
@@ -1156,6 +1167,7 @@ where
     null
 }
 
+^inline_always
 fn try_decode_vec_float_inline(p0: *u8, e: *u8, out: *Vec<T, .A = A, .allocator = alloc>) -> &p0 ?*u8
 where
     T: Type,
@@ -1279,12 +1291,91 @@ fn next_array_element(reader: *JsonRawReader) -> !DeserializeErr bool {
     true
 }
 
+unsafe fn drop_vec_batch_prefix(base: *T, count: usize) where T: Type {
+    var i = count;
+    while i > 0usize {
+        i = i.wrapping_sub(1usize);
+        let slot = base.padding_add(i.wrapping_mul(elem_stride_for(T)));
+        builtin.mem.drop_in_place(slot);
+    }
+}
+
 impl JsonDecode for Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- JsonDecode,
     use std.mem.alloc_binding,
 {
+    fn try_decode_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: Slice<MaybeUninit<Self>>) -> !DeserializeErr ?BatchDecodeStatus
+    where outcomes decode_into_effect(reader, reader.*'reach, slots'reach) and read(slots'reach)
+    {
+        inline if T == f32 or T == f64 {
+            let limit = slots.len();
+            return null while limit == 0usize or budget.depth() >= budget.max_depth();
+            let base_dst = unsafe { slots.as_ptr().cast_ptr(Self) }
+            let elem_stride = elem_stride_for(Self);
+            let e = reader.end_ptr();
+            var p = reader.position();
+            var written: usize = 0usize;
+            if try_decode_vec_float_inline<T, A, alloc>(p, e, base_dst) is next0? do {
+                written = 1usize;
+                p = next0;
+                while
+                    written < limit
+                        and unsafe { e.byte_diff(p) } >= 2usize
+                        and unsafe { p.read_padding(0, u16, .aligned = false) } == 0x5B2Cu16
+                {
+                    let dst = unsafe { base_dst.padding_add(written.wrapping_mul(elem_stride)) }
+                    let next? = try_decode_vec_float_inline<T, A, alloc>(unsafe { p.padding_add(1usize) }, e, dst) else {
+                        break;
+                    }
+                    written = written.wrapping_add(1usize);
+                    p = next;
+                }
+            }
+            return null while written == 0usize;
+            let sep = unsafe { skip_ws_ptr(p, e) }
+            if sep == e {
+                reader.set_position(sep);
+                unsafe {
+                    drop_vec_batch_prefix<Self>(base_dst, written);
+                }
+                return error DeserializeErr.UnexpectedEof;
+            }
+            let sb = unsafe { sep.* }
+            if sb == 93u8 {
+                reader.set_position(unsafe { sep.padding_add(1usize) });
+                return BatchDecodeStatus.completed(written);
+            }
+            if sb != 44u8 {
+                reader.set_position(sep);
+                unsafe {
+                    drop_vec_batch_prefix<Self>(base_dst, written);
+                }
+                return error DeserializeErr.SyntaxError;
+            }
+            let after = unsafe { skip_ws_ptr(sep.padding_add(1usize), e) }
+            if after == e {
+                reader.set_position(after);
+                unsafe {
+                    drop_vec_batch_prefix<Self>(base_dst, written);
+                }
+                return error DeserializeErr.UnexpectedEof;
+            }
+            if unsafe { after.* } == 93u8 {
+                reader.set_position(after);
+                unsafe {
+                    drop_vec_batch_prefix<Self>(base_dst, written);
+                }
+                return error DeserializeErr.SyntaxError;
+            }
+            reader.set_position(after);
+            return BatchDecodeStatus.more_needed(written);
+        } else {
+            null
+        }
+    }
+
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
         reader.expect_lbracket()!;

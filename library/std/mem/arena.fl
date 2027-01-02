@@ -713,6 +713,7 @@ where use mem.allocator.alloc_binding as { A = Backing, alloc = backing }
     }
 
     ^attrs.compilation.cold
+    ^attrs.compilation.inline_never
     fn alloc_cold_raw(*self, size: usize, align: usize) -> !AllocErr usize {
         -- If we were bumping inside a recycled realloc hole and it filled up,
         -- return to the saved main slab first before allocating a new chunk!
