@@ -309,7 +309,7 @@ impl:aggregates FlowLowerer {
             if word_bit_off > 0u32 {
                 let sh = self.emit_const_int(rid, self.ty_u64.*, word_bit_off.as(u64), span);
                 w0 =
-                    self.emit_int_binop(rid, FlowIntBinOp.bit_shr, .wrapping, dst_ty, w0, sh, span, origin);
+                    self.emit_int_binop(rid, FlowIntBinOp.bit_shr, .wrapping, self.ty_u64.*, w0, sh, span, origin);
             }
             if word_bit_off + bit_width > 64u32 {
                 let w1 =
@@ -336,7 +336,7 @@ impl:aggregates FlowLowerer {
                             span,
                             origin,
                         );
-                w0 = self.emit_int_binop(rid, FlowIntBinOp.bit_or, .wrapping, dst_ty, w0, hi, span, origin);
+                w0 = self.emit_int_binop(rid, FlowIntBinOp.bit_or, .wrapping, self.ty_u64.*, w0, hi, span, origin);
             }
             w0
         } else {
@@ -344,7 +344,7 @@ impl:aggregates FlowLowerer {
             if bit_off > 0u32 {
                 let sh = self.emit_const_int(rid, self.ty_u64.*, bit_off.as(u64), span);
                 w0 =
-                    self.emit_int_binop(rid, FlowIntBinOp.bit_shr, .wrapping, dst_ty, w0, sh, span, origin);
+                    self.emit_int_binop(rid, FlowIntBinOp.bit_shr, .wrapping, self.ty_u64.*, w0, sh, span, origin);
             }
             w0
         }

@@ -15,6 +15,63 @@ use ops.{FlowNodeFlags, FlowOpKind, FlowPacket}
 use std.mem.AllocErr;
 use std.prelude.*;
 
+const MAX_AGGREGATE_SLOT_BYTES: u32 = 256u32;
+const MAX_AGGREGATE_SLOT_BYTES_USIZE: usize = 256usize;
+
+struct ByteMask256 {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+derive Clone, Copy, Eq for ByteMask256;
+
+impl ByteMask256 {
+    const ZERO: Self = Self { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+
+    pure fn is_empty(self) -> bool = self.w0 == 0u64 and self.w1 == 0u64 and self.w2 == 0u64 and self.w3 == 0u64;
+
+    pure fn range(off: u32, width: u32) -> Self {
+        return Self.ZERO while width == 0u32 or off >= MAX_AGGREGATE_SLOT_BYTES;
+        let end = off.saturating_add(width).min(MAX_AGGREGATE_SLOT_BYTES);
+        var w0 = 0u64;
+        var w1 = 0u64;
+        var w2 = 0u64;
+        var w3 = 0u64;
+        var b = off;
+        while b < end {
+            let word = b / 64u32;
+            let bit = 1u64.wrapping_shl(b % 64u32);
+            word match {
+                0u32 => w0 = builtin.math.bit_or(w0, bit),
+                1u32 => w1 = builtin.math.bit_or(w1, bit),
+                2u32 => w2 = builtin.math.bit_or(w2, bit),
+                _ => w3 = builtin.math.bit_or(w3, bit),
+            }
+            b += 1u32;
+        }
+        Self { w0: w0, w1: w1, w2: w2, w3: w3 }
+    }
+
+    pure fn full(size: u32) -> Self = Self.range(0u32, size);
+
+    pure fn bit(pos: u32) -> Self = Self.range(pos, 1u32);
+
+    pure fn or_mask(self, other: Self) -> Self = Self {
+        w0: builtin.math.bit_or(self.w0, other.w0),
+        w1: builtin.math.bit_or(self.w1, other.w1),
+        w2: builtin.math.bit_or(self.w2, other.w2),
+        w3: builtin.math.bit_or(self.w3, other.w3),
+    };
+
+    pure fn overlaps(self, other: Self) -> bool =
+        builtin.math.bit_and(self.w0, other.w0) != 0u64
+            or builtin.math.bit_and(self.w1, other.w1) != 0u64
+            or builtin.math.bit_and(self.w2, other.w2) != 0u64
+            or builtin.math.bit_and(self.w3, other.w3) != 0u64;
+}
+
 struct Snapshot {
     slot: FlowNodeId,
     init: FlowNodeId,
@@ -23,7 +80,7 @@ struct Snapshot {
     source: FlowValId,
     chain: StateChainId,
     size: u32,
-    covered: u64,
+    covered: ByteMask256,
     valid: bool,
     initialized: bool,
 }
@@ -267,7 +324,7 @@ struct WideLoad {
     disp: u32,
     size: u32,
     chain: StateChainId,
-    covered: u64,
+    covered: ByteMask256,
     valid: bool,
 }
 
@@ -307,7 +364,7 @@ where use std.mem.alloc_binding
             let pkt? = graph.decode_packet(nid) else { continue; }
             let (disp, size)? = private_access(graph, hot.op, pkt) else { continue; }
             continue while size <= 8u32
-                or size > 64u32
+                or size > MAX_AGGREGATE_SLOT_BYTES
                 or pkt.val_in.len_usize() != 1usize
                 or pkt.val_out_tys.len_usize() != 1usize;
             let addr? = graph.packet_val_in(pkt, 0usize) else { continue; }
@@ -332,7 +389,7 @@ where use std.mem.alloc_binding
                         disp: disp,
                         size: size,
                         chain: chain,
-                        covered: 0u64,
+                        covered: ByteMask256.ZERO,
                         valid: true,
                     },
                 )!;
@@ -350,7 +407,7 @@ where use std.mem.alloc_binding
     let offsets = projection_offsets(graph, owners.ref)!;
 
     var fields = Vec<?FieldRead, .A = A, .allocator = alloc>.new();
-    for _ in 0usize..(64usize * loads.len()) {
+    for _ in 0usize..(MAX_AGGREGATE_SLOT_BYTES_USIZE * loads.len()) {
         fields.try_push(null)!;
     }
     var reads = Vec<FieldRead, .A = A, .allocator = alloc>.new();
@@ -425,12 +482,12 @@ where use std.mem.alloc_binding
                     continue;
                 }
                 let read = FieldRead { owner: i, load: nid, offset: offset, width: width }
-                let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(offset);
-                if builtin.math.bit_and(wl.covered, mask) == 0u64 {
-                    loads[i].covered.* = builtin.math.bit_or(wl.covered, mask);
-                    fields.set(i * 64usize + offset.as(usize), read);
+                let mask = ByteMask256.range(offset, width);
+                if not wl.covered.overlaps(mask) {
+                    loads[i].covered.* = wl.covered.or_mask(mask);
+                    fields.set(i * MAX_AGGREGATE_SLOT_BYTES_USIZE + offset.as(usize), read);
                 } else {
-                    let prev? = fields[i * 64usize + offset.as(usize)].* else {
+                    let prev? = fields[i * MAX_AGGREGATE_SLOT_BYTES_USIZE + offset.as(usize)].* else {
                         loads[i].valid.* = false;
                         continue;
                     }
@@ -446,7 +503,7 @@ where use std.mem.alloc_binding
     var any = false;
     for i in 0usize..loads.len() {
         let wl = loads[i].*;
-        if wl.valid and wl.covered != 0u64 {
+        if wl.valid and not wl.covered.is_empty() {
             any = true;
         } else {
             loads[i].valid.* = false;
@@ -491,7 +548,7 @@ where use std.mem.alloc_binding
             graph.try_update_hot_row(nid, hot)!;
             let states = [wl.chain];
             for off in 0usize..wl.size.as(usize) {
-                let field? = fields[i * 64usize + off].* else { continue; }
+                let field? = fields[i * MAX_AGGREGATE_SLOT_BYTES_USIZE + off].* else { continue; }
                 let ty = graph.result_ty_of(field.load).unwrap();
                 let data =
                     graph
@@ -528,7 +585,7 @@ where use std.mem.alloc_binding
     for ri in 0usize..reads.len() {
         let read = reads[ri].*;
         continue while not loads[read.owner].*.valid;
-        let first = fields[read.owner * 64usize + read.offset.as(usize)].*.unwrap();
+        let first = fields[read.owner * MAX_AGGREGATE_SLOT_BYTES_USIZE + read.offset.as(usize)].*.unwrap();
         let replacement = remap[first.load.index()].*;
         remap.set(read.load.index(), replacement);
         var old = graph.hot_row(read.load).unwrap();
@@ -636,7 +693,7 @@ where use std.mem.alloc_binding
             continue while hot.flags.is_dead or hot.op != .mem_store or hot.flags.is_volatile;
             let pkt? = graph.decode_packet(nid) else { continue; }
             let size = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-            continue while size <= 8u32 or size > 64u32 or graph.packet_aux(pkt, 0usize) != 0u32;
+            continue while size <= 8u32 or size > MAX_AGGREGATE_SLOT_BYTES or graph.packet_aux(pkt, 0usize) != 0u32;
             let target? = graph.packet_val_in(pkt, 0usize) else { continue; }
             let source? = graph.packet_val_in(pkt, 1usize) else { continue; }
             continue while not target.is_node_out()
@@ -664,7 +721,7 @@ where use std.mem.alloc_binding
                         source: source,
                         chain: chain,
                         size: size,
-                        covered: 0u64,
+                        covered: ByteMask256.ZERO,
                         valid: true,
                         initialized: false,
                     },
@@ -685,7 +742,7 @@ where use std.mem.alloc_binding
     -- One entry per possible starting byte keeps duplicate lookup
     -- independent of the number of reads or other arguments.
     var fields = Vec<?FieldRead, .A = A, .allocator = alloc>.new();
-    for _ in 0usize..(64usize * copies.len()) {
+    for _ in 0usize..(MAX_AGGREGATE_SLOT_BYTES_USIZE * copies.len()) {
         fields.try_push(null)!;
     }
     var reads = Vec<FieldRead, .A = A, .allocator = alloc>.new();
@@ -763,12 +820,12 @@ where use std.mem.alloc_binding
                     continue;
                 }
                 let read = FieldRead { owner: i, load: nid, offset: offset, width: width }
-                let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(offset);
-                if builtin.math.bit_and(copy.covered, mask) == 0u64 {
-                    copies[i].covered.* = builtin.math.bit_or(copy.covered, mask);
-                    fields.set(i * 64usize + offset.as(usize), read);
+                let mask = ByteMask256.range(offset, width);
+                if not copy.covered.overlaps(mask) {
+                    copies[i].covered.* = copy.covered.or_mask(mask);
+                    fields.set(i * MAX_AGGREGATE_SLOT_BYTES_USIZE + offset.as(usize), read);
                 } else {
-                    let prev? = fields[i * 64usize + offset.as(usize)].* else {
+                    let prev? = fields[i * MAX_AGGREGATE_SLOT_BYTES_USIZE + offset.as(usize)].* else {
                         copies[i].valid.* = false;
                         continue;
                     }
@@ -789,11 +846,11 @@ where use std.mem.alloc_binding
     var any = false;
     for i in 0usize..copies.len() {
         let copy = copies[i].*;
-        let all = u64.MAX.wrapping_shr(64u32 - copy.size);
+        let all = ByteMask256.full(copy.size);
         let covered_ok = if copy.source.is_region_arg() {
             copy.covered == all
         } else {
-            copy.covered != 0u64
+            not copy.covered.is_empty()
         }
         if copy.valid and copy.initialized and covered_ok {
             any = true;
@@ -851,7 +908,7 @@ where use std.mem.alloc_binding
             graph.try_update_hot_row(nid, hot)!;
             let states = [copy.chain];
             for off in 0usize..copy.size.as(usize) {
-                let field? = fields[i * 64usize + off].* else { continue; }
+                let field? = fields[i * MAX_AGGREGATE_SLOT_BYTES_USIZE + off].* else { continue; }
                 let ty = graph.result_ty_of(field.load).unwrap();
                 let data =
                     graph
@@ -888,7 +945,7 @@ where use std.mem.alloc_binding
     for ri in 0usize..reads.len() {
         let read = reads[ri].*;
         continue while not copies[read.owner].*.valid;
-        let first = fields[read.owner * 64usize + read.offset.as(usize)].*.unwrap();
+        let first = fields[read.owner * MAX_AGGREGATE_SLOT_BYTES_USIZE + read.offset.as(usize)].*.unwrap();
         let replacement = remap[first.load.index()].*;
         remap.set(read.load.index(), replacement);
         var old = graph.hot_row(read.load).unwrap();
@@ -1037,7 +1094,7 @@ where use std.mem.alloc_binding
     return false while dst == src
         or size == 0u32
         or size > obj.size
-        or size > 64u32
+        or size > MAX_AGGREGATE_SLOT_BYTES
         or base > 0x7fffffffu32 - size;
 
     -- Keep a whole-value definition intact for the upcoming SSA scan.
@@ -1052,7 +1109,7 @@ where use std.mem.alloc_binding
 
     var field_stores = Vec<RedirectFieldStore, .A = A, .allocator = alloc>.new();
     var dead_projs = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
-    var covered: u64 = 0u64;
+    var covered: ByteMask256 = ByteMask256.ZERO;
     var accounted_refs: usize = 1usize; -- count `transfer` itself
     var at = pos;
     let window_start = if pos - first > 96usize { pos - 96usize } else { first }
@@ -1103,18 +1160,18 @@ where use std.mem.alloc_binding
         let (disp, width)? = private_access(graph, hot.op, pkt) else { return false; }
         let off? = base_off.checked_add(disp) else { return false; }
         return false while off >= size or width == 0u32 or width > 8u32 or width > size - off;
-        let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(off);
+        let mask = ByteMask256.range(off, width);
 
         -- Reject overlapping writes (including double-writes to the same field).
-        return false while builtin.math.bit_and(covered, mask) != 0u64;
-        covered = builtin.math.bit_or(covered, mask);
+        return false while covered.overlaps(mask);
+        covered = covered.or_mask(mask);
         let val_v = graph.packet_val_in(pkt, 1usize).unwrap();
         field_stores
             .try_push(RedirectFieldStore { store_nid: id, offset: off, width: width, value: val_v })!;
         accounted_refs += 1usize;
     }
 
-    let all_mask = if size == 64u32 { u64.MAX } else { (1u64.wrapping_shl(size)) - 1u64 }
+    let all_mask = ByteMask256.full(size);
     return false while covered != all_mask or accounted_refs != obj.references or field_stores.is_empty();
 
     -- Sort collected stores by ascending byte offset for deterministic emission.

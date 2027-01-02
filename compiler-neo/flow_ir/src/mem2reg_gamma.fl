@@ -107,6 +107,33 @@ where use std.mem.alloc_binding
     (true, picked)
 }
 
+-- 向上追踪 0 或多跳 `ptr_field` / `ptr_elem`（含动态下标），返回 `(底层 stack_slot, 是否超过跳数上限)`
+fn strip_any_ptr_base(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    v: FlowValId,
+) -> Tuple<?FlowNodeId, bool>
+where use std.mem.alloc_binding
+{
+    var cur = v;
+    for _ in 0usize..16usize {
+        return (null, false) while not cur.is_node_out();
+        let nid? = FlowNodeId.from_index(cur.slot_index()) else { return (null, false); }
+        let hot? = graph.hot_row(nid) else { return (null, false); }
+        return (null, false) while hot.flags.is_dead;
+        if hot.op == .stack_slot and not hot.flags.is_packet and not hot.flags.is_volatile {
+            return (nid, false);
+        }
+        if hot.flags.is_packet and (hot.op == .ptr_field or hot.op == .ptr_elem) {
+            let pkt? = graph.decode_packet(nid) else { return (null, false); }
+            let base? = graph.packet_val_in(pkt, 0usize) else { return (null, false); }
+            cur = base;
+            continue;
+        }
+        return (null, false);
+    }
+    (null, true)
+}
+
 -- 向上追踪 0 或多跳纯 `ptr_field` / 常量下标 `ptr_elem` 链，返回 `(根值, 累计字节偏移)`
 fn strip_ptr_field_chain(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -531,7 +558,7 @@ where use std.mem.alloc_binding
         let rhot = graph.hot_row(rnid).unwrap();
         return null while rhot.flags.is_dead or rhot.flags.is_volatile;
         if rhot.op == .stack_slot and not rhot.flags.is_packet and graph.env_of(rnid).unwrap().is_empty() {
-            return null while rhot.data <= 1u64 or rhot.data > 64u64;
+            return null while rhot.data <= 1u64 or rhot.data > 256u64;
             let sz = rhot.data.as(u32);
             return null while base_off >= sz;
             return null while not region_is_ancestor_or_eq(graph, rhot.region, arid);
@@ -666,7 +693,7 @@ where use std.mem.alloc_binding
                         kind: .exiting,
                         base_val: FlowValId.out_at(gamma_nid.raw_u32()).unwrap(),
                         base_off: 0u32,
-                        avail_size: 64u32,
+                        avail_size: 256u32,
                         state_chain: null,
                     },
                 )!;
@@ -682,7 +709,7 @@ where use std.mem.alloc_binding
         return false while rhot.flags.is_dead or rhot.flags.is_volatile;
 
         if rhot.op == .stack_slot and not rhot.flags.is_packet and graph.env_of(rnid).unwrap().is_empty() {
-            return false while rhot.data <= 1u64 or rhot.data > 64u64;
+            return false while rhot.data <= 1u64 or rhot.data > 256u64;
             let sz = rhot.data.as(u32);
             return false while base_off >= sz;
             return false while not region_is_ancestor_or_eq(graph, rhot.region, arid);
@@ -1245,7 +1272,7 @@ where use std.mem.alloc_binding
             let spkt? = graph.decode_packet(store_nid) else { continue; }
             continue while spkt.val_in.len_usize() != 2usize;
             let (disp, width)? = private_access(graph, shot.op, spkt) else { continue; }
-            continue while disp != 0u32 or width <= 8u32 or width > 64u32;
+            continue while disp != 0u32 or width <= 8u32 or width > 256u32;
             let dst_v = graph.packet_val_in(spkt, 0usize).unwrap();
             let src_v = graph.packet_val_in(spkt, 1usize).unwrap();
             continue while not dst_v.is_node_out() or not src_v.is_node_out();
@@ -1744,16 +1771,25 @@ where use std.mem.alloc_binding
                         }
                     }
                 } else {
-                    -- 对未知指针的写操作仅保留已证非逃逸 `stack_slot` 记录
-                    var write_i: usize = 0usize;
-                    for ai in 0usize..active.len() {
-                        let ent = active[ai].*;
-                        if ent.non_escaping {
-                            active.set(write_i, ent);
-                            write_i += 1usize;
+                    -- 对未知偏移/未知指针的写操作：若能追溯到局部 `stack_slot`（如动态 `ptr_elem`），
+                    -- 必须清除该槽位的所有缓存记录（即使该槽位为 `non_escaping`）；否则仅保留已证非逃逸记录。
+                    let (dyn_slot, exhausted) = strip_any_ptr_base(graph, ptr_v);
+                    if exhausted {
+                        active.clear();
+                    } else {
+                        var write_i: usize = 0usize;
+                        for ai in 0usize..active.len() {
+                            let ent = active[ai].*;
+                            if dyn_slot is dsnid? do {
+                                continue while ent.slot == dsnid;
+                            }
+                            if ent.non_escaping {
+                                active.set(write_i, ent);
+                                write_i += 1usize;
+                            }
                         }
+                        active.truncate(write_i);
                     }
-                    active.truncate(write_i);
                 }
                 continue;
             }

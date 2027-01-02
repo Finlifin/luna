@@ -10,6 +10,9 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_pool.{TermId, TypeId}
 use mem2reg_snapshot.{
+    ByteMask256,
+    MAX_AGGREGATE_SLOT_BYTES,
+    MAX_AGGREGATE_SLOT_BYTES_USIZE,
     is_sroa_projection_node,
     is_sroa_projection_op,
     lane_width_matches_ty,
@@ -67,7 +70,7 @@ struct Transfer {
     size: u32,
     store: ?FlowNodeId = null,
     head: ?ProjectionId = null,
-    covered: u64 = 0u64,
+    covered: ByteMask256 = ByteMask256.ZERO,
     valid: bool = true,
 }
 
@@ -123,7 +126,7 @@ where use std.mem.alloc_binding
         let (disp, width)? = private_access(graph, hot.op, pkt) else { continue; }
         continue while disp != 0u32
             or width <= 8u32
-            or width > 64u32
+            or width > MAX_AGGREGATE_SLOT_BYTES
             or pkt.val_in.len_usize() != 1usize
             or pkt.val_out_tys.len_usize() != 1usize;
         let address = graph.packet_val_in(pkt, 0usize).unwrap();
@@ -156,7 +159,7 @@ where use std.mem.alloc_binding
         }
         owners.set(slot, tid);
         owners.set(copies[i].load.*.index(), tid);
-        for _ in 0usize..64usize {
+        for _ in 0usize..MAX_AGGREGATE_SLOT_BYTES_USIZE {
             first.try_push(null)!;
         }
     }
@@ -231,10 +234,10 @@ where use std.mem.alloc_binding
                 continue;
             }
             let pid? = ProjectionId.from_index(fields.len()) else { return error AllocErr.OutOfMemory; }
-            let idx = i * 64usize + off.as(usize);
-            let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(off);
-            if builtin.math.bit_and(copy.covered, mask) == 0u64 {
-                copies[i].covered.* = builtin.math.bit_or(copy.covered, mask);
+            let idx = i * MAX_AGGREGATE_SLOT_BYTES_USIZE + off.as(usize);
+            let mask = ByteMask256.range(off, width);
+            if not copy.covered.overlaps(mask) {
+                copies[i].covered.* = copy.covered.or_mask(mask);
                 first.set(idx, pid);
             } else {
                 let earlier? = first[idx].* else {
@@ -255,7 +258,7 @@ where use std.mem.alloc_binding
     var any = false;
     for i in 0usize..copies.len() {
         let copy = copies[i].*;
-        let all = u64.MAX.wrapping_shr(64u32 - copy.size);
+        let all = ByteMask256.full(copy.size);
         copies[i].valid.* = copy.valid and copy.store.is_some() and copy.covered == all;
         any = any or copies[i].valid.*;
     }
@@ -324,7 +327,7 @@ where use std.mem.alloc_binding
                     chains.as_slice()
                 }
                 for off in 0usize..copy.size.as(usize) {
-                    let pid? = first[i * 64usize + off].* else { continue; }
+                    let pid? = first[i * MAX_AGGREGATE_SLOT_BYTES_USIZE + off].* else { continue; }
                     let field = fields[pid.index()].*;
                     let ty = graph.result_ty_of(field.node).unwrap();
                     let part = [field.offset, field.width];
@@ -1070,7 +1073,7 @@ where use std.mem.alloc_binding
                 or hot.flags.is_packet
                 or hot.flags.is_volatile
                 or hot.data <= 8u64
-                or hot.data > 64u64
+                or hot.data > MAX_AGGREGATE_SLOT_BYTES.as(u64)
                 or not graph.env_of(id).unwrap().is_empty();
             objs.try_push(SlotNode { slot: id, size: hot.data.as(u32) })!;
         }
@@ -1180,7 +1183,7 @@ where use std.mem.alloc_binding
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
             continue while pkt.val_in.len_usize() != 2usize or not pkt.val_out_tys.is_empty();
             let (dst_disp, size)? = private_access(graph, hot.op, pkt) else { continue; }
-            continue while size <= 8u32 or size > 64u32;
+            continue while size <= 8u32 or size > MAX_AGGREGATE_SLOT_BYTES;
             let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
             let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
             let (di, dbase)? = snapshot_base(
@@ -1254,7 +1257,7 @@ where use std.mem.alloc_binding
                 and pkt.val_out_tys.is_empty()
         {
             if private_access(graph, hot.op, pkt) is (dst_disp, size)? do {
-                if size > 8u32 and size <= 64u32 {
+                if size > 8u32 and size <= MAX_AGGREGATE_SLOT_BYTES {
                     let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
                     let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
                     if snapshot_base(owners.as_slice(), offsets.as_slice(), dst_v) is (di, dbase)? do {
@@ -1443,7 +1446,7 @@ where use std.mem.alloc_binding
             continue;
         }
         var count: usize = 0usize;
-        var covered: u64 = 0u64;
+        var covered: ByteMask256 = ByteMask256.ZERO;
         var ok = true;
         var cur = objs[c.dst_obj].first_lane.*;
         while cur is lane_id? do {
@@ -1462,19 +1465,20 @@ where use std.mem.alloc_binding
                     break;
                 }
             } else {
-                let mask = (1u64.wrapping_shl(lane.width) - 1u64).wrapping_shl(rel);
-                covered = builtin.math.bit_or(covered, mask);
+                let mask = ByteMask256.range(rel, lane.width);
+                covered = covered.or_mask(mask);
             }
             count += 1usize;
         }
         if ok and count > 0usize {
             if c.kind != .const_str {
-                let all_mask = u64.MAX.wrapping_shr(64u32 - c.size);
-                let last_bit = 1u64.wrapping_shl(c.size - 1u32);
+                let all_mask = ByteMask256.full(c.size);
+                let first_bit = ByteMask256.bit(0u32);
+                let last_bit = ByteMask256.bit(c.size - 1u32);
                 let full_or_padded =
                     covered == all_mask
-                        or (builtin.math.bit_and(covered, 1u64) != 0u64
-                            and builtin.math.bit_and(covered, last_bit) != 0u64);
+                        or (covered.overlaps(first_bit)
+                            and covered.overlaps(last_bit));
                 if not full_or_padded {
                     ok = false;
                 }
@@ -1716,7 +1720,7 @@ where use std.mem.alloc_binding
             or shot.flags.is_packet
             or shot.flags.is_volatile
             or shot.data <= 8u64
-            or shot.data > 64u64
+            or shot.data > MAX_AGGREGATE_SLOT_BYTES.as(u64)
             or not graph.env_of(slot_nid).unwrap().is_empty();
         continue while shot.region.index() < in_catch.len() and in_catch[shot.region.index()].*;
         let sz = shot.data.as(u32);
@@ -1848,7 +1852,7 @@ where use std.mem.alloc_binding
         var rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
         var copy_pos: ?usize = null;
         var ordered_stores = Vec<TempInitStore, .A = A, .allocator = alloc>.try_with_capacity(stores.len())!;
-        var covered = 0u64;
+        var covered = ByteMask256.ZERO;
         var order_ok = true;
         for pos in rrow.nodes.start_usize()..rrow.nodes.end_usize() {
             let raw = graph.extra_word(pos).unwrap();
@@ -1860,19 +1864,19 @@ where use std.mem.alloc_binding
             for k in 0usize..stores.len() {
                 if stores[k].*.nid == id {
                     let st = stores[k].*;
-                    let mask = ((1u64.wrapping_shl(st.width)) - 1u64).wrapping_shl(st.off);
-                    if builtin.math.bit_and(covered, mask) != 0u64 {
+                    let mask = ByteMask256.range(st.off, st.width);
+                    if covered.overlaps(mask) {
                         order_ok = false;
                         break;
                     }
-                    covered = builtin.math.bit_or(covered, mask);
+                    covered = covered.or_mask(mask);
                     ordered_stores.try_push(st)!;
                     break;
                 }
             }
             break while not order_ok;
         }
-        let all_mask = if sz == 64u32 { u64.MAX } else { (1u64.wrapping_shl(sz)) - 1u64 }
+        let all_mask = ByteMask256.full(sz);
         continue while not order_ok
             or copy_pos.is_none()
             or ordered_stores.len() != stores.len()
@@ -3151,8 +3155,8 @@ where use std.mem.alloc_binding
                         if private_access(graph, hot.op, pkt) is (disp, width)? do {
                             if
                                 (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
-                                    and disp < 64u32
-                                    and width <= 64u32 - disp
+                                    and disp < MAX_AGGREGATE_SLOT_BYTES
+                                    and width <= MAX_AGGREGATE_SLOT_BYTES - disp
                             {
                                 let base = graph.packet_val_in(pkt, 0usize).unwrap();
                                 let val = graph.packet_val_in(pkt, 1usize).unwrap();
@@ -3246,25 +3250,25 @@ where use std.mem.alloc_binding
                             if
                                 ldisp == 0u32
                                     and lwidth > 8u32
-                                    and lwidth <= 64u32
+                                    and lwidth <= MAX_AGGREGATE_SLOT_BYTES
                                     and not is_simd_or_wide_term(hot.result_ty.term())
                             {
                                 var cover_stores = Vec<TrackedScalarStore, .A = A, .allocator = alloc>.new();
-                                var covered = 0u64;
+                                var covered = ByteMask256.ZERO;
                                 var cov_ok = true;
                                 for ti in 0usize..tracked.len() {
                                     let e = tracked[ti].*;
                                     continue while e.base != lbase or e.chain != ld_ch;
                                     continue while e.off >= lwidth or e.width > lwidth - e.off;
-                                    let mask = ((1u64.wrapping_shl(e.width)) - 1u64).wrapping_shl(e.off);
-                                    if builtin.math.bit_and(covered, mask) != 0u64 {
+                                    let mask = ByteMask256.range(e.off, e.width);
+                                    if covered.overlaps(mask) {
                                         cov_ok = false;
                                         break;
                                     }
-                                    covered = builtin.math.bit_or(covered, mask);
+                                    covered = covered.or_mask(mask);
                                     cover_stores.try_push(e)!;
                                 }
-                                let all_mask = if lwidth == 64u32 { u64.MAX } else { (1u64.wrapping_shl(lwidth)) - 1u64 }
+                                let all_mask = ByteMask256.full(lwidth);
                                 if cov_ok and covered == all_mask and not cover_stores.is_empty() {
                                     -- Reject if `lval` escapes into any `region.results` or is written to.
                                     var l_ok = true;

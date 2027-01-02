@@ -4280,10 +4280,12 @@ fn fold_theta_value_exit(
 }
 
 -- Lift a void `gamma_branch` containing a scalar `early_exit` out of an enclosing
--- multi-output (1..=8) `gamma_branch` in `root` (e.g. `eisel_lemire_bits` `n75`/`n170`/`n194`),
--- preserving the enclosing gamma's existing `0..M` outputs intact and appending
--- `[did_exit: bool, exit_val]` at outputs `[M, M+1]`, followed by a root-level
--- `gamma_branch(did_exit) { early_exit(exit_val) } else {}`.
+-- multi-output (1..=8) `gamma_branch` in `root` or any enclosing `gamma` arm
+-- (e.g. `eisel_lemire_bits` `n75`/`n170`/`n194` and `try_parse_decimal_pext_bits` `n115`
+-- after earlier root guards fold suffixes into nested gamma arms), preserving the enclosing
+-- gamma's existing `0..M` outputs intact and appending `[did_exit: bool, exit_val]` at
+-- outputs `[M, M+1]`, followed by `gamma_branch(did_exit) { early_exit(exit_val) } else {}`
+-- in the enclosing gamma's parent region.
 fn lift_void_gamma_exit_from_multi_out_gamma(
     pool: *SemanticPool,
     graph: *FlowGraph,
@@ -4310,10 +4312,6 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
     var ret_states = Vec<StateChainId>.new();
     for si in 0usize..ret_pkt.state_in.len_usize() {
         ret_states.push(graph.packet_state_in(ret_pkt, si).unwrap());
-    }
-    var root_states = Vec<StateChainId>.new();
-    for si in root_row.state_in.start_usize()..root_row.state_in.end_usize() {
-        root_states.push(StateChainId.new(graph.extra_word(si).unwrap()).unwrap());
     }
 
     for ni in 0usize..graph.node_count() {
@@ -4353,16 +4351,39 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
         let cont_row = graph.region_row(cont_arm).unwrap();
         continue while not cont_row.results.is_empty();
 
-        -- Check enclosing `parent_gamma` in `root` with `1..=8` outputs.
+        -- Check enclosing `parent_gamma` in `root` or any enclosing `gamma` arm with `1..=8` outputs.
         let arm_rid = gk_hot.region;
         let arm_row? = graph.region_row(arm_rid) else { continue; }
-        continue while arm_row.kind != .gamma or not arm_row.args.is_empty() or arm_row.parent != root;
+        continue while arm_row.kind != .gamma or not arm_row.args.is_empty();
         let pg? = arm_row.owner_node else { continue; }
         let pg_hot? = graph.hot_row(pg) else { continue; }
         continue while pg_hot.flags.is_dead
             or pg_hot.flags.is_volatile
-            or pg_hot.op != .gamma_branch
-            or pg_hot.region != root;
+            or pg_hot.op != .gamma_branch;
+        let pg_parent = pg_hot.region;
+        continue while arm_row.parent != pg_parent;
+        let pg_parent_row? = graph.region_row(pg_parent) else { continue; }
+        continue while pg_parent_row.kind != .fn_region and pg_parent_row.kind != .gamma;
+        var parent_states = Vec<StateChainId>.new();
+        for si in pg_parent_row.state_in.start_usize()..pg_parent_row.state_in.end_usize() {
+            parent_states.push(StateChainId.new(graph.extra_word(si).unwrap()).unwrap());
+        }
+        var ret_states_ok = true;
+        for rsi in 0usize..ret_states.len() {
+            let need = ret_states.get(rsi).unwrap();
+            var found_st = false;
+            for psi in 0usize..parent_states.len() {
+                if parent_states.get(psi).unwrap() == need {
+                    found_st = true;
+                    break;
+                }
+            }
+            if not found_st {
+                ret_states_ok = false;
+                break;
+            }
+        }
+        continue while not ret_states_ok;
         let pg_pkt? = graph.decode_packet(pg) else { continue; }
         let m_out = pg_pkt.val_out_tys.len_usize();
         continue while pg_pkt.val_in.len_usize() != 1usize
@@ -4741,7 +4762,7 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
             _ => return error LoweringErr.InvalidLowering,
         }
 
-        -- Emit root-level projections `did_exit = region_out(pg, M)`, `exit_val = region_out(pg, M+1)`
+        -- Emit parent-level projections `did_exit = region_out(pg, M)`, `exit_val = region_out(pg, M+1)`
         -- and guard `gamma_branch(did_exit) { early_exit(exit_val) } else {}` immediately after `pg`.
         let pg_v = FlowValId.out_at(pg.raw_u32()).unwrap();
         let root_flag =
@@ -4750,7 +4771,7 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
                     FlowNodeHotRow {
                         op: .region_out,
                         flags: FlowNodeFlags.PURE_PACKET,
-                        region: root,
+                        region: pg_parent,
                         result_ty: ty_bool,
                         data: graph
                             .encode_packet(
@@ -4770,7 +4791,7 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
                     FlowNodeHotRow {
                         op: .region_out,
                         flags: FlowNodeFlags.PURE_PACKET,
-                        region: root,
+                        region: pg_parent,
                         result_ty: exit_hot.result_ty,
                         data: graph
                             .encode_packet(
@@ -4786,13 +4807,13 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
                 );
         var r_ex_row = FlowRegionRow {
             kind: .gamma,
-            purity_bound: root_row.purity_bound,
+            purity_bound: pg_parent_row.purity_bound,
             owner_node: null,
-            parent: root,
+            parent: pg_parent,
             args: ExtraSlice.EMPTY,
             results: ExtraSlice.EMPTY,
-            state_in: root_row.state_in,
-            state_out: root_row.state_out,
+            state_in: pg_parent_row.state_in,
+            state_out: pg_parent_row.state_out,
             nodes: ExtraSlice.EMPTY,
         }
         let r_ex_rid = graph.append_region(r_ex_row);
@@ -4800,11 +4821,11 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
             kind: .gamma,
             purity_bound: .p4,
             owner_node: null,
-            parent: root,
+            parent: pg_parent,
             args: ExtraSlice.EMPTY,
             results: ExtraSlice.EMPTY,
-            state_in: root_row.state_in,
-            state_out: root_row.state_out,
+            state_in: pg_parent_row.state_in,
+            state_out: pg_parent_row.state_out,
             nodes: ExtraSlice.EMPTY,
         }
         let r_ct_rid = graph.append_region(r_ct_row);
@@ -4841,19 +4862,19 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
                 .append_node(
                     FlowNodeHotRow {
                         op: .gamma_branch,
-                        flags: if root_states.is_empty() {
+                        flags: if parent_states.is_empty() {
                             FlowNodeFlags.PURE_PACKET
                         } else {
                             FlowNodeFlags.STATEFUL_PACKET
                         },
-                        region: root,
+                        region: pg_parent,
                         result_ty: ty_unit,
                         data: graph
                             .encode_packet(
                                 [FlowValId.out_at(root_flag.raw_u32()).unwrap()].as_slice(),
-                                root_states.as_slice(),
+                                parent_states.as_slice(),
                                 Slice<TypeId>.empty(),
-                                root_states.as_slice(),
+                                parent_states.as_slice(),
                                 [r_ex_rid.raw_u32(), r_ct_rid.raw_u32()].as_slice(),
                             ),
                     },
@@ -4870,9 +4891,9 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
             _ => return error LoweringErr.InvalidLowering,
         }
 
-        let cur_root = graph.region_row(root).unwrap();
-        var rnodes = Vec<u32>.with_capacity(cur_root.nodes.len_usize() + 3usize);
-        for k in cur_root.nodes.start_usize()..cur_root.nodes.end_usize() {
+        let cur_parent = graph.region_row(pg_parent).unwrap();
+        var rnodes = Vec<u32>.with_capacity(cur_parent.nodes.len_usize() + 3usize);
+        for k in cur_parent.nodes.start_usize()..cur_parent.nodes.end_usize() {
             let raw = graph.extra_word(k).unwrap();
             rnodes.push(raw);
             if raw == pg.raw_u32() {
@@ -4881,9 +4902,9 @@ fn lift_void_gamma_exit_from_multi_out_gamma(
                 rnodes.push(root_guard.raw_u32());
             }
         }
-        var upd_root = cur_root;
-        upd_root.nodes = graph.push_extra_words(rnodes.as_slice());
-        graph.try_update_region_row(root, upd_root)! {
+        var upd_parent = cur_parent;
+        upd_parent.nodes = graph.push_extra_words(rnodes.as_slice());
+        graph.try_update_region_row(pg_parent, upd_parent)! {
             _ => return error LoweringErr.InvalidLowering,
         }
         return true;

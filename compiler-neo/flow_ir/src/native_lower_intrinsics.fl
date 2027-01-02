@@ -1791,6 +1791,25 @@ impl:intrinsics FlowLowerer {
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
         let w = int_bit_width(ty.term()).unwrap_or(64u32);
+        -- A funnel shift of a value with itself is a rotate. `bit_rotl`/`bit_rotr`
+        -- are width-exact on `ty` (amount taken modulo the width) in every
+        -- backend, so emit the single op instead of the zero-amount gamma and
+        -- masked shift pair, which after folding no longer matches a narrow
+        -- rotate. Only fixed-width unsigned types and 64-bit signed types
+        -- qualify: their canonical register form is the plain bit pattern,
+        -- whereas narrow signed values are sign-extended and `usize`/`isize`
+        -- follow the target pointer width.
+        let t = ty.term();
+        let fixed_rotate_ty =
+            t == TermId.ty_u8
+                or t == TermId.ty_u16
+                or t == TermId.ty_u32
+                or t == TermId.ty_u64
+                or t == TermId.ty_i64;
+        if a == b and fixed_rotate_ty {
+            let op = if is_left { FlowIntBinOp.bit_rotl } else { FlowIntBinOp.bit_rotr }
+            return self.emit_int_binop(rid, op, .wrapping, ty, a, raw_sh, span, inst);
+        }
         let mask_sh = self.emit_const_int(rid, self.ty_u64.*, (w - 1u32).as(u64), span);
         let sh =
             self

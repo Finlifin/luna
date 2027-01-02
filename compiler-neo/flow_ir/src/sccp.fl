@@ -544,6 +544,18 @@ fn eval_int_binary_const(
             (sa % sb)'bitvec.as(u64)
         },
         .bit_andn => bit_and(bit_xor(a, u64.MAX), b),
+        .bit_rotl or .bit_rotr => {
+            -- Width-exact rotate; the amount is taken modulo the width.
+            return null while width < 64u32 and is_signed;
+            return null while width != 8u32 and width != 16u32 and width != 32u32 and width != 64u32;
+            let s = bit_and(b_raw, (width - 1u32).as(u64)).as(u32);
+            let ls = if bin_op == .bit_rotl { s } else { (width - s) % width };
+            if ls == 0u32 {
+                a
+            } else {
+                mask_to_width(bit_or(a.wrapping_shl(ls), a.wrapping_shr(width - ls)), width)
+            }
+        },
         .bit_blsr => {
             return null while width < 64u32 and is_signed;
             bit_and(a, a.wrapping_sub(1u64))

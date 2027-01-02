@@ -277,6 +277,22 @@ where use std.mem.alloc_binding
     }
 }
 
+fn is_inbounds_local_stack_slot_read(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    load_nid: FlowNodeId,
+) -> bool
+where use std.mem.alloc_binding
+{
+    let info? = resolve_mem_root_info(graph, load_nid) else { return false; }
+    return false while not info.is_load or not info.has_const_off or info.byte_off < 0i64;
+    return false while not info.is_stack_slot or not info.root_val.is_node_out();
+    let snid? = FlowNodeId.from_index(info.root_val.slot_index()) else { return false; }
+    let shot? = graph.hot_row(snid) else { return false; }
+    return false while shot.op != .stack_slot or shot.flags.is_dead or shot.flags.is_packet;
+    let end_off? = info.byte_off.checked_add(info.width.as(i64)) else { return false; }
+    end_off >= 0i64 and end_off.as(u64) <= shot.data
+}
+
 -- Branches can be skipped even on a taken iteration. Only speculate
 -- non-trapping arithmetic and proven immutable, non-trapping reads.
 -- Never cross another loop, an effect scope or a function boundary.
@@ -288,7 +304,16 @@ fn nested_loop_candidate(
 where use std.mem.alloc_binding
 {
     let hot? = graph.hot_row(nid) else { return false; }
-    return false while not hoist_slice.eligible(graph, nid, hot);
+    let eligible_pure = hoist_slice.eligible(graph, nid, hot);
+    let eligible_stack_read =
+        not eligible_pure
+            and not hot.flags.is_dead
+            and not hot.flags.is_volatile
+            and not hot.flags.is_cold
+            and not hot.flags.has_dialect_ext
+            and (hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get)
+            and is_inbounds_local_stack_slot_read(graph, nid);
+    return false while not eligible_pure and not eligible_stack_read;
     var current = hot.region;
     while current != loop_rid {
         let row? = graph.region_row(current) else { return false; }
@@ -1729,16 +1754,18 @@ where use std.mem.alloc_binding
         or hot.flags.is_volatile
         or hot.flags.is_cold
         or hot.flags.has_dialect_ext
-        or (hot.op != .mem_load and hot.op != .field_get and hot.op != .enum_tag_get)
-        or hot.region != loop_rid;
+        or (hot.op != .mem_load and hot.op != .field_get and hot.op != .enum_tag_get);
     let pkt? = graph.decode_packet(load_nid) else { return false; }
     let _width? = scalar_memory_read_width(graph, hot.op, pkt) else { return false; }
 
-    -- Verify state chain compatibility with `owner_theta` and `parent_rid`.
+    -- Verify state chain compatibility with `owner_theta` and `parent_rid` (alias safety
+    -- against in-loop writers is enforced by `nodes_state_separated` in `try_hoist_body`).
     if hot.flags.has_state_edge {
         let (ok, chain_opt) = dce.single_state_chain_exact(graph, load_nid);
         let state? = chain_opt else { return false; }
-        return false while not ok or not (graph.state_chain_kind(state) matches .mem_disjoint(_)?);
+        return false while not ok;
+        let kind? = graph.state_chain_kind(state) else { return false; }
+        return false while not (kind matches .mem_disjoint(_) or .system_io);
         let lrow? = graph.region_row(loop_rid) else { return false; }
         let prow? = graph.region_row(parent_rid) else { return false; }
         let tpkt? = graph.decode_packet(owner_theta) else { return false; }
