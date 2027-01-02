@@ -157,8 +157,9 @@ fn collect_ptr_param_flags(graph: *FlowGraph, pool: *SemanticPool, n_params: usi
     }
 
     -- Any root parameter dereferenced directly as a memory base pointer (e.g. aggregate-by-pointer
-    -- struct args like `Layout`, `JsonCursor`, `Vec`, `ArenaAllocator`, closure envs) stays `ptr`
-    -- across the call boundary so LLVM BasicAA / SROA / GVN never see `ptrtoint`/`inttoptr`.
+    -- struct args like `Layout`, `AllocBlock`, `JsonCursor`, `Vec`, `ArenaAllocator`, closure envs)
+    -- stays `ptr` across the call boundary so LLVM BasicAA / ArgumentPromotion / SROA / GVN never
+    -- see `ptrtoint`/`inttoptr`.
     for i in 0usize..graph.node_count() {
         let nid? = FlowNodeId.from_index(i) else { continue; }
         let hot? = graph.hot_row(nid) else { continue; }
@@ -168,9 +169,17 @@ fn collect_ptr_param_flags(graph: *FlowGraph, pool: *SemanticPool, n_params: usi
             or hot.op == .bit_mem_write
             or hot.op == .ptr_field
             or hot.op == .ptr_elem
-            or hot.op == .atomic_op;
-        continue while not is_ptr_base_op;
+            or hot.op == .atomic_op
+            or hot.op == .err_elim
+            or hot.op == .simd_mem
+            or hot.op == .byte_scan_vec;
+        let is_addr_field_op = hot.op == .field_get or hot.op == .enum_tag_get;
+        continue while not is_ptr_base_op and not is_addr_field_op;
         let pkt? = graph.decode_packet(nid) else { continue; }
+        if is_addr_field_op {
+            let addr_aux_idx = if hot.op == .field_get { 3usize } else { 2usize }
+            continue while graph.packet_aux(pkt, addr_aux_idx).unwrap_or(0u32) == 0u32;
+        }
         if graph.packet_val_in(pkt, 0usize) is fv0? do {
             if fv0.is_region_arg() {
                 if arg_slot_to_param.get(fv0.slot_index()) is pi? do {

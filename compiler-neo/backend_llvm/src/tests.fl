@@ -569,9 +569,9 @@ test flow_single_module_internalizes_and_preserves_ptr_abi_and_sret_attrs {
     let p_src = g_helper.alloc_typed_arg(ty_u64);
     let helper_args = g_helper.push_extra_words([p_sret.raw_u32(), p_src.raw_u32()].as_slice());
 
-    let load_data = g_helper.encode_packet([p_src].as_slice(), empty_sc, empty_tys, empty_sc, [0u32, 8u32].as_slice());
+    let load_data = g_helper.encode_packet([p_src].as_slice(), empty_sc, empty_tys, empty_sc, [0u32, 0u32, 8u32, 1u32].as_slice());
     let n_load = g_helper.append_node(
-        luna_flow_ir.FlowNodeHotRow { op: .mem_load, flags: pkt_flags, region: root_rid, result_ty: ty_ptr_u8, data: load_data },
+        luna_flow_ir.FlowNodeHotRow { op: .field_get, flags: pkt_flags, region: root_rid, result_ty: ty_ptr_u8, data: load_data },
         cold_row,
         RuntimeEnvId.empty,
     );
