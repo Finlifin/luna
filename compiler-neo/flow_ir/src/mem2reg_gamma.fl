@@ -1034,7 +1034,19 @@ where use std.mem.alloc_binding
                 loaded_vals.try_push(FlowValId.out_at(lnid.raw_u32()).unwrap())!;
             }
             arow.nodes = graph.try_push_extra_words(an.as_slice())!;
+            let load_purity = FlowNodeFlags.STATEFUL_PACKET.purity();
+            arow.purity_bound = ops.purity_min(arow.purity_bound, load_purity);
             graph.try_update_region_row(arid, arow)!;
+            var pcur = arow.parent;
+            while pcur is prid? do {
+                let prow? = graph.region_row(prid) else { break; }
+                let merged_p = ops.purity_min(prow.purity_bound, load_purity);
+                break while merged_p == prow.purity_bound;
+                var upd_p = prow;
+                upd_p.purity_bound = merged_p;
+                graph.try_update_region_row(prid, upd_p)!;
+                pcur = prow.parent;
+            }
         }
 
         var arow2 = graph.region_row(arid).unwrap();

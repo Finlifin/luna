@@ -883,6 +883,13 @@ where use std.mem.alloc_binding
 
             let ll = resolve_val_lat(node_lat, arg_lat, refinements, lv);
             let rl = resolve_val_lat(node_lat, arg_lat, refinements, rv);
+            let eff_lv = if ll is .copy_of { target } do { target } else { lv };
+            let eff_rv = if rl is .copy_of { target } do { target } else { rv };
+            if eff_lv == eff_rv and not (ll matches .unknown) and not (rl matches .unknown) {
+                if eval_scalar_cmp_const(cmp_k, 0u64, 0u64, 64u32) is out? do {
+                    return LatVal.const_int { value: out, ty: hot.result_ty }
+                }
+            }
             (ll, rl) match {
                 (.const_int { value: a, ty: aty }, .const_int { value: b, ty: bty }) => {
                     return .overdefined while is_float_ty(aty) or is_float_ty(bty);
