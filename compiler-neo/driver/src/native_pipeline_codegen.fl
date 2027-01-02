@@ -167,15 +167,32 @@ where
     }
 }
 
-fn format_verify_err(e: VerifyAllocErr) -> String {
+fn format_verify_err(e: VerifyAllocErr, .mfunc: ?*MachFunc = null) -> String {
     e match {
         .InvalidEdit { block, position } => {
             std.fmt.format("InvalidEdit(bb={}, position={})", block, position)
         },
         .InvalidBlock { block } => std.fmt.format("InvalidBlock(bb={})", block),
-        .InvalidOperand { block, inst } => { std
-            .fmt
-            .format("InvalidOperand(bb={}, inst={})", block, inst) },
+        .InvalidOperand { block, inst } => {
+            if mfunc is f? do {
+                if MachInstId.new(inst) is iid? and f.inst_row(iid) is row? do {
+                    let ops = f.inst_operands(iid);
+                    var s = std.fmt.format("InvalidOperand(bb={}, inst={}, op={}, nops={}", block, inst, row.opcode, ops.len());
+                    for oi in 0usize..ops.len() {
+                        let op = ops[oi].*;
+                        let vcls = if op.as_vreg() is v? do {
+                            f.vreg_class(v).map(|c| c.bank_index()).unwrap_or(99usize)
+                        } else {
+                            99usize
+                        }
+                        s.push_str(std.fmt.format(" [{} r={} ob={} vb={} p={}]", oi, op.role'tag_name, op.reg_class.bank_index(), vcls, op.payload).as_str());
+                    }
+                    s.push_str(")");
+                    return s;
+                }
+            }
+            std.fmt.format("InvalidOperand(bb={}, inst={})", block, inst)
+        },
         .InvalidAssignment { vreg } => std.fmt.format("InvalidAssignment(v={})", vreg),
         .OverlappingDefinitions { block, inst } => {
             std.fmt.format("OverlappingDefinitions(bb={}, inst={})", block, inst)
@@ -355,21 +372,19 @@ fn compile_flow_to_allocated_mach_x86(
             post_desc_fn,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
-            .verify = true,
+            .verify = false,
         )! {
             e => {
                 let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
                 return error fail_mach_stage(fc, decl, "max-opt hybrid_ra", dmsg.as_str());
             },
         }
-        if verify_ra {
-            verify_allocation(mfunc.ref, reg_target)! {
-                e => {
-                    let detail = format_verify_err(e);
-                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", detail.as_str());
-                    return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
-                },
-            }
+        verify_allocation(mfunc.ref, reg_target)! {
+            e => {
+                let detail = format_verify_err(e, .mfunc = mfunc.ref);
+                let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", detail.as_str());
+                return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
+            },
         }
     }
 

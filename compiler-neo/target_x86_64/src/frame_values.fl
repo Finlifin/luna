@@ -6,13 +6,26 @@
 -}
 use isel.X86MachOp;
 use luna_base.ExtraSlice;
-use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, RegClass, SpillSlotId}
+use luna_mach_ir.{
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    RegClass,
+    SpillSlotId,
+    compute_dom_tree,
+}
 use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Local {
     eligible: bool,
     read: bool = false,
+    write_block: ?usize = null,
+    multi_write: bool = false,
+    written_bytes: u64 = 0u64,
+    single_idx: ?usize = null,
 }
 
 derive Clone, Copy for Local;
@@ -420,6 +433,87 @@ fn preceding_store(
     null
 }
 
+pure fn mask_imm_for_width(val: u32, width: u32) -> u32 {
+    width match {
+        1u32 => builtin.math.bit_and(val, 0xFFu32),
+        2u32 => builtin.math.bit_and(val, 0xFFFFu32),
+        _ => val,
+    }
+}
+
+fn block_terminator_matches_succs(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bi: usize,
+) -> bool where use std.mem.alloc_binding {
+    let block? = MachBlockId.from_index(bi) else { return false; }
+    let succs = func.block_succ_slice(block);
+    return false while succs.is_empty();
+    let insts = func.block_inst_slice(block);
+    return false while insts.is_empty();
+    let tail = insts[insts.len() - 1usize].*;
+    let row? = func.inst_row(tail) else { return false; }
+    return false while not row.flags.is_terminator;
+    if succs.len() == 1usize {
+        return false while row.opcode != X86MachOp.jmp.code();
+        let args = func.inst_operands(tail);
+        return args.len() == 1usize and args[0usize].*.as_block() == succs[0usize].*;
+    }
+    if succs.len() == 2usize {
+        return false while insts.len() < 2usize or row.opcode != X86MachOp.jmp.code();
+        let t_args = func.inst_operands(tail);
+        return false while t_args.len() != 1usize;
+        let fall? = t_args[0usize].*.as_block() else { return false; }
+        let br = insts[insts.len() - 2usize].*;
+        let cond? = func.inst_row(br) else { return false; }
+        let op? = X86MachOp.from_code(cond.opcode) else { return false; }
+        return false while not (op matches .jcc_z or .jcc_nz or .jcc_cc);
+        let ops = func.inst_operands(br);
+        return false while ops.len() != (op == .jcc_cc).select(2usize, 1usize);
+        let taken? = ops[0usize].*.as_block() else { return false; }
+        return false while fall == taken;
+        let s0 = succs[0usize].*;
+        let s1 = succs[1usize].*;
+        return (s0 == taken and s1 == fall) or (s0 == fall and s1 == taken);
+    }
+    true
+}
+
+fn all_preds_dominated(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    dom: *luna_mach_ir.DomTreeInfo,
+    wb: usize,
+    bi: usize,
+) -> bool where use std.mem.alloc_binding {
+    let block? = MachBlockId.from_index(bi) else { return false; }
+    let preds = func.block_pred_slice(block);
+    return false while preds.is_empty();
+    for pi in 0usize..preds.len() {
+        return false while not dom.dominates(wb, preds[pi].*.index());
+    }
+    true
+}
+
+pure fn padding_unwritten(written_bytes: u64, slot_size: u32, start_byte: u32, pad_len: u32) -> bool {
+    return true while pad_len == 0u32;
+    return false while slot_size > 64u32 or start_byte + pad_len > 64u32;
+    let mask = (1u64.wrapping_shl(pad_len) - 1u64).wrapping_shl(start_byte);
+    builtin.math.bit_and(written_bytes, mask) == 0u64
+}
+
+fn zext_op_for_width(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    src: MachOperand,
+    width: u32,
+) -> X86MachOp where use std.mem.alloc_binding {
+    return X86MachOp.vmovd_ry while src.reg_class == .vec128;
+    return X86MachOp.mov_rr64 while zero_extended(func, src, width);
+    width match {
+        1u32 => X86MachOp.movzx_r64_r8,
+        2u32 => X86MachOp.movzx_r64_r16,
+        _ => X86MachOp.mov_rr32,
+    }
+}
+
 fn try_forward_frame_values(
     func: *MachFunc<.A = A, .allocator = alloc>,
     homes: Slice<?SpillSlotId>,
@@ -503,12 +597,77 @@ fn try_forward_frame_values(
     }
     return while not any_eligible;
 
+    -- Record per-slot writer blocks, written byte masks, and VRegs consumed by `tied_use_vreg`.
+    -- A VReg consumed by `tied_use_vreg` is killed in place by that instruction and MUST NOT
+    -- have its live range extended via cross-instruction forwarding.
+    var is_tied_use = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
+    for _ in 0usize..func.vreg_count() {
+        is_tied_use.try_push(false)!;
+    }
+    for bi in 0usize..func.block_count() {
+        let range = func.blocks[bi].insts.*;
+        for pos in range.start_usize()..range.end_usize() {
+            let id = func.block_insts[pos].*;
+            let row = func.inst_row(id).unwrap();
+            let op_start = row.operands.start_usize();
+            let op_len = row.operands.len_usize();
+            for oi in 0usize..op_len {
+                let op = func.operands[op_start + oi].*;
+                if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        if tv.index() < is_tied_use.len() {
+                            is_tied_use.set(tv.index(), true);
+                        }
+                    }
+                }
+            }
+            continue while not row.flags.has_mem_write or op_len != 3usize;
+            let start = op_start;
+            let base = func.operands[start].*;
+            continue while base.role != .mem_slot;
+            let si = base.payload.as(usize);
+            continue while not locals[si].eligible.*;
+            let width = width_of(X86MachOp.from_code(row.opcode).unwrap());
+            let off = func.operands[start + 2usize].payload.*;
+            if locals[si].write_block.* is wb? do {
+                if wb != bi {
+                    locals[si].multi_write.* = true;
+                }
+            } else {
+                locals[si].write_block.* = bi;
+            }
+            if func.spill_slots[si].size_bytes.* <= 64u32 and width > 0u32 and off + width <= 64u32 {
+                let bmask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(off);
+                locals[si].written_bytes.* = builtin.math.bit_or(locals[si].written_bytes.*, bmask);
+            }
+        }
+    }
+
+    var n_single = 0usize;
+    for si in 0usize..n_slots {
+        if
+            locals[si].eligible.*
+                and not locals[si].multi_write.*
+                and locals[si].write_block.*.is_some()
+                and func.spill_slots[si].size_bytes.* <= 32u32
+        {
+            locals[si].single_idx.* = n_single;
+            n_single += 1usize;
+        }
+    }
+    var single_words = Vec<?Word, .A = A, .allocator = alloc>.try_with_capacity(n_single * 8usize)!;
+    for _ in 0usize..(n_single * 8usize) {
+        single_words.try_push(null)!;
+    }
+    let dom = compute_dom_tree(func);
+
     -- Direct-mapped 4-byte half-word entries (paired `[lo, hi]` per 8-byte word)
     -- allow packed 32-bit fields (`off = 0, 4, 8`) to coexist while invalidating
     -- the sibling half on any overlapping write so wider loads never see stale bytes.
     var words = Array<?Word, 64usize>.from_repeat(null);
     var rebuilt = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-    for bi in 0usize..func.block_count() {
+    for ord_i in 0usize..dom.preorder.len() {
+        let bi = dom.preorder.get(ord_i).unwrap();
         let predecessor = unique_predecessor(func, bi);
         let range = func.blocks[bi].insts.*;
         var block_rebuilt = false;
@@ -531,20 +690,35 @@ fn try_forward_frame_values(
                 }
                 continue;
             }
+            let si = base.payload.as(usize);
             let width = width_of(X86MachOp.from_code(row.opcode).unwrap());
             let off = func.operands[start + 2usize].payload.*;
-            let word_pair = (base.payload.as(usize) * 7usize + off.as(usize) / 8usize) % 32usize;
+            let word_pair = (si * 7usize + off.as(usize) / 8usize) % 32usize;
             let lo_idx = word_pair * 2usize;
             let hi_idx = lo_idx + 1usize;
             let rel_lo = off % 8u32;
             let rel_hi = rel_lo + width;
             if not read {
-                let entry = Word {
-                    block: bi,
-                    slot: base.payload,
-                    offset: off,
-                    width: width,
-                    src: func.operands[start + 1usize].*,
+                let st_src = func.operands[start + 1usize].*;
+                let src_tied_killed = if st_src.role == .use_vreg {
+                    if st_src.as_vreg() is sv? do {
+                        sv.index() < is_tied_use.len() and is_tied_use.get(sv.index()).unwrap()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                let entry: ?Word = if src_tied_killed {
+                    null
+                } else {
+                    Word {
+                        block: bi,
+                        slot: base.payload,
+                        offset: off,
+                        width: width,
+                        src: st_src,
+                    }
                 }
                 if rel_lo >= 4u32 {
                     words[hi_idx].* = entry;
@@ -569,6 +743,32 @@ fn try_forward_frame_values(
                         }
                     }
                 }
+                if locals[si].single_idx.* is sidx? do {
+                    let hw = (off / 4u32).as(usize);
+                    if hw < 8usize {
+                        let base_sw = sidx * 8usize;
+                        single_words.set(base_sw + hw, entry);
+                        if rel_lo < 4u32 and rel_hi > 4u32 {
+                            if hw + 1usize < 8usize {
+                                single_words.set(base_sw + hw + 1usize, null);
+                            }
+                        } else if rel_lo < 4u32 {
+                            if hw + 1usize < 8usize {
+                                if single_words.get(base_sw + hw + 1usize).unwrap() is prev? do {
+                                    if range_overlaps(prev.offset, prev.width, off, width) {
+                                        single_words.set(base_sw + hw + 1usize, null);
+                                    }
+                                }
+                            }
+                        } else if hw > 0usize {
+                            if single_words.get(base_sw + hw - 1usize).unwrap() is prev? do {
+                                if range_overlaps(prev.offset, prev.width, off, width) {
+                                    single_words.set(base_sw + hw - 1usize, null);
+                                }
+                            }
+                        }
+                    }
+                }
                 if block_rebuilt {
                     rebuilt.try_push(id)!;
                 }
@@ -576,6 +776,16 @@ fn try_forward_frame_values(
             }
             let dst = func.operands[start].*;
             let dst_ok = dst.role == .def_vreg and (dst.reg_class == .gpr64 or dst.reg_class == .vec128);
+            let dom_single_idx: ?usize = if locals[si].single_idx.* is sidx? and locals[si].write_block.* is wb? do {
+                if
+                    wb != bi
+                        and dom.dominates(wb, bi)
+                        and block_terminator_matches_succs(func, wb)
+                        and all_preds_dominated(func, dom.ref, wb, bi)
+                { sidx } else { null }
+            } else {
+                null
+            }
             let bucket = if rel_lo >= 4u32 { hi_idx } else { lo_idx }
             var rewrite = if words[bucket].* is prior? do {
                 if
@@ -590,6 +800,27 @@ fn try_forward_frame_values(
             }
             if rewrite.is_none() and predecessor.is_some() and dst_ok {
                 rewrite = preceding_store(func, bi, pos, base.payload, off, width, dst.reg_class);
+                if rewrite is (_, rsrc)? do {
+                    if rsrc.role == .use_vreg {
+                        if rsrc.as_vreg() is rv? do {
+                            if rv.index() < is_tied_use.len() and is_tied_use.get(rv.index()).unwrap() {
+                                rewrite = null;
+                            }
+                        }
+                    }
+                }
+            }
+            if rewrite.is_none() and dst_ok {
+                if dom_single_idx is sidx? do {
+                    let hw = (off / 4u32).as(usize);
+                    if hw < 8usize {
+                        if single_words.get(sidx * 8usize + hw).unwrap() is prior? do {
+                            if prior.slot == base.payload and prior.offset == off and prior.width >= width {
+                                rewrite = replacement(func, prior.src, dst.reg_class, prior.width, width);
+                            }
+                        }
+                    }
+                }
             }
             if rewrite is pair? do {
                 let (op, src) = pair;
@@ -611,31 +842,57 @@ fn try_forward_frame_values(
                 continue;
             }
 
-            -- Combine two adjacent 4-byte stores `(lo32, hi32)` into an 8-byte register load
-            -- to eliminate x86-64 Store-To-Load Forwarding (STLF) stalls on packed 16B/24B structs
-            -- (e.g. `{ data: u64, len: u32, tag: u32 }` in DOM/AST builders) and unlock dead-store elision!
+            -- Combine two adjacent sub-word stores `(lo, hi)` (4B+4B, or 1B/2B+padding+4B)
+            -- into an 8-byte register load to eliminate x86-64 Store-To-Load Forwarding (STLF)
+            -- stalls on packed structs (including tagged enums like `{ tag: u8, pad3, a: u32, b: u32 }`)
+            -- and unlock dead-store elision!
             var combined_ok = false;
             if dst_ok and dst.reg_class == .gpr64 and width == 8u32 and rel_lo == 0u32 {
-                if words[lo_idx].* is lo? and words[hi_idx].* is hi? do {
+                var lo_opt: ?Word = null;
+                var hi_opt: ?Word = null;
+                if words[lo_idx].* is lo_w? and words[hi_idx].* is hi_w? do {
                     if
-                        (lo.block == bi or predecessor == lo.block)
-                            and (hi.block == bi or predecessor == hi.block)
-                            and lo.slot == base.payload
-                            and hi.slot == base.payload
-                            and lo.offset == off
-                            and lo.width == 4u32
-                            and hi.offset == off + 4u32
-                            and hi.width == 4u32
+                        (lo_w.block == bi or predecessor == lo_w.block)
+                            and (hi_w.block == bi or predecessor == hi_w.block)
+                            and lo_w.slot == base.payload
+                            and hi_w.slot == base.payload
                     {
+                        lo_opt = lo_w;
+                        hi_opt = hi_w;
+                    }
+                }
+                if lo_opt.is_none() {
+                    if dom_single_idx is sidx? do {
+                        let hw = (off / 4u32).as(usize);
+                        if hw + 1usize < 8usize {
+                            lo_opt = single_words.get(sidx * 8usize + hw).unwrap();
+                            hi_opt = single_words.get(sidx * 8usize + hw + 1usize).unwrap();
+                        }
+                    }
+                }
+                if lo_opt is lo? and hi_opt is hi? do {
+                    let slot_size = func.spill_slots[si].size_bytes.*;
+                    let wbytes = locals[si].written_bytes.*;
+                    let lo_w_ok =
+                        lo.offset == off
+                            and (lo.width == 4u32 or lo.width == 2u32 or lo.width == 1u32)
+                            and padding_unwritten(wbytes, slot_size, off + lo.width, 4u32 - lo.width);
+                    let hi_w_ok =
+                        hi.offset == off + 4u32
+                            and (hi.width == 4u32 or hi.width == 2u32 or hi.width == 1u32)
+                            and padding_unwritten(wbytes, slot_size, off + 4u32 + hi.width, 4u32 - hi.width);
+                    if lo.slot == base.payload and hi.slot == base.payload and lo_w_ok and hi_w_ok {
                         let lo_ok =
                             lo.src.role == .imm32
                                 or (lo.src.role == .use_vreg
-                                    and (lo.src.reg_class == .gpr64 or lo.src.reg_class == .vec128)
+                                    and (lo.src.reg_class == .gpr64
+                                        or (lo.width == 4u32 and lo.src.reg_class == .vec128))
                                     and not lo.src.is_kill());
                         let hi_ok =
                             hi.src.role == .imm32
                                 or (hi.src.role == .use_vreg
-                                    and (hi.src.reg_class == .gpr64 or hi.src.reg_class == .vec128)
+                                    and (hi.src.reg_class == .gpr64
+                                        or (hi.width == 4u32 and hi.src.reg_class == .vec128))
                                     and not hi.src.is_kill());
                         if lo_ok and hi_ok {
                             let next_uses_flags = if pos + 1usize < range.end_usize() {
@@ -647,9 +904,11 @@ fn try_forward_frame_values(
                                 false
                             }
                             if lo.src.role == .imm32 and hi.src.role == .imm32 {
+                                let lo_v = mask_imm_for_width(lo.src.payload, lo.width);
+                                let hi_v = mask_imm_for_width(hi.src.payload, hi.width);
                                 let imm64 = builtin.math.bit_or(
-                                    hi.src.payload.as(u64).wrapping_shl(32u32),
-                                    lo.src.payload.as(u64),
+                                    hi_v.as(u64).wrapping_shl(32u32),
+                                    lo_v.as(u64),
                                 );
                                 if imm64 <= 0x7FFF_FFFFu64 {
                                     row.opcode = X86MachOp.mov_ri32.code();
@@ -683,14 +942,12 @@ fn try_forward_frame_values(
                                     rebuilt.try_push(id)!;
                                 }
                                 combined_ok = true;
-                            } else if lo.src.role == .use_vreg and hi.src.role == .imm32 and hi.src.payload == 0u32 {
-                                let zop = if lo.src.reg_class == .vec128 {
-                                    X86MachOp.vmovd_ry
-                                } else if zero_extended(func, lo.src, 4u32) {
-                                    X86MachOp.mov_rr64
-                                } else {
-                                    X86MachOp.mov_rr32
-                                }
+                            } else if
+                                lo.src.role == .use_vreg
+                                    and hi.src.role == .imm32
+                                    and mask_imm_for_width(hi.src.payload, hi.width) == 0u32
+                            {
+                                let zop = zext_op_for_width(func, lo.src, lo.width);
                                 row.opcode = zop.code();
                                 row.mem_chain = 0u16;
                                 row.flags = MachInstFlags.empty();
@@ -710,19 +967,19 @@ fn try_forward_frame_values(
                                     oflags.defs_flags = true;
                                     if lo.src.role == .use_vreg and hi.src.role == .imm32 {
                                         if func.try_new_vreg(RegClass.gpr64) is tmp_lo! and func.try_new_vreg(RegClass.gpr64) is tmp_hi! do {
+                                            let hi_v = mask_imm_for_width(hi.src.payload, hi.width);
                                             let pool_idx = func.imm64_pool.len().as(u32);
-                                            func.imm64_pool.try_push(hi.src.payload.as(u64).wrapping_shl(32u32))!;
-                                            let lo_op = if lo.src.reg_class == .vec128 {
-                                                X86MachOp.vmovd_ry
-                                            } else {
-                                                X86MachOp.mov_rr32
-                                            }
+                                            func.imm64_pool.try_push(hi_v.as(u64).wrapping_shl(32u32))!;
+                                            let lo_op = zext_op_for_width(func, lo.src, lo.width);
+                                            var lflags = MachInstFlags.empty();
+                                            lflags.is_copy = lo_op == .mov_rr64;
                                             let r_lo =
                                                 func
                                                     .try_push_inst(
                                                         lo_op.code(),
                                                         [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
                                                             .as_slice(),
+                                                        .flags = lflags,
                                                     );
                                             let r_hi =
                                                 func
@@ -764,6 +1021,12 @@ fn try_forward_frame_values(
                                         var cflags = MachInstFlags.empty();
                                         let hi_op = if hi.src.reg_class == .vec128 {
                                             X86MachOp.vmovd_ry
+                                        } else if hi.width < 4u32 and not zero_extended(func, hi.src, hi.width) {
+                                            if hi.width == 1u32 {
+                                                X86MachOp.movzx_r64_r8
+                                            } else {
+                                                X86MachOp.movzx_r64_r16
+                                            }
                                         } else {
                                             cflags.is_copy = true;
                                             X86MachOp.mov_rr64
@@ -777,7 +1040,10 @@ fn try_forward_frame_values(
                                                             .as_slice(),
                                                         .flags = cflags,
                                                     );
-                                            if lo.src.role == .imm32 and lo.src.payload == 0u32 {
+                                            if
+                                                lo.src.role == .imm32
+                                                    and mask_imm_for_width(lo.src.payload, lo.width) == 0u32
+                                            {
                                                 let r_shl =
                                                     func
                                                         .try_push_inst(
@@ -808,26 +1074,28 @@ fn try_forward_frame_values(
                                                             .flags = oflags,
                                                         );
                                                 let r_lo = if lo.src.role == .imm32 {
+                                                    let lo_v = mask_imm_for_width(lo.src.payload, lo.width);
                                                     var rfl = MachInstFlags.empty();
                                                     rfl.is_remat = true;
                                                     func
                                                         .try_push_inst(
                                                             X86MachOp.mov_ri32.code(),
-                                                            [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
-                                                                .as_slice(),
+                                                            [
+                                                                MachOperand.def_reg(tmp_lo, RegClass.gpr64),
+                                                                MachOperand.imm_i32(lo_v'bitvec.as(i32)),
+                                                            ].as_slice(),
                                                             .flags = rfl,
                                                         )
                                                 } else {
-                                                    let lo_op = if lo.src.reg_class == .vec128 {
-                                                        X86MachOp.vmovd_ry
-                                                    } else {
-                                                        X86MachOp.mov_rr32
-                                                    }
+                                                    let lo_op = zext_op_for_width(func, lo.src, lo.width);
+                                                    var lflags = MachInstFlags.empty();
+                                                    lflags.is_copy = lo_op == .mov_rr64;
                                                     func
                                                         .try_push_inst(
                                                             lo_op.code(),
                                                             [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
                                                                 .as_slice(),
+                                                            .flags = lflags,
                                                         )
                                                 }
                                                 let r_or =
@@ -865,8 +1133,8 @@ fn try_forward_frame_values(
                                             }
                                             block_rebuilt = true;
                                         }
-                                        for si in 0usize..seq.len() {
-                                            rebuilt.try_push(seq[si].*)!;
+                                        for si_k in 0usize..seq.len() {
+                                            rebuilt.try_push(seq[si_k].*)!;
                                         }
                                         combined_ok = true;
                                     }

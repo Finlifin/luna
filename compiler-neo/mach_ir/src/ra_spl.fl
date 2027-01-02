@@ -991,19 +991,13 @@ where
             }
             var accepted = false;
             if u_frame is frame? do {
-                if verify {
-                    verify_allocation(func, target) match {
-                        _! => {
-                            frame_layout = frame;
-                            unison_count += 1u32;
-                            accepted = true;
-                        },
-                        error _ => {},
-                    }
-                } else {
-                    frame_layout = frame;
-                    unison_count += 1u32;
-                    accepted = true;
+                verify_allocation(func, target) match {
+                    _! => {
+                        frame_layout = frame;
+                        unison_count += 1u32;
+                        accepted = true;
+                    },
+                    error _ => {},
                 }
             }
             if accepted {

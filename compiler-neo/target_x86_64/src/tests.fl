@@ -20637,3 +20637,318 @@ test checked_sub_and_umul_pow2_preserve_operands_when_aliased_with_r11 {
         [0x4Du8, 0x89u8, 0xDAu8, 0x49u8, 0xC1u8, 0xEAu8, 0x3Du8].as_slice(),
     );
 }
+
+test frame_values_forwards_dominated_1b_4b_4b_struct_across_diamond {
+    -- Regression test for `catalog` `scan__fl_0` (46% STLF stall on 12B `{ tag: u8, pad3, a: u32, b: u32 }`):
+    -- Block A writes 1B at +0, 4B at +4, 4B at +8 into a 12B private local slot, branches across a
+    -- diamond (B1, B2) to dominated join Block D, which loads 8B at +0 and 4B at +8.
+    -- `try_forward_frame_values` must forward + combine (1B + pad3 + 4B) -> 8B via `movzx_r64_r8` + `shl 32` + `or`,
+    -- forward +8 directly, and eliminate all 3 write-only stores!
+    var f = MachFunc.new(SymId.empty);
+    let b_a = f.add_block(.exec_weight = 64u32, .loop_depth = 1u16).unwrap();
+    let b_1 = f.add_block(.exec_weight = 1u32, .loop_depth = 1u16, .is_cold = true).unwrap();
+    let b_2 = f.add_block(.exec_weight = 64u32, .loop_depth = 1u16).unwrap();
+    let b_d = f.add_block(.exec_weight = 64u32, .loop_depth = 1u16).unwrap();
+    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 12u32, align_bytes: 4u32, kind: .local_var }).unwrap();
+    let v_tag = f.new_vreg(.gpr64).unwrap();
+    let v_a = f.new_vreg(.gpr64).unwrap();
+    let v_b = f.new_vreg(.gpr64).unwrap();
+    let v_ptr = f.new_vreg(.gpr64).unwrap();
+    let v_lo64 = f.new_vreg(.gpr64).unwrap();
+    let v_hi32 = f.new_vreg(.gpr64).unwrap();
+    let v_sum = f.new_vreg(.gpr64).unwrap();
+
+    var sf = MachInstFlags.empty();
+    sf.has_mem_write = true;
+    var lf = MachInstFlags.empty();
+    lf.has_mem_read = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+    var af = MachInstFlags.empty();
+    af.defs_flags = true;
+
+    let i_lea = f.push_inst(X86MachOp.lea_disp.code(), [MachOperand.def_reg(v_ptr, .gpr64), MachOperand.slot_ref(slot, .gpr64)].as_slice()).unwrap();
+    let i_s0 = f.push_inst(X86MachOp.mov_mr8.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_tag, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = sf).unwrap();
+    let i_s1 = f.push_inst(X86MachOp.mov_mr32.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_a, .gpr64), MachOperand.imm_i32(4i32)].as_slice(), .flags = sf).unwrap();
+    let i_s2 = f.push_inst(X86MachOp.mov_mr32.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_b, .gpr64), MachOperand.imm_i32(8i32)].as_slice(), .flags = sf).unwrap();
+    let i_tst = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_tag, .gpr64), MachOperand.use_reg(v_tag, .gpr64)].as_slice(), .flags = af).unwrap();
+    let i_jcc = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(b_2)].as_slice(), .flags = tf).unwrap();
+    let i_jmp1 = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(b_1)].as_slice(), .flags = tf).unwrap();
+
+    let i_b1_jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(b_d)].as_slice(), .flags = tf).unwrap();
+    let i_b2_jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(b_d)].as_slice(), .flags = tf).unwrap();
+
+    let i_l0 = f.push_inst(X86MachOp.mov_rm64.code(), [MachOperand.def_reg(v_lo64, .gpr64), MachOperand.use_reg(v_ptr, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = lf).unwrap();
+    let i_l1 = f.push_inst(X86MachOp.mov_rm32.code(), [MachOperand.def_reg(v_hi32, .gpr64), MachOperand.use_reg(v_ptr, .gpr64), MachOperand.imm_i32(8i32)].as_slice(), .flags = lf).unwrap();
+    let i_add = f.push_inst(X86MachOp.add_rr64.code(), [MachOperand.def_reg(v_sum, .gpr64), MachOperand.tied_use(v_lo64, .gpr64, 0u8), MachOperand.use_reg(v_hi32, .gpr64)].as_slice(), .flags = af).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_sum, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f.set_block_contents(b_a, [i_lea, i_s0, i_s1, i_s2, i_tst, i_jcc, i_jmp1].as_slice(), [v_tag, v_a, v_b].as_slice(), [b_2, b_1].as_slice(), empty_b, empty_v).unwrap();
+    f.set_block_contents(b_1, [i_b1_jmp].as_slice(), empty_v, [b_d].as_slice(), [b_a].as_slice(), empty_v).unwrap();
+    f.set_block_contents(b_2, [i_b2_jmp].as_slice(), empty_v, [b_d].as_slice(), [b_a].as_slice(), empty_v).unwrap();
+    f.set_block_contents(b_d, [i_l0, i_l1, i_add, i_ret].as_slice(), empty_v, empty_b, [b_1, b_2].as_slice(), empty_v).unwrap();
+
+    try_fold_frame_bases(f.ref, .forward = true)! {
+        _ => std.panic.panic("try_fold_frame_bases failed"),
+    }
+
+    -- All 3 stores in b_a must be eliminated as write-only, and b_d must have ZERO memory loads!
+    var mem_writes: usize = 0usize;
+    var mem_reads: usize = 0usize;
+    var saw_movzx8: usize = 0usize;
+    for bi in 0usize..f.block_count() {
+        let insts = f.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for k in 0usize..insts.len() {
+            let r = f.inst_row(insts[k].*).unwrap();
+            if r.flags.has_mem_write {
+                mem_writes += 1usize;
+            }
+            if r.flags.has_mem_read {
+                mem_reads += 1usize;
+            }
+            if r.opcode == X86MachOp.movzx_r64_r8.code() {
+                saw_movzx8 += 1usize;
+            }
+        }
+    }
+    std.panic.assert_eq(mem_writes, 0usize);
+    std.panic.assert_eq(mem_reads, 0usize);
+    std.panic.assert_eq(saw_movzx8, 1usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test frame_values_does_not_forward_vreg_killed_by_tied_use {
+    -- Verify that a VReg stored to a private local slot and subsequently consumed
+    -- by a `tied_use_vreg` is NOT forwarded past its killing tied use.
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .local_var }).unwrap();
+    let v_in = f.new_vreg(.gpr64).unwrap();
+    let v_mut = f.new_vreg(.gpr64).unwrap();
+    let v_ptr = f.new_vreg(.gpr64).unwrap();
+    let v_ld = f.new_vreg(.gpr64).unwrap();
+    let v_out = f.new_vreg(.gpr64).unwrap();
+
+    var sf = MachInstFlags.empty();
+    sf.has_mem_write = true;
+    var lf = MachInstFlags.empty();
+    lf.has_mem_read = true;
+    var af = MachInstFlags.empty();
+    af.defs_flags = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_lea = f.push_inst(X86MachOp.lea_disp.code(), [MachOperand.def_reg(v_ptr, .gpr64), MachOperand.slot_ref(slot, .gpr64)].as_slice()).unwrap();
+    let i_st = f.push_inst(X86MachOp.mov_mr64.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_in, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = sf).unwrap();
+    let i_add = f.push_inst(X86MachOp.add_ri32.code(), [MachOperand.def_reg(v_mut, .gpr64), MachOperand.tied_use(v_in, .gpr64, 0u8), MachOperand.imm_i32(1i32)].as_slice(), .flags = af).unwrap();
+    let i_ld = f.push_inst(X86MachOp.mov_rm64.code(), [MachOperand.def_reg(v_ld, .gpr64), MachOperand.use_reg(v_ptr, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = lf).unwrap();
+    let i_sum = f.push_inst(X86MachOp.add_rr64.code(), [MachOperand.def_reg(v_out, .gpr64), MachOperand.tied_use(v_mut, .gpr64, 0u8), MachOperand.use_reg(v_ld, .gpr64)].as_slice(), .flags = af).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_out, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f.set_block_contents(b0, [i_lea, i_st, i_add, i_ld, i_sum, i_ret].as_slice(), [v_in].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    try_fold_frame_bases(f.ref, .forward = true)! {
+        _ => std.panic.panic("try_fold_frame_bases failed"),
+    }
+    -- The load must NOT be forwarded to `v_in` (which is killed by `i_add`'s `tied_use`).
+    std.panic.assert(f.inst_row(i_ld).unwrap().flags.has_mem_read);
+
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test float_min_and_zero_imm_preserve_lhs_when_reloaded_in_xmm15 {
+    -- Regression test for `folio` (`contrast__fl_0`): when `lhs` is reloaded from a
+    -- spill slot into `xmm15` (`vec_scratch`) and `dst == rhs == xmm0`, VEX `fmin`
+    -- must NOT copy `rhs` into `xmm15` (which clobbered `lhs` and computed `min(rhs, rhs)`).
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_lhs = f.new_vreg(.vec128).unwrap();
+    let v_rhs = f.new_vreg(.vec128).unwrap();
+    let v_dst = f.new_vreg(.vec128).unwrap();
+    let v_z = f.new_vreg(.vec128).unwrap();
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+    let i0 = f.push_inst(
+        X86MachOp.float_binary.code(),
+        [
+            MachOperand.def_reg(v_dst, .vec128),
+            MachOperand.use_reg(v_lhs, .vec128),
+            MachOperand.use_reg(v_rhs, .vec128),
+            MachOperand.imm_i32(luna_flow_ir.FlowFloatBinOp.min.code().as(i32)),
+            MachOperand.imm_i32(32i32),
+        ].as_slice(),
+    ).unwrap();
+    let i1 = f.push_inst(
+        X86MachOp.float_binary.code(),
+        [
+            MachOperand.def_reg(v_z, .vec128),
+            MachOperand.use_reg(v_lhs, .vec128),
+            MachOperand.imm_i32(0i32),
+            MachOperand.imm_i32(luna_flow_ir.FlowFloatBinOp.add.code().as(i32)),
+            MachOperand.imm_i32(32i32),
+        ].as_slice(),
+    ).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = tf).unwrap();
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i0, i1, i_ret].as_slice(), [v_lhs, v_rhs].as_slice(), empty_b, empty_b, empty_v).unwrap();
+    f.try_assign_vreg(v_lhs, PhysLoc.from_reg(PReg.vec_reg(15u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_rhs, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_dst, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_z, PhysLoc.from_reg(PReg.vec_reg(1u8).unwrap()))! { _ => std.panic.panic("assign") }
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    -- Must NOT emit `vmovdqu %xmm0, %xmm15` (`C5 7A 7F C7`) or `vpxor %xmm15, %xmm15, %xmm15` (`C4 41 01 EF FF`).
+    var checked_text = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        checked_text = bytes.len() > 0usize;
+        for k in 0usize..bytes.len() {
+            if k + 4usize <= bytes.len() {
+                let is_clobber_mov = bytes[k].* == 0xC5u8 and bytes[k + 1usize].* == 0x7Au8
+                    and bytes[k + 2usize].* == 0x7Fu8 and bytes[k + 3usize].* == 0xC7u8;
+                std.panic.assert(not is_clobber_mov);
+            }
+            if k + 5usize <= bytes.len() {
+                let is_vpxor15 = bytes[k].* == 0xC4u8 and bytes[k + 1usize].* == 0x41u8
+                    and bytes[k + 2usize].* == 0x01u8 and bytes[k + 3usize].* == 0xEFu8
+                    and bytes[k + 4usize].* == 0xFFu8;
+                std.panic.assert(not is_vpxor15);
+            }
+        }
+    }
+    std.panic.assert(checked_text);
+}
+
+test mem_load_from_vec_backed_single_field_record_spills_to_slot_for_gpr64_base {
+    -- Regression test for `gc_alg_scientific` (`alg_043/mod.fl:35` `kernel`):
+    -- A 1-field `record_make` wrapping a `Simd<f64, 4>` (`vec256`) aliases to the vector VReg;
+    -- a subsequent 32B `mem_load` from that `record_make` must materialize the vector into a
+    -- stack slot via `try_get_val_as_gpr64_or_vec_slot` instead of using the `vec256` VReg as
+    -- a `gpr64` memory base (`InvalidOperand`).
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_f64 = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let key = make_test_cgu_key();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let x = g.alloc_region_arg_val().unwrap();
+    let root = g.append_region(
+        FlowRegionRow {
+            kind: .fn_region,
+            purity_bound: PurityTier.p5,
+            owner_node: null,
+            parent: null,
+            args: g.push_extra_words([x.raw_u32()].as_slice()),
+            state_in: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            state_out: ExtraSlice.EMPTY,
+        },
+    );
+    g.root_region = root;
+    -- simd_op splat f64x4 (sub=0, width=32, lane_bits=64)
+    let n_vec = g.append_node(
+        FlowNodeHotRow {
+            op: .simd_op,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [x].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                [0u32, 32u32, 64u32].as_slice(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    -- 1-field record_make wrapping the 32B vector
+    let n_rec = g.append_node(
+        FlowNodeHotRow {
+            op: .record_make,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [FlowValId.out_at(n_vec.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                [32u32, 0u32, 32u32].as_slice(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    -- 32B mem_load from the vec-backed record_make
+    let n_ld = g.append_node(
+        FlowNodeHotRow {
+            op: .mem_load,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [FlowValId.out_at(n_rec.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                [0u32, 32u32].as_slice(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    let n_ret = g.append_node(
+        FlowNodeHotRow {
+            op: .early_exit,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root,
+            result_ty: ty_u64,
+            data: g.encode_packet(
+                [FlowValId.out_at(n_ld.raw_u32()).unwrap()].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(),
+                Slice<u32>.empty(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
+    var rr = g.region_row(root).unwrap();
+    rr.nodes = g.push_extra_words([n_vec.raw_u32(), n_rec.raw_u32(), n_ld.raw_u32(), n_ret.raw_u32()].as_slice());
+    rr.results = g.push_extra_words([FlowValId.out_at(n_ld.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root, rr)! { _ => std.panic.panic("root") }
+
+    var mfunc = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.x86_64_v3() }).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    let _ = allocate_chordal(mfunc.ref, target).unwrap();
+    verify_allocation(mfunc.ref, target).unwrap();
+    let _ = ty_f64;
+}

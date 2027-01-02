@@ -440,7 +440,7 @@ where use std.mem.alloc_binding
                 return;
             }
         }
-        let base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+        let base_r = self.try_get_val_as_gpr64_or_vec_slot(insts, base_v)!;
         self.try_ensure_node(out_slot)!;
         self.node_ptr_field_base.set(out_slot, base_r);
         self.node_ptr_field_disp.set(out_slot, disp);
@@ -482,10 +482,10 @@ where use std.mem.alloc_binding
             if checked_add_disp(self.node_ptr_field_disp.get(bslot).unwrap(), disp) is nd? do {
                 (pb, nd)
             } else {
-                (self.try_get_val_vreg(base_v, RegClass.gpr64)!, disp)
+                (self.try_get_val_as_gpr64_or_vec_slot(insts, base_v)!, disp)
             }
         } else {
-            (self.try_get_val_vreg(base_v, RegClass.gpr64)!, disp)
+            (self.try_get_val_as_gpr64_or_vec_slot(insts, base_v)!, disp)
         }
         if elem_sz == 1u32 or elem_sz == 2u32 or elem_sz == 4u32 or elem_sz == 8u32 {
             -- Record SIB components so subsequent `mem_load`/`mem_store`/`simd_mem` folds into `[base + idx*scale + disp]`!
@@ -917,10 +917,10 @@ where use std.mem.alloc_binding
             if checked_add_disp(self.node_ptr_field_disp.get(ptr_slot).unwrap(), extra_disp) is nd? do {
                 (pb, nd)
             } else {
-                (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+                (self.try_get_val_as_gpr64_or_vec_slot(insts, ptr_v)!, extra_disp)
             }
         } else {
-            (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+            (self.try_get_val_as_gpr64_or_vec_slot(insts, ptr_v)!, extra_disp)
         }
         if width_hint > 8u32 {
             if result_disp is offset? do {
@@ -1050,10 +1050,10 @@ where use std.mem.alloc_binding
             if checked_add_disp(self.node_ptr_field_disp.get(ptr_slot).unwrap(), extra_disp) is nd? do {
                 (pb, nd)
             } else {
-                (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+                (self.try_get_val_as_gpr64_or_vec_slot(insts, ptr_v)!, extra_disp)
             }
         } else {
-            (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+            (self.try_get_val_as_gpr64_or_vec_slot(insts, ptr_v)!, extra_disp)
         }
         return false while checked_add_disp(total_disp, 56i32).is_none();
         var vf = MachInstFlags.empty();
@@ -1271,10 +1271,10 @@ where use std.mem.alloc_binding
             if checked_add_disp(self.node_ptr_field_disp.get(ptr_slot).unwrap(), extra_disp) is nd? do {
                 (pb, nd)
             } else {
-                (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+                (self.try_get_val_as_gpr64_or_vec_slot(insts, ptr_v)!, extra_disp)
             }
         } else {
-            (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+            (self.try_get_val_as_gpr64_or_vec_slot(insts, ptr_v)!, extra_disp)
         }
         if width_hint > 8u32 {
             -- A branch can forward an address instead of allocating a

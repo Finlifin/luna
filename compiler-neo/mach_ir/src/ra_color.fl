@@ -335,30 +335,39 @@ impl NaturalLoopMap {
         true
     }
 
-    -- Exact check whether `v` escapes `loop_idx`: live-in at any exit block outside
-    -- `loop_idx` or passed as an outgoing edge argument on any exit edge.
+    -- Exact check whether `v` (or any downstream VReg tied to `v` via `tied_use_vreg`)
+    -- escapes `loop_idx`: live-in at any exit block outside `loop_idx` or passed as
+    -- an outgoing edge argument on any exit edge.
     fn vreg_escapes_loop(
         *self,
         func: *MachFunc<.A = A, .allocator = alloc>,
         live: *LivenessInfo,
+        tied_next: Slice<?VReg>,
         loop_idx: NaturalLoopId,
         v: VReg,
     ) -> bool where use std.mem.alloc_binding {
         let lp = self.loops.get(loop_idx.index()).unwrap();
-        let vi = v.index();
-        for k in lp.blocks_start..lp.blocks_end {
-            let b = self.loop_blocks.get(k).unwrap();
-            let bid = MachBlockId.from_index(b).unwrap();
-            let succs = func.block_succ_slice(bid);
-            for si in 0usize..succs.len() {
-                let w = succs[si].*.index();
-                continue while self.contains(loop_idx, w);
-                return true while live.is_live_in(w, vi);
-                let args = func.block_edge_args_for_succ(bid, si);
-                for ai in 0usize..args.len() {
-                    return true while args[ai].* == v;
+        var cur: ?VReg = v;
+        var steps = 0usize;
+        while cur is cv? do {
+            let vi = cv.index();
+            for k in lp.blocks_start..lp.blocks_end {
+                let b = self.loop_blocks.get(k).unwrap();
+                let bid = MachBlockId.from_index(b).unwrap();
+                let succs = func.block_succ_slice(bid);
+                for si in 0usize..succs.len() {
+                    let w = succs[si].*.index();
+                    continue while self.contains(loop_idx, w);
+                    return true while live.is_live_in(w, vi);
+                    let args = func.block_edge_args_for_succ(bid, si);
+                    for ai in 0usize..args.len() {
+                        return true while args[ai].* == cv;
+                    }
                 }
             }
+            steps += 1usize;
+            break while vi >= tied_next.len() or steps > tied_next.len();
+            cur = tied_next[vi].*;
         }
         false
     }
@@ -408,6 +417,7 @@ fn loop_split_forbid_mask(
     loop_map: *NaturalLoopMap,
     func: *MachFunc<.A = A, .allocator = alloc>,
     live: *LivenessInfo,
+    tied_next: Slice<?VReg>,
     bi: usize,
     v: VReg,
     bk: usize,
@@ -418,7 +428,7 @@ fn loop_split_forbid_mask(
         let sp = splits.get(i).unwrap();
         continue while sp.preg.bank_bits().as(usize) != bk;
         continue while not loop_map.contains(sp.loop_idx, bi);
-        if loop_map.vreg_escapes_loop(func, live, sp.loop_idx, v) {
+        if loop_map.vreg_escapes_loop(func, live, tied_next, sp.loop_idx, v) {
             mask = builtin.math.bit_or(mask, 1u32.wrapping_shl(sp.preg.hw_index().as(u32)));
         }
     }
@@ -564,6 +574,7 @@ fn try_evict_for_def(
     func: *MachFunc<.A = A, .allocator = alloc>,
     live: *LivenessInfo,
     loop_map: *NaturalLoopMap,
+    tied_next: Slice<?VReg>,
     loop_splits: *Vec<LoopSplit>,
     active_vregs: *Vec<VReg>,
     bank_used: *Array<u32, 4usize>,
@@ -584,7 +595,7 @@ where
     outcomes
         func.mutate_outcomes(alloc)
             and modify(loop_splits, active_vregs, bank_used, spilled)
-            and read(live, loop_map, constraints, vreg_weights, last_use, input_mask)
+            and read(live, loop_map, tied_next, constraints, vreg_weights, last_use, input_mask)
             and kill(
                 loop_splits.storage_view(),
                 active_vregs.sub_view(0usize, active_vregs.length()),
@@ -639,13 +650,17 @@ where
     --    globally spilling outer-loop / post-loop values!
     if bi < loop_map.block_loop.len() {
         if loop_map.block_loop.get(bi).unwrap() is loop_idx? do {
-            if not loop_map.vreg_escapes_loop(func, live, loop_idx, dv) {
+            if not loop_map.vreg_escapes_loop(func, live, tied_next, loop_idx, dv) {
                 var split_ai: ?usize = null;
                 var split_reg: ?PReg = null;
                 var best_split_w = u64.MAX;
                 for ai in 0usize..active_vregs.len() {
                     let av = active_vregs.get(ai).unwrap();
-                    continue while constraints.get(av.index()).unwrap().spill_protected;
+                    -- Loop-boundary splitting keeps `av` in its original physical register
+                    -- everywhere outside the loop (saving on entry edges and restoring on
+                    -- exit edges), and `is_vreg_passthrough` guarantees `av` is never defined
+                    -- or used inside the loop. Thus `spill_protected` (tied/fixed outside the
+                    -- loop) does not prevent splitting `av` across the loop boundary.
                     continue while has_any_split_for_vreg(loop_splits, av);
                     let acls = func.vreg_class(av).unwrap_or(.gpr64);
                     continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256 or .vec512);
@@ -845,6 +860,28 @@ where
     } else {
         NaturalLoopMap.empty()
     }
+    var tied_next = Vec<?VReg>.with_capacity(vc);
+    for _ in 0usize..vc {
+        tied_next.push(null);
+    }
+    if not loop_map.loops.is_empty() {
+        for tbi in 0usize..func.block_count() {
+            let tinsts = func.block_inst_slice(MachBlockId.from_index(tbi).unwrap());
+            for tii in 0usize..tinsts.len() {
+                let tops = func.inst_operands(tinsts[tii].*);
+                for toi in 0usize..tops.len() {
+                    let top = tops[toi].*;
+                    continue while top.role != .tied_use_vreg;
+                    let def_idx = top.aux_u8.as(usize);
+                    if def_idx < tops.len() {
+                        if top.as_vreg() is tv? and tops[def_idx].*.as_vreg() is tdv? do {
+                            tied_next.set(tv.index(), tdv);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let dom_order = dom.preorder;
     let (vreg_forbidden, constraints) =
         compute_register_constraints(func, live, target, .split_calls = allow_splits);
@@ -921,7 +958,7 @@ where
             let pv_pref_mask =
                 if cls == .vec512 and target.has_avx512_zmm32() { 0xFFFF_0000u32 } else { 0u32 }
             let pv_split_forbid =
-                loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, pv, bk);
+                loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, tied_next.as_slice(), bi, pv, bk);
             let pv_clobber_forbid =
                 builtin.math.bit_or(vreg_forbidden.get(pv.index()).unwrap()[bk].*, pv_split_forbid);
             let pv_live_forbid = builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*);
@@ -1043,6 +1080,7 @@ where
                             func,
                             live,
                             loop_map.ref,
+                            tied_next.as_slice(),
                             loop_splits.ref,
                             active_vregs.ref,
                             bank_used.ref,
@@ -1331,7 +1369,7 @@ where
                     occupied
                 }
                 let dv_split_forbid =
-                    loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, dv, bk);
+                    loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, tied_next.as_slice(), bi, dv, bk);
                 let dv_clobber_forbid =
                     builtin
                         .math
@@ -1524,6 +1562,7 @@ where
                                 func,
                                 live,
                                 loop_map.ref,
+                                tied_next.as_slice(),
                                 loop_splits.ref,
                                 active_vregs.ref,
                                 bank_used.ref,

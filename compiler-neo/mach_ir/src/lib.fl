@@ -81,6 +81,7 @@ pub use ra_chordal.{
     lower_parallel_moves,
     materialize_spills_and_remats,
 }
+pub use ra_liveness.{DomTreeInfo, compute_dom_tree}
 pub use ra_spl.{
     HybridAllocResult,
     HybridAllocTier,

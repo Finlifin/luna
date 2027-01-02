@@ -2910,8 +2910,9 @@ where
                     }
                 } else if bits == 0u64 and use_vex {
                     let x15 = XmmReg.from_u8(15u8).unwrap();
-                    code.try_vpxor_xxx(x15, x15, x15)!;
-                    code.try_scalar_vex(opcode, single, dst, lhs, x15)!;
+                    let zreg = if lhs == x15 { XmmReg.from_u8(14u8).unwrap() } else { x15 }
+                    code.try_vpxor_xxx(zreg, zreg, zreg)!;
+                    code.try_scalar_vex(opcode, single, dst, lhs, zreg)!;
                 } else {
                     map_enc(
                         code.try_scalar_vex_literal(opcode, single, dst, lhs, bits, pending_tables),
@@ -2921,46 +2922,81 @@ where
                 let xr = resolve_operand_ymm(func, rhs)!.as_xmm();
                 if is_minmax {
                     -- IEEE `minnum`/`maxnum`: if `rhs` is NaN (`PF=1`), keep `lhs`;
-                    -- otherwise `vminss`/`vmaxss`/`vminsd`/`vmaxsd` returns the non-NaN operand.
-                    let x15 = XmmReg.from_u8(15u8).unwrap();
-                    let eff_r = if dst == xr and dst != lhs {
-                        if use_vex {
-                            code.try_vmovdqu_xx(x15, xr)!;
-                        } else {
-                            code.try_movdqu_xx(x15, xr)!;
-                        }
-                        x15
-                    } else {
-                        xr
-                    }
-                    if dst != lhs {
-                        if use_vex {
-                            code.try_vmovdqu_xx(dst, lhs)!;
-                        } else {
-                            code.try_movdqu_xx(dst, lhs)!;
-                        }
-                    }
-                    let done_lbl = map_enc(code.try_alloc_label())!;
+                    -- otherwise `vminss`/`vmaxss`/`vminsd`/`vmaxsd` with `src1 = lhs, src2 = xr`
+                    -- returns the non-NaN operand (and never clobbers `lhs` when `lhs == xmm15`).
                     if use_vex {
+                        let rhs_nan_lbl = map_enc(code.try_alloc_label())!;
                         if single {
-                            code.try_vucomiss(eff_r, eff_r)!;
+                            code.try_vucomiss(xr, xr)!;
                         } else {
-                            code.try_vucomisd(eff_r, eff_r)!;
+                            code.try_vucomisd(xr, xr)!;
                         }
-                    } else if single {
-                        code.try_ucomiss(eff_r, eff_r)!;
+                        map_enc(code.try_jcc_label(CondCode.p, rhs_nan_lbl))!;
+                        code.try_scalar_vex(opcode, single, dst, lhs, xr)!;
+                        if dst != lhs {
+                            let done_lbl = map_enc(code.try_alloc_label())!;
+                            map_enc(code.try_jmp_label(done_lbl))!;
+                            map_enc(code.bind_label(rhs_nan_lbl))!;
+                            code.try_vmovdqu_xx(dst, lhs)!;
+                            map_enc(code.bind_label(done_lbl))!;
+                        } else {
+                            map_enc(code.bind_label(rhs_nan_lbl))!;
+                        }
                     } else {
-                        code.try_ucomisd(eff_r, eff_r)!;
+                        let x15 = XmmReg.from_u8(15u8).unwrap();
+                        let x14 = XmmReg.from_u8(14u8).unwrap();
+                        if dst == xr and dst != lhs and lhs == x15 and dst == x14 {
+                            -- Both scratch XMMs are live (`lhs == xmm15`, `dst == xr == xmm14`):
+                            -- avoid staging into either scratch by checking NaN directly.
+                            let done_lbl = map_enc(code.try_alloc_label())!;
+                            let rhs_nan_lbl = map_enc(code.try_alloc_label())!;
+                            if single {
+                                code.try_ucomiss(xr, xr)!;
+                            } else {
+                                code.try_ucomisd(xr, xr)!;
+                            }
+                            map_enc(code.try_jcc_label(CondCode.p, rhs_nan_lbl))!;
+                            if single {
+                                code.try_ucomiss(lhs, lhs)!;
+                            } else {
+                                code.try_ucomisd(lhs, lhs)!;
+                            }
+                            map_enc(code.try_jcc_label(CondCode.p, done_lbl))!;
+                            if bin_op == .min {
+                                if single { code.try_minss(dst, lhs)!; } else { code.try_minsd(dst, lhs)!; }
+                            } else {
+                                if single { code.try_maxss(dst, lhs)!; } else { code.try_maxsd(dst, lhs)!; }
+                            }
+                            map_enc(code.try_jmp_label(done_lbl))!;
+                            map_enc(code.bind_label(rhs_nan_lbl))!;
+                            code.try_movdqu_xx(dst, lhs)!;
+                            map_enc(code.bind_label(done_lbl))!;
+                        } else {
+                            let eff_r = if dst == xr and dst != lhs {
+                                let tmp = if lhs == x15 { x14 } else { x15 }
+                                code.try_movdqu_xx(tmp, xr)!;
+                                tmp
+                            } else {
+                                xr
+                            }
+                            if dst != lhs {
+                                code.try_movdqu_xx(dst, lhs)!;
+                            }
+                            let done_lbl = map_enc(code.try_alloc_label())!;
+                            if single {
+                                code.try_ucomiss(eff_r, eff_r)!;
+                            } else {
+                                code.try_ucomisd(eff_r, eff_r)!;
+                            }
+                            map_enc(code.try_jcc_label(CondCode.p, done_lbl))!;
+                            if bin_op == .min {
+                                if single { code.try_minss(dst, eff_r)!; } else { code.try_minsd(dst, eff_r)!; }
+                            } else {
+                                if single { code.try_maxss(dst, eff_r)!; } else { code.try_maxsd(dst, eff_r)!; }
+                            }
+                            map_enc(code.bind_label(done_lbl))!;
+                        }
                     }
-                    map_enc(code.try_jcc_label(CondCode.p, done_lbl))!;
-                    if use_vex {
-                        code.try_scalar_vex(opcode, single, dst, dst, eff_r)!;
-                    } else if bin_op == .min {
-                        if single { code.try_minss(dst, eff_r)!; } else { code.try_minsd(dst, eff_r)!; }
-                    } else {
-                        if single { code.try_maxss(dst, eff_r)!; } else { code.try_maxsd(dst, eff_r)!; }
-                    }
-                    map_enc(code.bind_label(done_lbl))!;
                 } else if use_vex {
                     code.try_scalar_vex(opcode, single, dst, lhs, xr)!;
                 } else {

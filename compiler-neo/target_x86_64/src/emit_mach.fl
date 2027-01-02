@@ -1528,7 +1528,53 @@ impl ReloadState {
             or .test_rr64
             or .test_rr32
             or .vmovq_ry
-            or .vmovd_ry => {},
+            or .vmovd_ry
+            or .vmovq_yr
+            or .vpxor_zero_x
+            or .vpxor_zero_z
+            or .vpxor_yyy
+            or .vpxorq_zzz
+            or .vmovdqu_ym
+            or .vmovdqa_ym
+            or .vmovdqu_xm
+            or .vmovdqa_xm
+            or .vmovdqu_ym_sib
+            or .vmovdqa_ym_sib
+            or .vmovdqu_xm_sib
+            or .vmovdqa_xm_sib
+            or .vmovdqu8_zm
+            or .vmovdqa64_zm
+            or .vmovdqu8_zm_sib
+            or .vmovdqa64_zm_sib
+            or .vaddps_xxx
+            or .vaddpd_xxx
+            or .vsubps_xxx
+            or .vsubpd_xxx
+            or .vmulps_xxx
+            or .vmulpd_xxx
+            or .vdivps_xxx
+            or .vdivpd_xxx
+            or .vaddps_yyy
+            or .vaddpd_yyy
+            or .vsubps_yyy
+            or .vsubpd_yyy
+            or .vmulps_yyy
+            or .vmulpd_yyy
+            or .vdivps_yyy
+            or .vdivpd_yyy
+            or .scalar_ordered_mask
+            or .scalar_blend => {},
+            .float_binary
+            or .float_unary
+            or .float_cmp
+            or .float_conv
+            or .ucomiss_rr
+            or .ucomisd_rr => {
+                -- Scalar float helpers may use `r10`/`r11` as internal scratch,
+                -- but never clobber any other GPR outside their explicit def operands.
+                self.forget(10u8);
+                self.forget(11u8);
+            },
             _ => {
                 self.known.* = 0u32;
                 return;
