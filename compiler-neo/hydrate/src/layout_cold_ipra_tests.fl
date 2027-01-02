@@ -2030,3 +2030,193 @@ test wave8_ext_tsp_packs_address_taken_hot_closures_with_caller {
     std.panic.assert_eq(p2.build_id, p3.elf.build_id);
     std.panic.assert_eq(p2.bytes.as_slice(), p3.elf.bytes.as_slice());
 }
+
+test wave9_interprocedural_freq_propagation_and_noreturn_abort_ipra {
+    var strings = StringPool.new();
+    let empty_relocs = Slice<CompactReloc>.empty();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+    let empty_ipra = IpraFnSummary.empty();
+
+    let code16 = [
+        0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8,
+        0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0xC3u8,
+    ];
+    -- `_start` calls `walk` (w=64) and `rare_debug` (w=1).
+    let start_bbs = [
+        BbLayoutEntry { section_idx: 0u32, rel_offset: 0u32, byte_len: 16u32, exec_weight: 10u32, flags: 0u16, _pad0: 0u16 },
+    ];
+    let start_edges = [
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(0u32).unwrap(), weight: 64u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(1u32).unwrap(), weight: 1u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+    ];
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            1501u32,
+            "_start",
+            .text_hot,
+            code16.as_slice(),
+            ["walk", "rare_debug"].as_slice(),
+            empty_relocs,
+            empty_ipra,
+            start_bbs.as_slice(),
+            start_edges.as_slice(),
+            empty_pp,
+            .role = EntryRole.domain_entry(strings.intern("_start").unwrap()),
+        );
+
+    -- `walk` calls `leave` (w=64); `leave` calls `materialize` at loop-depth 0 (w=1)!
+    -- Transitive propagation gives `materialize` freq = 16 * 64 * 64 = 65536 >> `rare_debug` (freq = 16).
+    let walk_edges = [
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(0u32).unwrap(), weight: 64u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+    ];
+    let p_walk =
+        build_single_sec_cgu(
+            strings.ref,
+            1502u32,
+            "walk",
+            .text_hot,
+            code16.as_slice(),
+            ["leave"].as_slice(),
+            empty_relocs,
+            empty_ipra,
+            start_bbs.as_slice(),
+            walk_edges.as_slice(),
+            empty_pp,
+        );
+    let leave_edges = [
+        BbEdgeSummary { from_bb: 0u32, to_target: DiskHandle.imported_at(0u32).unwrap(), weight: 1u32, kind: 1u8, _pad: [0u8, 0u8, 0u8] },
+    ];
+    let p_leave =
+        build_single_sec_cgu(
+            strings.ref,
+            1503u32,
+            "leave",
+            .text_hot,
+            code16.as_slice(),
+            ["materialize"].as_slice(),
+            empty_relocs,
+            empty_ipra,
+            start_bbs.as_slice(),
+            leave_edges.as_slice(),
+            empty_pp,
+        );
+    let p_mat =
+        build_single_sec_cgu(
+            strings.ref,
+            1504u32,
+            "materialize",
+            .text_hot,
+            code16.as_slice(),
+            Slice<str>.empty(),
+            empty_relocs,
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+    let p_rare =
+        build_single_sec_cgu(
+            strings.ref,
+            1505u32,
+            "rare_debug",
+            .text_hot,
+            code16.as_slice(),
+            ["debug_sink"].as_slice(),
+            empty_relocs,
+            empty_ipra,
+            start_bbs.as_slice(),
+            leave_edges.as_slice(),
+            empty_pp,
+        );
+    let p_sink =
+        build_single_sec_cgu(
+            strings.ref,
+            1506u32,
+            "debug_sink",
+            .text_hot,
+            code16.as_slice(),
+            Slice<str>.empty(),
+            empty_relocs,
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+
+    let cfg = LinkConfig.default_exec();
+    let hdrs = [p_start.header.ref, p_walk.header.ref, p_leave.header.ref, p_mat.header.ref, p_rare.header.ref, p_sink.header.ref];
+    let plan = compute_global_link_plan(hdrs.as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("plan failed"),
+    }
+    let va_mat = plan.placed_sections.get(3usize).unwrap().vaddr;
+    let va_rare = plan.placed_sections.get(4usize).unwrap().vaddr;
+    -- Transitive hot callee `materialize` MUST pack before `rare_debug`!
+    std.panic.assert(va_mat < va_rare);
+
+    -- Part 2: Verify noreturn `flurry_runtime_abort` (unannotated `rt_primitive`) does NOT
+    -- poison a leaf function's IPRA clobber mask!
+    var caller_ipra = IpraFnSummary.empty();
+    caller_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    caller_ipra.actual_frame_bytes = 16u32;
+    caller_ipra.certified_bound_bytes = 32u32;
+
+    var checked_leaf_ipra = IpraFnSummary.empty();
+    checked_leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    checked_leaf_ipra.gpr_clobber_mask = 0x1u32; -- only RAX; calls `flurry_runtime_abort` on OOB
+
+    let pp = [
+        PatchPointEntry { section_idx: 0u32, reg_id: 1u8, patch_kind: 0u8, offset: 0u32, byte_len: 5u16, frame_delta_bytes: 8u16, _pad0: 1u16 },
+    ];
+    let p_c =
+        build_single_sec_cgu(
+            strings.ref,
+            1511u32,
+            "_start",
+            .text_hot,
+            code16.as_slice(),
+            ["checked_leaf"].as_slice(),
+            empty_relocs,
+            caller_ipra,
+            empty_bb,
+            empty_edge,
+            pp.as_slice(),
+            .role = EntryRole.domain_entry(strings.intern("_start").unwrap()),
+        );
+    let p_cl =
+        build_single_sec_cgu(
+            strings.ref,
+            1512u32,
+            "checked_leaf",
+            .text_hot,
+            code16.as_slice(),
+            ["flurry_runtime_abort"].as_slice(),
+            empty_relocs,
+            checked_leaf_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+    let p_abort =
+        build_single_sec_cgu(
+            strings.ref,
+            1513u32,
+            "flurry_runtime_abort",
+            .text_cold,
+            code16.as_slice(),
+            Slice<str>.empty(),
+            empty_relocs,
+            empty_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+            .role = EntryRole.rt_primitive,
+        );
+    let plan2 = compute_global_link_plan([p_c.header.ref, p_cl.header.ref, p_abort.header.ref].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("plan2 failed"),
+    }
+    std.panic.assert_eq(plan2.applied_ipra_patches.len(), 1usize);
+    std.panic.assert_eq(plan2.ipra_saved_bytes, 8u64);
+}

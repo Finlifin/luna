@@ -840,6 +840,7 @@ fn run_ipra_stage(
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     run_ipra: bool,
     arch: ElfArch,
+    abort_sym: ?SymId,
 ) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>>
 where
     outcomes read(headers, headers'reach, symtab, cgu_import_sym_ids) and heap_effect(),
@@ -870,9 +871,18 @@ where
         }
 
         -- Hand-assembled `flurry_rt` primitives leave `gpr_clobber_mask == 0` when unannotated;
-        -- treat them conservatively as SysV clobbering so IPRA never elides live caller saves.
+        -- treat returning ones conservatively as SysV clobbering so IPRA never elides live
+        -- caller saves. Provably noreturn abort stubs (`flurry_runtime_abort`) never return
+        -- to their caller, so they cannot clobber live registers on return.
         if h.key.role.* == .rt_primitive and summary.gpr_clobber_mask == 0u32 {
-            summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
+            let is_noreturn_abort = if abort_sym is ab? do {
+                not h.exports.is_empty() and h.exports.get(0usize).unwrap().name == ab
+            } else {
+                false
+            }
+            if not is_noreturn_abort {
+                summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
+            }
         }
         let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
         for im_i in 0usize..imp_ids.len() {
@@ -1256,8 +1266,9 @@ where
         .symtab
         .verify_resolved(live_sym_flags.as_slice(), .allow_extern_c_dyn = config.allow_dynamic_extern_c)!;
 
+    let abort_sym = strings.lookup("flurry_runtime_abort");
     let (ipra_saved_bytes, applied_ipra_patches) =
-        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra, config.arch)!;
+        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra, config.arch, abort_sym)!;
 
     var icf_leaders = Vec<GlobalSecId>.try_with_capacity(total_secs)!;
     var icf_folded_count: usize = 0usize;

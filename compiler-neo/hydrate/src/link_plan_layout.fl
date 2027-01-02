@@ -511,32 +511,54 @@ where
         }
     }
 
-    -- Weight each hot function primarily by its incident hot call-graph traffic so
-    -- rarely-called setup functions with local loops never outrank hot call chains.
-    var call_heat = Vec<u64>.try_with_capacity(n_hot)!;
-    for _ in 0usize..n_hot {
-        call_heat.try_push(0u64)!;
+    -- Interprocedural static call-frequency propagation (4 top-down relaxation passes
+    -- from entry): a callee called at loop-depth 0 inside a hot caller (e.g.
+    -- `walk -> leave -> materialize`, `hash_entry_slices -> xxh64 -> finalize_tail`)
+    -- inherits its caller's hot frequency, while a rarely-called function with a local
+    -- loop does not hijack the front of `.text`.
+    let max_freq: u64 = 1_000_000u64;
+    var fn_freq = Vec<u64>.try_with_capacity(n_hot)!;
+    var next_freq = Vec<u64>.try_with_capacity(n_hot)!;
+    for hi in 0usize..n_hot {
+        let init_f = if blocks[hi].*.is_entry { 16u64 } else { 1u64 }
+        fn_freq.try_push(init_f)!;
+        next_freq.try_push(init_f)!;
     }
-    for ei in 0usize..edges.len() {
-        let e = edges.get(ei).unwrap();
-        let u = e.from.as(usize);
-        let v = e.to.as(usize);
-        let w = e.weight.as(u64);
-        if u < n_hot {
-            call_heat.set(u, call_heat.get(u).unwrap().saturating_add(w));
+    for _pass in 0usize..4usize {
+        for hi in 0usize..n_hot {
+            next_freq.set(hi, if blocks[hi].*.is_entry { 16u64 } else { 1u64 });
         }
-        if v < n_hot {
-            call_heat.set(v, call_heat.get(v).unwrap().saturating_add(w));
+        for ei in 0usize..edges.len() {
+            let e = edges.get(ei).unwrap();
+            let u = e.from.as(usize);
+            let v = e.to.as(usize);
+            continue while u >= n_hot or v >= n_hot;
+            let local_mult = e.weight.min(64u32).max(1u32).as(u64);
+            let contrib = fn_freq.get(u).unwrap().saturating_mul(local_mult).min(max_freq);
+            let nv = next_freq.get(v).unwrap().saturating_add(contrib).min(max_freq);
+            next_freq.set(v, nv);
+        }
+        for hi in 0usize..n_hot {
+            fn_freq.set(hi, next_freq.get(hi).unwrap());
+        }
+    }
+
+    -- Scale edge weights and block execution weights by propagated interprocedural
+    -- frequency so both Ext-TSP merging and cluster density sorting reflect true
+    -- transitive hotness.
+    for ei in 0usize..edges.len() {
+        var e = edges.get(ei).unwrap();
+        let u = e.from.as(usize);
+        if u < n_hot {
+            let local_mult = e.weight.min(64u32).max(1u32).as(u64);
+            let prop_w = fn_freq.get(u).unwrap().saturating_mul(local_mult).min(max_freq);
+            e.weight = prop_w.max(1u64).as(u32);
+            edges.set(ei, e);
         }
     }
     for hi in 0usize..n_hot {
-        let ch = call_heat.get(hi).unwrap();
-        if ch > 0u64 {
-            let capped = if ch > u32.MAX.as(u64) { u32.MAX } else { ch.as(u32) }
-            blocks[hi].exec_weight.* = capped;
-        } else {
-            blocks[hi].exec_weight.* = blocks[hi].exec_weight.*.min(16u32);
-        }
+        let f = fn_freq.get(hi).unwrap();
+        blocks[hi].exec_weight.* = f.max(1u64).as(u32);
     }
 
     let ordered_ids = compute_function_ext_tsp_order(blocks.as_slice(), edges.as_slice())!;
