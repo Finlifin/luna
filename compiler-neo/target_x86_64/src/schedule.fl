@@ -70,6 +70,7 @@ pub pure fn x86_mach_op_llvm_inst(op: X86MachOp) -> ?Instruction {
         .lea_disp or .lea_sib or .lea_rip_sym or .osdc_drop_anchor => Instruction.lea64_r,
         .lea_disp32 or .lea_sib32 => Instruction.lea64_32r,
         .add_rr64 or .add_checked => Instruction.add64_rr,
+        .adc_rr64 or .sbb_rr64 => Instruction.adc64_rr,
         .add_ri32 or .add_rsp_imm32 or .add_checked_ri => Instruction.add64_ri32,
         .add_rr32 => Instruction.add32_rr,
         .add_ri32_w32 => Instruction.add32_ri,

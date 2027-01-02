@@ -975,6 +975,7 @@ fn try_emit_alu_bit_inst(
     ops: Slice<MachOperand>,
     use_vex: bool,
     emit_vzeroupper: bool,
+    preserve_flags: bool,
     tuning: TuningFlags,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
@@ -991,11 +992,37 @@ where
             code.try_imul_r64(resolve_operand_gpr(func, ops[2usize].*)!)!;
             true
         },
+        .adc_rr64 or .sbb_rr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            if op == .adc_rr64 {
+                if dst != lhs and dst == rhs {
+                    code.try_adc_rr64(dst, lhs)!;
+                } else {
+                    if dst != lhs {
+                        code.try_mov_rr64(dst, lhs)!;
+                    }
+                    code.try_adc_rr64(dst, rhs)!;
+                }
+            } else if dst != lhs and dst == rhs {
+                -- `sbb` is non-commutative and must preserve incoming CF (`mov` does not touch RFLAGS).
+                code.try_mov_rr64(Gpr64.r11, rhs)!;
+                code.try_mov_rr64(dst, lhs)!;
+                code.try_sbb_rr64(dst, Gpr64.r11)!;
+            } else {
+                if dst != lhs {
+                    code.try_mov_rr64(dst, lhs)!;
+                }
+                code.try_sbb_rr64(dst, rhs)!;
+            }
+            true
+        },
         .add_rr64 or .sub_rr64 or .imul_rr64 or .and_rr64 or .or_rr64 or .xor_rr64 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
             let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
-            if op == .add_rr64 and dst != lhs and dst != rhs {
+            if op == .add_rr64 and not preserve_flags and dst != lhs and dst != rhs {
                 if IndexReg.from_gpr(rhs) is idx? do {
                     code.try_lea(dst, MemAddr.indexed(lhs, idx, Scale.x1, 0i32))!;
                     return true;
@@ -3077,7 +3104,7 @@ where
     }
 
     return while try_emit_mov_lea_inst(func, op, ops, use_vex, preserve_flags, code)!;
-    return while try_emit_alu_bit_inst(func, op, ops, use_vex, emit_vzeroupper, tuning, code)!;
+    return while try_emit_alu_bit_inst(func, op, ops, use_vex, emit_vzeroupper, preserve_flags, tuning, code)!;
     return while try_emit_simd_inst(func, op, ops, use_vex, code)!;
     return while try_emit_simd_avx512_inst(func, op, ops, code)!;
 

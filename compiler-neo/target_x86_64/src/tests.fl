@@ -14,6 +14,7 @@ use emit_mach_inst.try_emit_phys_move;
 use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.{BranchKind, CodeOffset, CodeReloc, LabelEntry, LabelFixup, LabelId, RelocKind}
+use frame_values.try_fuse_carry_borrow_chains;
 use isa.{
     Avx2Cap,
     Avx512BwCap,
@@ -21222,5 +21223,111 @@ test frame_values_forwards_sole_subword_store_with_unwritten_tail_padding {
         let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
         let _ = allocate_chordal(f.ref, target).unwrap();
         verify_allocation(f.ref, target).unwrap();
+    }
+}
+
+test carry_borrow_chain_fuses_to_add_adc_and_sub_sbb_without_cmp_or_setb {
+    -- Verify both `u128` wrapping add (`add + cmp(ult) + setb + add + add` -> `add + adc`)
+    -- and `u128` wrapping sub (`sub + cmp(ult) + setb + sub + sub` -> `sub + sbb`),
+    -- eliding `cmp_rr64`, `setcc_r8`, and the intermediate `add`/`sub`, and passing
+    -- regalloc + verification + x86-64 machine code emission!
+    for is_sub in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let b0 = f.add_block().unwrap();
+        let a_lo = f.new_vreg(.gpr64).unwrap();
+        let a_hi = f.new_vreg(.gpr64).unwrap();
+        let b_lo = f.new_vreg(.gpr64).unwrap();
+        let b_hi = f.new_vreg(.gpr64).unwrap();
+        let lo = f.new_vreg(.gpr64).unwrap();
+        let c_b = f.new_vreg(.gpr64).unwrap();
+        let mid = f.new_vreg(.gpr64).unwrap();
+        let hi = f.new_vreg(.gpr64).unwrap();
+
+        var df = MachInstFlags.empty();
+        df.defs_flags = true;
+        var uf = MachInstFlags.empty();
+        uf.uses_flags = true;
+        var tf = MachInstFlags.empty();
+        tf.is_terminator = true;
+
+        let alu_op = if is_sub { X86MachOp.sub_rr64.code() } else { X86MachOp.add_rr64.code() }
+        let i_lo = f.push_inst(
+            alu_op,
+            [MachOperand.def_reg(lo, .gpr64), MachOperand.tied_use(a_lo, .gpr64, 0u8), MachOperand.use_reg(b_lo, .gpr64)].as_slice(),
+            .flags = df,
+        ).unwrap();
+        let i_cmp = if is_sub {
+            f.push_inst(
+                X86MachOp.cmp_rr64.code(),
+                [MachOperand.use_reg(a_lo, .gpr64), MachOperand.use_reg(b_lo, .gpr64)].as_slice(),
+                .flags = df,
+            ).unwrap()
+        } else {
+            f.push_inst(
+                X86MachOp.cmp_rr64.code(),
+                [MachOperand.use_reg(lo, .gpr64), MachOperand.use_reg(a_lo, .gpr64)].as_slice(),
+                .flags = df,
+            ).unwrap()
+        }
+        let i_set = f.push_inst(
+            X86MachOp.setcc_r8.code(),
+            [MachOperand.def_reg(c_b, .gpr64), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32))].as_slice(),
+            .flags = uf,
+        ).unwrap();
+        let i_mid = f.push_inst(
+            alu_op,
+            [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(a_hi, .gpr64, 0u8), MachOperand.use_reg(b_hi, .gpr64)].as_slice(),
+            .flags = df,
+        ).unwrap();
+        let i_hi = f.push_inst(
+            alu_op,
+            [MachOperand.def_reg(hi, .gpr64), MachOperand.tied_use(mid, .gpr64, 0u8), MachOperand.use_reg(c_b, .gpr64)].as_slice(),
+            .flags = df,
+        ).unwrap();
+        let i_ret = f.push_inst(
+            X86MachOp.ret.code(),
+            [
+                MachOperand.fixed_use_reg(lo, .gpr64, PReg.gp(0u8).unwrap()),
+                MachOperand.fixed_use_reg(hi, .gpr64, PReg.gp(2u8).unwrap()),
+            ].as_slice(),
+            .flags = tf,
+        ).unwrap();
+
+        let empty_b = Slice<MachBlockId>.empty();
+        let empty_v = Slice<VReg>.empty();
+        f.set_block_contents(
+            b0,
+            [i_lo, i_cmp, i_set, i_mid, i_hi, i_ret].as_slice(),
+            [a_lo, a_hi, b_lo, b_hi].as_slice(),
+            empty_b,
+            empty_b,
+            empty_v,
+        ).unwrap();
+
+        try_fuse_carry_borrow_chains(f.ref)! {
+            _ => std.panic.panic("try_fuse_carry_borrow_chains failed"),
+        }
+
+        -- `i_cmp` and `i_mid` must be neutralized to `nop`, and `i_hi` rewritten to `adc_rr64`/`sbb_rr64`.
+        std.panic.assert_eq(f.inst_row(i_cmp).unwrap().opcode, X86MachOp.nop.code());
+        std.panic.assert_eq(f.inst_row(i_mid).unwrap().opcode, X86MachOp.nop.code());
+        let hi_row = f.inst_row(i_hi).unwrap();
+        let expected_op = if is_sub { X86MachOp.sbb_rr64.code() } else { X86MachOp.adc_rr64.code() }
+        std.panic.assert_eq(hi_row.opcode, expected_op);
+        std.panic.assert(hi_row.flags.uses_flags);
+        std.panic.assert(hi_row.flags.defs_flags);
+
+        let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+        let _ = emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: target,
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        ).unwrap();
     }
 }

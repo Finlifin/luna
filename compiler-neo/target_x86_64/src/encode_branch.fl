@@ -425,24 +425,16 @@ where use std.mem.alloc_binding
         .use_vex: bool = false,
         .use_ymm: bool = false,
     ) -> ![AllocErr, X86EncodeErr] void {
-        let forward = self.try_alloc_label()!;
-        let done = self.try_alloc_label()!;
-        self.try_mov_ri32(Gpr64.rcx, bytes)!;
-        self.try_sub_rr64(Gpr64.rdi, Gpr64.rsi)!;
-        self.try_cmp_rr64(Gpr64.rdi, Gpr64.rcx)!;
-        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rsi, Scale.x1, 0i32))!;
-        self.try_jcc_label(CondCode.ae, forward)!;
-        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, -1i32))!;
-        self.try_lea(Gpr64.rsi, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, -1i32))!;
-        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFDu8)))!; -- std
-        self
-            .try_emit_legacy_unchecked(
-                LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
-            )!;                                                                    -- rep movsb
-        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFCu8)))!; -- cld
-        self.try_jmp_label(done)!;
-        self.bind_label(forward)!;
         if bytes >= 16u32 and bytes <= 256u32 {
+            -- Keep the non-overlapping / backward-overlap (`dst <= src` or
+            -- `dst >= src + bytes`) SIMD copy as the hot fallthrough path and
+            -- avoid loading `rcx` until the cold forward-overlap fallback.
+            let backward = self.try_alloc_label()!;
+            let done = self.try_alloc_label()!;
+            self.try_sub_rr64(Gpr64.rdi, Gpr64.rsi)!;
+            self.try_cmp_ri32(Gpr64.rdi, bytes.as(i32))!;
+            self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rsi, Scale.x1, 0i32))!;
+            self.try_jcc_label(CondCode.b, backward)!;
             let ymm = YmmReg.from_u8(15u8).unwrap();
             let xmm = XmmReg.from_u8(15u8).unwrap();
             var off = 0u32;
@@ -488,12 +480,41 @@ where use std.mem.alloc_binding
                 self.try_movzx_r64_m8(Gpr64.rcx, MemAddr.disp(Gpr64.rsi, d))!;
                 self.try_mov_mr8(MemAddr.disp(Gpr64.rdi, d), Gpr64.rcx)!;
             }
-        } else {
+            self.try_jmp_label(done)!;
+            self.bind_label(backward)!;
+            self.try_mov_ri32(Gpr64.rcx, bytes)!;
+            self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, -1i32))!;
+            self.try_lea(Gpr64.rsi, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, -1i32))!;
+            self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFDu8)))!; -- std
             self
                 .try_emit_legacy_unchecked(
                     LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
-                )!;
+                )!;                                                                    -- rep movsb
+            self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFCu8)))!; -- cld
+            self.bind_label(done)!;
+            return;
         }
+        let forward = self.try_alloc_label()!;
+        let done = self.try_alloc_label()!;
+        self.try_mov_ri32(Gpr64.rcx, bytes)!;
+        self.try_sub_rr64(Gpr64.rdi, Gpr64.rsi)!;
+        self.try_cmp_rr64(Gpr64.rdi, Gpr64.rcx)!;
+        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rsi, Scale.x1, 0i32))!;
+        self.try_jcc_label(CondCode.ae, forward)!;
+        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, -1i32))!;
+        self.try_lea(Gpr64.rsi, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, -1i32))!;
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFDu8)))!; -- std
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
+            )!;                                                                    -- rep movsb
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFCu8)))!; -- cld
+        self.try_jmp_label(done)!;
+        self.bind_label(forward)!;
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
+            )!;
         self.bind_label(done)!;
     }
 }

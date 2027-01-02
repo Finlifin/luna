@@ -14,7 +14,7 @@
 -}
 use abi.{AbiRegSpec, CallingConv, SysVPairLayout, SysVParamAbiMap}
 use errors.X86CodegenErr;
-use frame_values.{fold_redundant_extensions, try_forward_frame_values}
+use frame_values.{fold_redundant_extensions, try_forward_frame_values, try_fuse_carry_borrow_chains}
 use isa.IsaFeatureMask;
 use isel_state.IselState;
 use luna_base.deliver_domain_alloc;
@@ -406,6 +406,8 @@ pub enum X86MachOp {
     umul_pow2_checked = 363,
     add_checked_ri = 364,
     sub_checked_ri = 365,
+    adc_rr64 = 366,
+    sbb_rr64 = 367,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -676,6 +678,7 @@ where
     }
     try_fold_frame_bases(st.func.ref, .forward = forward)!;
     fold_redundant_extensions(st.func.ref);
+    try_fuse_carry_borrow_chains(st.func.ref)!;
     st.func
 }
 

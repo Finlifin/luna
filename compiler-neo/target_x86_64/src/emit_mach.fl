@@ -1464,6 +1464,8 @@ impl ReloadState {
             or .lea_rip_sym
             or .add_rr64
             or .sub_rr64
+            or .adc_rr64
+            or .sbb_rr64
             or .imul_rr64
             or .imul_rri32
             or .and_rr64
@@ -2203,6 +2205,7 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
             or .lock_xadd_mr64
             or .lock_xadd_mr32
             or .lock_xadd_mr16
+            or .sbb_rr64
             or .lock_xadd_mr8 => {
                 gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
             },

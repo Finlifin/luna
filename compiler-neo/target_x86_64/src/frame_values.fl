@@ -14,8 +14,10 @@ use luna_mach_ir.{
     MachOperand,
     RegClass,
     SpillSlotId,
+    VReg,
     compute_dom_tree,
 }
+use regs.CondCode;
 use std.mem.AllocErr;
 use std.prelude.*;
 
@@ -1233,6 +1235,385 @@ fn try_forward_frame_values(
         if out != range.end_usize() {
             let start = range.start_usize();
             func.blocks[bi].insts.* = ExtraSlice.new(start.as(u32), (out - start).as(u32)).unwrap();
+        }
+    }
+}
+
+struct CarryMatch {
+    set_pos: usize,
+    cmp_pos: usize,
+    cmp_x: VReg,
+    cmp_y: VReg,
+    cc_is_b: bool,
+    carry_single_use: bool,
+}
+
+fn match_carry_setcc(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bi: usize,
+    range_start: usize,
+    v_start: VReg,
+    def_block: Slice<u32>,
+    def_pos: Slice<u32>,
+    use_counts: Slice<u32>,
+) -> ?CarryMatch
+where use std.mem.alloc_binding
+{
+    var cur = v_start;
+    var single_use = true;
+    for _ in 0usize..3usize {
+        return null while cur.index() >= def_block.len();
+        return null while def_block[cur.index()].* != bi.as(u32);
+        let p = def_pos[cur.index()].*.as(usize);
+        let id = func.block_insts[range_start + p].*;
+        let row = func.inst_row(id)?;
+        let op = X86MachOp.from_code(row.opcode)?;
+        if use_counts[cur.index()].* != 1u32 {
+            single_use = false;
+        }
+        if op == .setcc_r8 {
+            return null while row.operands.len_usize() != 2usize or row.mem_chain != 0u16;
+            let cc_op = func.operands[row.operands.start_usize() + 1usize].*;
+            return null while cc_op.role != .imm32;
+            let cc_b = CondCode.b.raw_u8().as(u32);
+            let cc_a = CondCode.a.raw_u8().as(u32);
+            return null while cc_op.payload != cc_b and cc_op.payload != cc_a;
+            let cc_is_b = cc_op.payload == cc_b;
+            -- Locate the immediately preceding flag-defining instruction in this block.
+            var cp = p;
+            while cp > 0usize {
+                cp -= 1usize;
+                let crow = func.inst_row(func.block_insts[range_start + cp].*)?;
+                continue while not crow.flags.defs_flags;
+                let cop = X86MachOp.from_code(crow.opcode)?;
+                return null while cop != .cmp_rr64 or crow.operands.len_usize() != 2usize;
+                let cstart = crow.operands.start_usize();
+                let o0 = func.operands[cstart].*;
+                let o1 = func.operands[cstart + 1usize].*;
+                return null while not o0.is_use()
+                    or not o1.is_use()
+                    or o0.reg_class != .gpr64
+                    or o1.reg_class != .gpr64;
+                let x = o0.as_vreg()?;
+                let y = o1.as_vreg()?;
+                return CarryMatch {
+                    set_pos: p,
+                    cmp_pos: cp,
+                    cmp_x: if cc_is_b { x } else { y },
+                    cmp_y: if cc_is_b { y } else { x },
+                    cc_is_b: cc_is_b,
+                    carry_single_use: single_use,
+                };
+            }
+            return null;
+        }
+        if op matches .movzx_r64_r8 or .mov_rr64 {
+            return null while row.operands.len_usize() != 2usize or row.mem_chain != 0u16;
+            let src = func.operands[row.operands.start_usize() + 1usize].*;
+            return null while not src.is_use() or src.reg_class != .gpr64;
+            cur = src.as_vreg()?;
+            continue;
+        }
+        return null;
+    }
+    null
+}
+
+fn has_tied_use_between(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    range_start: usize,
+    from_exclusive: usize,
+    to_exclusive: usize,
+    v: VReg,
+) -> bool
+where use std.mem.alloc_binding
+{
+    return false while from_exclusive + 1usize >= to_exclusive;
+    for p in (from_exclusive + 1usize)..to_exclusive {
+        let row? = func.inst_row(func.block_insts[range_start + p].*) else { continue; }
+        let s = row.operands.start_usize();
+        let n = row.operands.len_usize();
+        for oi in 0usize..n {
+            let op = func.operands[s + oi].*;
+            if op.role == .tied_use_vreg and op.as_vreg() == v {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+-- Fuse multi-limb carry/borrow chains in pre-RA SSA MachIR:
+--   `sub mid, a_hi, b_hi; ...; sub hi, mid, (x <u y)` -> `sbb hi, a_hi, b_hi`
+--   `add mid, a_hi, b_hi; ...; add hi, mid, (lo <u x)` -> `adc hi, a_hi, b_hi`
+-- When the low-limb `sub_rr64(lo, x, y)` or `add_rr64(lo, x, y)` already sets the
+-- exact same `CF` with no intervening flag clobber, the redundant `cmp_rr64` is
+-- also elided, collapsing 6-7 instructions into a 2-instruction `sub+sbb`/`add+adc`.
+fn try_fuse_carry_borrow_chains(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> !AllocErr void
+where use std.mem.alloc_binding
+{
+    let n_vregs = func.vreg_count();
+    return while n_vregs == 0usize;
+
+    var use_counts = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_vregs)!;
+    var def_block = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_vregs)!;
+    var def_pos = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_vregs)!;
+    for _ in 0usize..n_vregs {
+        use_counts.try_push(0u32)!;
+        def_block.try_push(u32.MAX)!;
+        def_pos.try_push(0u32)!;
+    }
+
+    for i in 0usize..func.edge_args.len() {
+        let v = func.edge_args[i].*;
+        if v.index() < n_vregs {
+            use_counts.set(v.index(), use_counts.get(v.index()).unwrap() + 1u32);
+        }
+    }
+    for bi in 0usize..func.block_count() {
+        let range = func.blocks[bi].insts.*;
+        for off in 0usize..range.len_usize() {
+            let id = func.block_insts[range.start_usize() + off].*;
+            let row = func.inst_row(id).unwrap();
+            let s = row.operands.start_usize();
+            let n = row.operands.len_usize();
+            for oi in 0usize..n {
+                let op = func.operands[s + oi].*;
+                if op.as_vreg() is v? do {
+                    if v.index() < n_vregs {
+                        if op.is_use() {
+                            use_counts.set(v.index(), use_counts.get(v.index()).unwrap() + 1u32);
+                        }
+                        if op.is_def() {
+                            def_block.set(v.index(), bi.as(u32));
+                            def_pos.set(v.index(), off.as(u32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var flags_live_after = Vec<bool, .A = A, .allocator = alloc>.new();
+    var rebuilt = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+    for bi in 0usize..func.block_count() {
+        let range = func.blocks[bi].insts.*;
+        let n = range.len_usize();
+        continue while n < 4usize;
+        let rstart = range.start_usize();
+
+        flags_live_after.clear();
+        for _ in 0usize..n {
+            flags_live_after.try_push(false)!;
+        }
+        var fl_live = false;
+        var bp = n;
+        while bp > 0usize {
+            bp -= 1usize;
+            flags_live_after.set(bp, fl_live);
+            let r = func.inst_row(func.block_insts[rstart + bp].*).unwrap();
+            if r.flags.defs_flags {
+                fl_live = false;
+            }
+            if r.flags.uses_flags {
+                fl_live = true;
+            }
+        }
+
+        var block_rebuilt = false;
+        rebuilt.clear();
+        for pos in 0usize..n {
+            let id_hi = func.block_insts[rstart + pos].*;
+            var row_hi = func.inst_row(id_hi).unwrap();
+            var fused = false;
+            if
+                not flags_live_after.get(pos).unwrap()
+                    and row_hi.operands.len_usize() == 3usize
+                    and row_hi.mem_chain == 0u16
+                    and not row_hi.flags.has_side_effect
+                    and not row_hi.flags.uses_flags
+            {
+                if X86MachOp.from_code(row_hi.opcode) is op_hi? do {
+                    if op_hi == .add_rr64 or op_hi == .sub_rr64 {
+                        let s_hi = row_hi.operands.start_usize();
+                        let dst_hi = func.operands[s_hi].*;
+                        let lhs_hi = func.operands[s_hi + 1usize].*;
+                        let rhs_hi = func.operands[s_hi + 2usize].*;
+                        if
+                            dst_hi.role == .def_vreg
+                                and dst_hi.reg_class == .gpr64
+                                and lhs_hi.is_use()
+                                and lhs_hi.reg_class == .gpr64
+                                and rhs_hi.is_use()
+                                and rhs_hi.reg_class == .gpr64
+                        {
+                            if lhs_hi.as_vreg() is lv? and rhs_hi.as_vreg() is rv? do {
+                                -- Try `(mid = lv, carry = rv)`, and for commutative `add_rr64` also `(mid = rv, carry = lv)`.
+                                for swap in 0u32..2u32 {
+                                    break while fused;
+                                    continue while swap == 1u32 and op_hi != .add_rr64;
+                                    let mid_v = if swap == 0u32 { lv } else { rv }
+                                    let carry_v = if swap == 0u32 { rv } else { lv }
+                                    continue while mid_v.index() >= n_vregs
+                                        or use_counts.get(mid_v.index()).unwrap() != 1u32
+                                        or def_block.get(mid_v.index()).unwrap() != bi.as(u32);
+                                    let mid_pos = def_pos.get(mid_v.index()).unwrap().as(usize);
+                                    continue while mid_pos >= pos
+                                        or flags_live_after.get(mid_pos).unwrap();
+                                    let id_mid = func.block_insts[rstart + mid_pos].*;
+                                    let row_mid = func.inst_row(id_mid).unwrap();
+                                    continue while row_mid.opcode != op_hi.code()
+                                        or row_mid.operands.len_usize() != 3usize
+                                        or row_mid.mem_chain != 0u16
+                                        or row_mid.flags.has_side_effect
+                                        or row_mid.flags.uses_flags;
+                                    let s_mid = row_mid.operands.start_usize();
+                                    let mid_lhs = func.operands[s_mid + 1usize].*;
+                                    let mid_rhs = func.operands[s_mid + 2usize].*;
+                                    continue while not mid_lhs.is_use()
+                                        or not mid_rhs.is_use()
+                                        or mid_lhs.reg_class != .gpr64
+                                        or mid_rhs.reg_class != .gpr64;
+                                    let a_hi? = mid_lhs.as_vreg() else { continue; }
+                                    let b_hi? = mid_rhs.as_vreg() else { continue; }
+                                    continue while has_tied_use_between(func, rstart, mid_pos, pos, a_hi)
+                                        or has_tied_use_between(func, rstart, mid_pos, pos, b_hi);
+                                    let cm? = match_carry_setcc(
+                                        func,
+                                        bi,
+                                        rstart,
+                                        carry_v,
+                                        def_block.as_slice(),
+                                        def_pos.as_slice(),
+                                        use_counts.as_slice(),
+                                    ) else {
+                                        continue;
+                                    }
+                                    -- Find the last `defs_flags` instruction before `pos`, skipping `mid_pos`.
+                                    var flag_pos: ?usize = null;
+                                    var fp = pos;
+                                    while fp > 0usize {
+                                        fp -= 1usize;
+                                        continue while fp == mid_pos;
+                                        let fr = func.inst_row(func.block_insts[rstart + fp].*).unwrap();
+                                        if fr.flags.defs_flags {
+                                            flag_pos = fp;
+                                            break;
+                                        }
+                                    }
+                                    var need_emit_cmp = true;
+                                    var elide_cmp = false;
+                                    if flag_pos is fpos? do {
+                                        if fpos == cm.cmp_pos and cm.cc_is_b {
+                                            need_emit_cmp = false;
+                                            -- Check whether `lo_pos` (`sub_rr64`/`add_rr64`) already produced
+                                            -- the exact same `CF` so `cmp_rr64` itself can be elided.
+                                            var other_flag_user = false;
+                                            for up in (cm.cmp_pos + 1usize)..pos {
+                                                continue while up == cm.set_pos or up == mid_pos;
+                                                let ur = func.inst_row(func.block_insts[rstart + up].*).unwrap();
+                                                if ur.flags.uses_flags {
+                                                    other_flag_user = true;
+                                                    break;
+                                                }
+                                            }
+                                            if cm.carry_single_use and not other_flag_user {
+                                                var lp = cm.cmp_pos;
+                                                while lp > 0usize {
+                                                    lp -= 1usize;
+                                                    continue while lp == mid_pos;
+                                                    let lr = func.inst_row(func.block_insts[rstart + lp].*).unwrap();
+                                                    continue while not lr.flags.defs_flags;
+                                                    if lr.operands.len_usize() == 3usize and lr.mem_chain == 0u16 {
+                                                        let ls = lr.operands.start_usize();
+                                                        let l0 = func.operands[ls].*.as_vreg();
+                                                        let l1 = func.operands[ls + 1usize].*.as_vreg();
+                                                        let l2 = func.operands[ls + 2usize].*.as_vreg();
+                                                        if op_hi == .sub_rr64 and lr.opcode == X86MachOp.sub_rr64.code() {
+                                                            if l1 == cm.cmp_x and l2 == cm.cmp_y {
+                                                                elide_cmp = true;
+                                                            }
+                                                        } else if op_hi == .add_rr64 and lr.opcode == X86MachOp.add_rr64.code() {
+                                                            if l0 == cm.cmp_x and (l1 == cm.cmp_y or l2 == cm.cmp_y) {
+                                                                elide_cmp = true;
+                                                            }
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if need_emit_cmp {
+                                        continue while has_tied_use_between(func, rstart, cm.cmp_pos, pos, cm.cmp_x)
+                                            or has_tied_use_between(func, rstart, cm.cmp_pos, pos, cm.cmp_y);
+                                        var cflags = MachInstFlags.empty();
+                                        cflags.defs_flags = true;
+                                        let new_cmp = func
+                                            .try_push_inst(
+                                                X86MachOp.cmp_rr64.code(),
+                                                [
+                                                    MachOperand.use_reg(cm.cmp_x, RegClass.gpr64),
+                                                    MachOperand.use_reg(cm.cmp_y, RegClass.gpr64),
+                                                ].as_slice(),
+                                                .flags = cflags,
+                                            )! {
+                                            _ => continue,
+                                        }
+                                        if not block_rebuilt {
+                                            for prev_p in 0usize..pos {
+                                                rebuilt.try_push(func.block_insts[rstart + prev_p].*)!;
+                                            }
+                                            block_rebuilt = true;
+                                        }
+                                        rebuilt.try_push(new_cmp)!;
+                                    }
+                                    -- Neutralize `mid_pos` (and `cmp_pos` when `lo_pos` already set CF).
+                                    var nop_row = func.inst_row(id_mid).unwrap();
+                                    nop_row.opcode = X86MachOp.nop.code();
+                                    nop_row.mem_chain = 0u16;
+                                    nop_row.flags = MachInstFlags.empty();
+                                    nop_row.operands = ExtraSlice.EMPTY;
+                                    let _ = func.hot.set(id_mid.index(), nop_row);
+                                    if elide_cmp {
+                                        let id_cmp = func.block_insts[rstart + cm.cmp_pos].*;
+                                        var cnop = func.inst_row(id_cmp).unwrap();
+                                        cnop.opcode = X86MachOp.nop.code();
+                                        cnop.mem_chain = 0u16;
+                                        cnop.flags = MachInstFlags.empty();
+                                        cnop.operands = ExtraSlice.EMPTY;
+                                        let _ = func.hot.set(id_cmp.index(), cnop);
+                                    }
+                                    -- Rewrite `id_hi` in place to `adc_rr64` / `sbb_rr64`.
+                                    row_hi.opcode = if op_hi == .add_rr64 {
+                                        X86MachOp.adc_rr64.code()
+                                    } else {
+                                        X86MachOp.sbb_rr64.code()
+                                    }
+                                    row_hi.flags.uses_flags = true;
+                                    row_hi.flags.defs_flags = true;
+                                    func.operands.set(s_hi + 1usize, MachOperand.tied_use(a_hi, RegClass.gpr64, 0u8));
+                                    func.operands.set(s_hi + 2usize, MachOperand.use_reg(b_hi, RegClass.gpr64));
+                                    let _ = func.hot.set(id_hi.index(), row_hi);
+                                    fused = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if block_rebuilt {
+                rebuilt.try_push(id_hi)!;
+            }
+        }
+        if block_rebuilt {
+            let new_start = func.block_insts.len().as(u32);
+            for ri in 0usize..rebuilt.len() {
+                func.block_insts.try_push(rebuilt[ri].*)!;
+            }
+            func.blocks[bi].insts.* = ExtraSlice.new(new_start, rebuilt.len().as(u32)).unwrap();
         }
     }
 }
