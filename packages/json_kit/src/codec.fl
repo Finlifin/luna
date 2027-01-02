@@ -432,7 +432,6 @@ where use std.mem.alloc_binding
 impl JsonEncode for ?T
 where
     T: Type,
-    requires not Type.predicates.is_error(T),
     requires T :- JsonEncode,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
@@ -739,7 +738,6 @@ where use std.mem.alloc_binding
 impl JsonDecode for ?T
 where
     T: Type,
-    requires not Type.predicates.is_error(T),
     requires T :- JsonDecode,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {

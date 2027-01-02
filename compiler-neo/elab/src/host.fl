@@ -141,17 +141,25 @@ where
 
     -- Keep private instantiations out of the declaration's published
     -- slot. Different argument lists may require different loop bodies.
+    -- Never bake open caller `bound` binders into an on-demand callee body:
+    -- `eval_tier0` substitutes generic callee binders via `self.specialize`,
+    -- matching `load_published_bc` from mounted `.flimg` caches.
     var substitutions = Vec<TypeRef>.new();
 
     if instance is term? do {
         let pool = fc.pool;
         let info? = luna_comptime.InstanceLayout.read(pool, term) else { return failed(); }
         return failed() while info.owner != id;
+        var raw_args = Vec<TermId>.with_capacity(info.count);
         for i in 0usize..info.count {
             let arg? = TermId.from_raw(pool.extra_word(term, info.start + i).unwrap()) else {
                 return failed();
             }
+            raw_args.push(arg);
             substitutions.push(TypeRef.pure_core(arg));
+        }
+        if not luna_pool.all_closed(pool, raw_args.as_slice()) {
+            substitutions.clear();
         }
     }
 
@@ -1158,4 +1166,40 @@ test dependent_methods_require_real_evidence_for_the_current_field {
         luna_base.emit_diag(_) => {},
     }
     std.panic.assert(rejected.is_err());
+}
+
+test load_body_keeps_open_callee_generic_without_baking_caller_binders {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "struct Wrap where S { x: S } "
+                "pure comptime fn id_ty(x: T) -> T where T { x } "
+                "fn caller() -> u32 where S { 0u32 }",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+    }
+    var pt = PerThread<fc.ref>.new(0u16);
+    let wrap = infra_tests.find(fc.ref, input, "Wrap");
+    let id_ty = infra_tests.find(fc.ref, input, "id_ty");
+    let caller = infra_tests.find(fc.ref, input, "caller");
+    let open_s = fc.ref.pool.try_bound(1u32, 0u32, 1u32).unwrap();
+    let wrap_open = fc.ref.pool.application(RawTermTag.nominal, wrap, [open_s].as_slice());
+    let words = [id_ty.raw_u32(), 1u32, wrap_open.raw_u32()];
+    let open_inst = fc.ref.pool.intern(RawTermTag.val_fn, 0u32, words.as_slice());
+    var unit = unit_elab.UnitElab.new(caller);
+    var opt_input: ?UnitInput = input;
+    let reply = load_body(pt.ref, id_ty, opt_input.ref, unit.ref, .instance = open_inst);
+    std.panic.assert(reply matches .bytecode(_));
+    -- Verify the compiled generic bytecode does not contain the caller's open `Wrap<bound(1,0)>`.
+    let .bytecode(bc) = reply else { std.panic.panic("expected bytecode"); }
+    for i in 0usize..bc.consts.len() {
+        std.panic.assert_ne(bc.consts[i].*, wrap_open);
+    }
 }

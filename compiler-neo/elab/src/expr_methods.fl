@@ -1732,7 +1732,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let by_ref = if self.input.*.for_decl(member.id) is f? do {
                 f.owner(member.id).unwrap().modifiers.is_comptime
             } else {
-                fc.pool.tag_of(self.value_type(method).core) == RawTermTag.comptime_function
+                sigs.is_comptime_decl(fc, member.id)
             }
 
             return Invocation {
