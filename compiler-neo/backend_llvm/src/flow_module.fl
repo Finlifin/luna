@@ -597,6 +597,15 @@ pub fn emit_flow_cgu(
                         }
                     }
                 }
+                for ei in 0usize..env_count {
+                    let at_idx = param_base + iu.params.len() + ei;
+                    continue while not param_tys[at_idx].*.is_pointer();
+                    if rodata_view.pool.*.tag_of(iu.env_params[ei].ty.*) == luna_pool.RawTermTag.pointer {
+                        f.parameter_attribute(at_idx.as(u32), .nonnull)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                }
             }
         }
         f.attribute(.nounwind)! {

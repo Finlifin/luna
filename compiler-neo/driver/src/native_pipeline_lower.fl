@@ -1842,7 +1842,7 @@ where
         let physical = plans.len();
         let unit_profile = plan.profile.unwrap_or(default_profile);
         if
-            backend == .max_opt
+            (backend == .max_opt or backend == .llvm)
                 and profile_enables_aggressive_opts(unit_profile)
                 and not is_entry_or_test
                 and plan_hash == default_aug_hash
@@ -1870,7 +1870,7 @@ where
         -- whose physical signature omits the hidden task pointer can
         -- be called without first publishing the enclosing evidence.
         if
-            backend == .max_opt
+            (backend == .max_opt or backend == .llvm)
                 and profile_enables_aggressive_opts(unit_profile)
                 and not is_entry_or_test
                 and plan_hash == default_aug_hash
