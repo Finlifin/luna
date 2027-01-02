@@ -535,6 +535,11 @@ pub fn emit_flow_cgu(
             }
         }
         if abi_info.has_sret and not param_tys.is_empty() {
+            if u.unit.*.is_some() {
+                f.parameter_attribute(0u32, .noalias)! {
+                    e => return error map_llvm_err(e),
+                }
+            }
             f.parameter_attribute(0u32, .nonnull)! {
                 e => return error map_llvm_err(e),
             }
@@ -547,10 +552,20 @@ pub fn emit_flow_cgu(
         }
         -- Forward compiler-verified `PointerParamAttrs` (`noalias`, `nocapture`, `readonly`,
         -- `writeonly`, `nonnull`) from `IirUnit.params` onto matching `ptr` parameters.
+        -- Root ABI layout is `[sret_ptr?, params..., env_params..., ctx_ptr?]`.
         if u.unit.* is iu? do {
+            if iu.return_ty.*.term() == luna_pool.TermId.ty_noreturn and not u.takes_ctx.* {
+                f.attribute(.noreturn)! {
+                    e => return error map_llvm_err(e),
+                }
+                f.attribute(.cold)! {
+                    e => return error map_llvm_err(e),
+                }
+            }
             let param_base = if abi_info.has_sret { 1usize } else { 0usize }
+            let env_count = iu.env_params.len();
             let ctx_extra = if u.takes_ctx.* { 1usize } else { 0usize }
-            if param_base + iu.params.len() + ctx_extra == param_tys.len() {
+            if param_base + iu.params.len() + env_count + ctx_extra == param_tys.len() {
                 for pi in 0usize..iu.params.len() {
                     let at_idx = param_base + pi;
                     continue while not param_tys[at_idx].*.is_pointer();

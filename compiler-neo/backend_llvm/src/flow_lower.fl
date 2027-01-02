@@ -155,12 +155,10 @@ impl FlowFnState {
 
     pub fn entry_alloca(*self, byte_size: u32, align: u32) -> &self.f.* !LlvmBackendErr llvm_kit.StackSlot {
         let sz = byte_size.max(1u32).as(u64);
-        var al = align.max(1u32);
-        if byte_size >= 64u32 and al < 32u32 {
-            al = 32u32;
-        } else if byte_size >= 16u32 and al < 16u32 {
-            al = 16u32;
-        }
+        -- Cap auto-alignment at 16B (guaranteed by x86-64 SysV & AArch64 AAPCS64 ABIs)
+        -- so large stack structs never trigger dynamic stack realignment (`and $-64, %rsp`)
+        -- or steal `%rbp` as a frame pointer.
+        let al = if byte_size >= 16u32 and align < 16u32 { 16u32 } else { align.max(1u32) }
         let i8_t = self.i8_ty()!;
         let arr_t = self.ctx.*.array(i8_t, sz)! {
             e => return error map_llvm_err(e),

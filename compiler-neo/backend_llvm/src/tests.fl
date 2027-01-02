@@ -730,6 +730,8 @@ test flow_single_module_internalizes_and_preserves_ptr_abi_and_sret_attrs {
     let ok = ir.contains("define internal void @helper_copy_ptr(")
         and ir.contains("nonnull")
         and ir.contains("align 8")
+        and ir.contains("align 16")
+        and not ir.contains("align 32")
         and ir.contains("dereferenceable(16)")
         and ir.contains("load ptr, ptr")
         and ir.contains("store ptr")
