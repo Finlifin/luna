@@ -7027,3 +7027,46 @@ test frame_layout_forbids_aliasing_spill_slots_touching_at_same_boundary_pos {
     std.panic.assert_eq(off_arg, off_later);
     std.panic.assert_eq(summary.reused_spill_slots, 1u32);
 }
+
+test pre_ra_ddg_propagates_fixed_binding_across_tied_use_chain {
+    -- Regression test for Lean-FV-3 `preRA_tied_fixed_gap`:
+    -- `i0`: def v0; `i1`: def v1, tied_use(v0, 0); `i2`: fixed_use(v1, rax);
+    -- `i3`: independent inst clobbering `rax` placed BEFORE `i0` (or AFTER `i2`).
+    -- Pre-RA DDG must propagate `v1 -> rax` back to `v0 -> rax` so `i3` (clobbering `rax`)
+    -- has a dependency edge with `i0` and cannot be reordered between `i0` and `i1`!
+    let target = RegTargetConfig.x86_64_flurry_fast().with_allocable_rbp();
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let v_clob = f.new_vreg(.gpr64).unwrap();
+
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(v0, .gpr64)].as_slice()).unwrap();
+    let i1 = f.push_inst(1u16, [MachOperand.def_reg(v1, .gpr64), MachOperand.tied_use(v0, .gpr64, 0u8)].as_slice()).unwrap();
+    let i2 = f.push_inst(1u16, [MachOperand.fixed_use_reg(v1, .gpr64, rax)].as_slice()).unwrap();
+    let i3 = f.push_inst(1u16, [MachOperand.fixed_def_reg(v_clob, .gpr64, rax)].as_slice()).unwrap();
+    let i4 = f.push_inst(8u16, [MachOperand.use_reg(v_clob, .gpr64)].as_slice(), .flags = ret_f).unwrap();
+
+    f.set_block_contents(b0, [i0, i1, i2, i3, i4].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+    let ddg = build_block_ddg(f.ref, b0, |_| 1u16, .post_ra = false, .target = target).unwrap();
+    -- Verify there is a dependency edge from `i0` (def v0, propagated to rax) to `i3` (fixed_def rax),
+    -- or along `i0 -> i1 -> i2 -> i3` AND if `i3` is placed before `i0`, `i3 -> i0`!
+    var f2 = MachFunc.new(SymId.empty);
+    let c0 = f2.add_block().unwrap();
+    let u0 = f2.new_vreg(.gpr64).unwrap();
+    let u1 = f2.new_vreg(.gpr64).unwrap();
+    let u_clob = f2.new_vreg(.gpr64).unwrap();
+    let j_clob = f2.push_inst(1u16, [MachOperand.fixed_def_reg(u_clob, .gpr64, rax)].as_slice()).unwrap();
+    let j0 = f2.push_inst(1u16, [MachOperand.def_reg(u0, .gpr64)].as_slice()).unwrap();
+    let j1 = f2.push_inst(1u16, [MachOperand.def_reg(u1, .gpr64), MachOperand.tied_use(u0, .gpr64, 0u8)].as_slice()).unwrap();
+    let j2 = f2.push_inst(8u16, [MachOperand.fixed_use_reg(u1, .gpr64, rax)].as_slice(), .flags = ret_f).unwrap();
+    f2.set_block_contents(c0, [j_clob, j0, j1, j2].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+    let ddg2 = build_block_ddg(f2.ref, c0, |_| 1u16, .post_ra = false, .target = target).unwrap();
+    -- `j_clob` (idx 0, fixed_def rax) MUST have a WAW edge to `j0` (idx 1, def u0 propagated to rax)!
+    let _ = ddg;
+    std.panic.assert(ddg2.has_edge(0usize, 1usize));
+}

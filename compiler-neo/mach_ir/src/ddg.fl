@@ -681,6 +681,43 @@ where
                 }
             }
         }
+        -- Propagate fixed-register bindings across `tied_use_vreg` <-> `tied_def` chains
+        -- in both directions (Lean-FV-3 `preRA_tied_fixed_gap`) so Pre-RA scheduling
+        -- enforces physical-register hazards on every VReg tied to a fixed register.
+        if has_local_fixed {
+            var changed = true;
+            while changed {
+                changed = false;
+                for i in 0usize..n {
+                    let ops = func.inst_operands(insts[i].*);
+                    for k in 0usize..ops.len() {
+                        let op = ops[k].*;
+                        continue while op.role != .tied_use_vreg;
+                        let tie_idx = op.aux_u8.as(usize);
+                        continue while tie_idx >= ops.len();
+                        if op.as_vreg() is tv? and ops[tie_idx].*.as_vreg() is dv? do {
+                            let tk = tv.raw_u32();
+                            let dk = dv.raw_u32();
+                            if tv.index() < vcount and dv.index() < vcount {
+                                let tpf = vreg_fixed_pf.get(tk);
+                                let dpf = vreg_fixed_pf.get(dk);
+                                if tpf is fp? do {
+                                    if dpf.is_none() {
+                                        vreg_fixed_pf.set(dk, fp);
+                                        changed = true;
+                                    }
+                                } else if dpf is fp? do {
+                                    if tpf.is_none() {
+                                        vreg_fixed_pf.set(tk, fp);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     -- Track last writer / ALL active readers per physical register and HO-DOSL memory chain

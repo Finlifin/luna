@@ -956,13 +956,22 @@ fn try_forward_frame_values(
                                         or (hi.width == 4u32 and hi.src.reg_class == .vec128))
                                     and not hi.src.is_kill());
                         if lo_ok and hi_ok {
-                            let next_uses_flags = if pos + 1usize < range.end_usize() {
-                                func
-                                    .inst_row(func.block_insts[pos + 1usize].*)
-                                    .map(|nr| nr.flags.uses_flags)
-                                    .unwrap_or(true)
-                            } else {
-                                false
+                            -- Scan forward past flag-preserving instructions until a flag consumer
+                            -- (`uses_flags`), flag clobber (`defs_flags`), or block end (Lean-FV-5).
+                            var next_uses_flags = false;
+                            for fpos in (pos + 1usize)..range.end_usize() {
+                                if func.inst_row(func.block_insts[fpos].*) is nr? do {
+                                    if nr.flags.uses_flags {
+                                        next_uses_flags = true;
+                                        break;
+                                    }
+                                    if nr.flags.defs_flags {
+                                        break;
+                                    }
+                                } else {
+                                    next_uses_flags = true;
+                                    break;
+                                }
                             }
                             if lo.src.role == .imm32 and hi.src.role == .imm32 {
                                 let lo_v = mask_imm_for_width(lo.src.payload, lo.width);

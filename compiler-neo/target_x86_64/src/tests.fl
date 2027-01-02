@@ -16848,8 +16848,8 @@ test spill_reload_tracking_respects_defs_calls_and_frame_reuse {
                                 size_bytes: 8u32,
                                 align_bytes: 8u32,
                                 kind: .spill,
-                                live_start: 1u32,
-                                live_end: 2u32,
+                                live_start: 2u32,
+                                live_end: 3u32,
                             }
                         )
                         .unwrap();
@@ -21583,4 +21583,210 @@ test emit_mach_last_cmp_invalidates_across_mov_ri32_zero_xor {
         }
     }
     std.panic.assert_eq(cmp_count, 2usize);
+}
+
+test frame_values_refuses_subword_combine_when_flags_live_past_mov {
+    -- Regression test for Lean-FV-5: sub-word `(lo, hi)` combining emits `shl`/`or`
+    -- (`defs_flags = true`), so it MUST scan past flag-preserving instructions (`mov`)
+    -- and refuse to combine when a later `cmovcc`/`setcc` consumes live RFLAGS!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .local_var }).unwrap();
+    let v_a = f.new_vreg(.gpr64).unwrap();
+    let v_b = f.new_vreg(.gpr64).unwrap();
+    let v_ptr = f.new_vreg(.gpr64).unwrap();
+    let v_ld = f.new_vreg(.gpr64).unwrap();
+    let v_cp = f.new_vreg(.gpr64).unwrap();
+    let v_sel = f.new_vreg(.gpr64).unwrap();
+
+    var sf = MachInstFlags.empty();
+    sf.has_mem_write = true;
+    var lf = MachInstFlags.empty();
+    lf.has_mem_read = true;
+    var df = MachInstFlags.empty();
+    df.defs_flags = true;
+    var uf = MachInstFlags.empty();
+    uf.uses_flags = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_lea = f.push_inst(X86MachOp.lea_disp.code(), [MachOperand.def_reg(v_ptr, .gpr64), MachOperand.slot_ref(slot, .gpr64)].as_slice()).unwrap();
+    let i_st0 = f.push_inst(X86MachOp.mov_mr32.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_a, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = sf).unwrap();
+    let i_st1 = f.push_inst(X86MachOp.mov_mr32.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_b, .gpr64), MachOperand.imm_i32(4i32)].as_slice(), .flags = sf).unwrap();
+    let i_cmp = f.push_inst(X86MachOp.cmp_rr64.code(), [MachOperand.use_reg(v_a, .gpr64), MachOperand.use_reg(v_b, .gpr64)].as_slice(), .flags = df).unwrap();
+    let i_ld = f.push_inst(X86MachOp.mov_rm64.code(), [MachOperand.def_reg(v_ld, .gpr64), MachOperand.use_reg(v_ptr, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = lf).unwrap();
+    -- Flag-preserving `mov_rr64` sits between `i_ld` and `i_cmov`!
+    let i_mov = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_cp, .gpr64), MachOperand.use_reg(v_ld, .gpr64)].as_slice()).unwrap();
+    let i_cmov = f.push_inst(
+        X86MachOp.cmovcc_rr64.code(),
+        [
+            MachOperand.def_reg(v_sel, .gpr64),
+            MachOperand.tied_use(v_cp, .gpr64, 0u8),
+            MachOperand.use_reg(v_a, .gpr64),
+            MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+        ].as_slice(),
+        .flags = uf,
+    ).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_sel, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_lea, i_st0, i_st1, i_cmp, i_ld, i_mov, i_cmov, i_ret].as_slice(), [v_a, v_b].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    try_fold_frame_bases(f.ref, .forward = true)! {
+        _ => std.panic.panic("try_fold_frame_bases failed"),
+    }
+    -- `i_ld` must remain a memory load (NOT combined into flag-clobbering `shl`+`or`).
+    std.panic.assert(f.inst_row(i_ld).unwrap().flags.has_mem_read);
+}
+
+test emit_mach_fuses_mov_add_to_lea_and_preserves_last_cmp {
+    -- Verify `mov_rr64(r9, rcx); add_rr64(r9, r9, rsi)` fuses into `lea (%rcx,%rsi,1), %r9`,
+    -- preserving RFLAGS so a subsequent identical `cmp $0x2d, %dl` is ALSO elided!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v_ch = f.new_vreg(.gpr64).unwrap();
+    let v_base = f.new_vreg(.gpr64).unwrap();
+    let v_idx = f.new_vreg(.gpr64).unwrap();
+    let v_cp = f.new_vreg(.gpr64).unwrap();
+    let v_sum = f.new_vreg(.gpr64).unwrap();
+    let v_eq = f.new_vreg(.gpr64).unwrap();
+
+    var cf = MachInstFlags.empty();
+    cf.is_copy = true;
+    var df = MachInstFlags.empty();
+    df.defs_flags = true;
+    var uf = MachInstFlags.empty();
+    uf.uses_flags = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_cmp1 = f.push_inst(X86MachOp.cmp_ri8.code(), [MachOperand.use_reg(v_ch, .gpr64), MachOperand.imm_i32(0x2di32)].as_slice(), .flags = df).unwrap();
+    let i_mov = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_cp, .gpr64), MachOperand.use_reg(v_base, .gpr64)].as_slice(), .flags = cf).unwrap();
+    let i_add = f.push_inst(X86MachOp.add_rr64.code(), [MachOperand.def_reg(v_sum, .gpr64), MachOperand.tied_use(v_cp, .gpr64, 0u8), MachOperand.use_reg(v_idx, .gpr64)].as_slice(), .flags = df).unwrap();
+    let i_cmp2 = f.push_inst(X86MachOp.cmp_ri8.code(), [MachOperand.use_reg(v_ch, .gpr64), MachOperand.imm_i32(0x2di32)].as_slice(), .flags = df).unwrap();
+    let i_cmov = f.push_inst(
+        X86MachOp.cmovcc_rr64.code(),
+        [
+            MachOperand.def_reg(v_eq, .gpr64),
+            MachOperand.tied_use(v_base, .gpr64, 0u8),
+            MachOperand.use_reg(v_idx, .gpr64),
+            MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+        ].as_slice(),
+        .flags = uf,
+    ).unwrap();
+    let i_ret = f.push_inst(
+        X86MachOp.ret.code(),
+        [
+            MachOperand.fixed_use_reg(v_sum, .gpr64, PReg.gp(0u8).unwrap()),
+            MachOperand.fixed_use_reg(v_eq, .gpr64, PReg.gp(2u8).unwrap()),
+        ].as_slice(),
+        .flags = tf,
+    ).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_cmp1, i_mov, i_add, i_cmp2, i_cmov, i_ret].as_slice(), [v_ch, v_base, v_idx].as_slice(), empty_b, empty_b, empty_v).unwrap();
+
+    f.try_assign_vreg(v_ch, PhysLoc.from_reg(PReg.gp(2u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_base, PhysLoc.from_reg(PReg.gp(1u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_idx, PhysLoc.from_reg(PReg.gp(6u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_cp, PhysLoc.from_reg(PReg.gp(9u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_sum, PhysLoc.from_reg(PReg.gp(9u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_eq, PhysLoc.from_reg(PReg.gp(8u8).unwrap()))! { _ => std.panic.panic("assign") }
+
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    var cmp_count = 0usize;
+    var has_lea = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        for k in 0usize..bytes.len() {
+            if k + 2usize < bytes.len() and bytes[k].* == 0x80u8 and bytes[k + 1usize].* == 0xFAu8 and bytes[k + 2usize].* == 0x2Du8 {
+                cmp_count += 1usize;
+            }
+            -- `lea (%rcx,%rsi,1), %r9`: `4C 8D 0C 31`
+            if k + 3usize < bytes.len() and bytes[k].* == 0x4Cu8 and bytes[k + 1usize].* == 0x8Du8 and bytes[k + 2usize].* == 0x0Cu8 and bytes[k + 3usize].* == 0x31u8 {
+                has_lea = true;
+            }
+        }
+    }
+    std.panic.assert(has_lea);
+    std.panic.assert_eq(cmp_count, 1usize);
+}
+
+test emit_mach_refuses_mov_add_lea_when_reuse_flags_elides_trailing_cmp {
+    -- Regression test for `folio` (`parse_into__fl_0`): when `reuse_flags` elides
+    -- `cmp(sum, base)` before `jb trap` so `add(sum, idx)` produces CF directly,
+    -- `mov+add -> lea` MUST NOT rewrite `mov+add` into flag-preserving `lea`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let b_trap = f.add_block().unwrap();
+    let b_ok = f.add_block().unwrap();
+    let v_base = f.new_vreg(.gpr64).unwrap();
+    let v_idx = f.new_vreg(.gpr64).unwrap();
+    let v_cp = f.new_vreg(.gpr64).unwrap();
+    let v_sum = f.new_vreg(.gpr64).unwrap();
+
+    var cf = MachInstFlags.empty();
+    cf.is_copy = true;
+    var df = MachInstFlags.empty();
+    df.defs_flags = true;
+    var uf = MachInstFlags.empty();
+    uf.uses_flags = true;
+    uf.is_terminator = true;
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+
+    let i_mov = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_cp, .gpr64), MachOperand.use_reg(v_base, .gpr64)].as_slice(), .flags = cf).unwrap();
+    let i_add = f.push_inst(X86MachOp.add_rr64.code(), [MachOperand.def_reg(v_sum, .gpr64), MachOperand.tied_use(v_cp, .gpr64, 0u8), MachOperand.use_reg(v_idx, .gpr64)].as_slice(), .flags = df).unwrap();
+    let i_cmp = f.push_inst(X86MachOp.cmp_rr64.code(), [MachOperand.use_reg(v_sum, .gpr64), MachOperand.use_reg(v_idx, .gpr64)].as_slice(), .flags = df).unwrap();
+    let i_jb = f.push_inst(X86MachOp.jcc_cc.code(), [MachOperand.branch_target(b_trap), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32))].as_slice(), .flags = uf).unwrap();
+    let i_jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(b_ok)].as_slice(), .flags = tf).unwrap();
+    let i_ud2 = f.push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = tf).unwrap();
+    let i_ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.fixed_use_reg(v_sum, .gpr64, PReg.gp(0u8).unwrap())].as_slice(), .flags = tf).unwrap();
+
+    let empty_b = Slice<MachBlockId>.empty();
+    let empty_v = Slice<VReg>.empty();
+    f.set_block_contents(b0, [i_mov, i_add, i_cmp, i_jb, i_jmp].as_slice(), [v_base, v_idx].as_slice(), empty_b, [b_trap, b_ok].as_slice(), empty_v).unwrap();
+    f.set_block_contents(b_trap, [i_ud2].as_slice(), empty_v, [b0].as_slice(), empty_b, empty_v).unwrap();
+    f.set_block_contents(b_ok, [i_ret].as_slice(), empty_v, [b0].as_slice(), empty_b, empty_v).unwrap();
+
+    f.try_assign_vreg(v_base, PhysLoc.from_reg(PReg.gp(12u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_idx, PhysLoc.from_reg(PReg.gp(15u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_cp, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+    f.try_assign_vreg(v_sum, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! { _ => std.panic.panic("assign") }
+
+    let out = emit_mach_func_x86(
+        f.ref,
+        EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    ).unwrap();
+    -- Must emit `add %r15, %rax` (`4C 01 F8`), NOT `lea (%r12,%r15,1), %rax` (`4B 8D 04 3C`)!
+    var has_add = false;
+    var has_lea = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections[0usize].bytes.as_slice();
+        for k in 0usize..bytes.len() {
+            if k + 2usize < bytes.len() and bytes[k].* == 0x4Cu8 and bytes[k + 1usize].* == 0x01u8 and bytes[k + 2usize].* == 0xF8u8 {
+                has_add = true;
+            }
+            if k + 3usize < bytes.len() and bytes[k].* == 0x4Bu8 and bytes[k + 1usize].* == 0x8Du8 and bytes[k + 2usize].* == 0x04u8 and bytes[k + 3usize].* == 0x3Cu8 {
+                has_lea = true;
+            }
+        }
+    }
+    std.panic.assert(has_add);
+    std.panic.assert(not has_lea);
 }

@@ -1811,6 +1811,12 @@ where
     let reuse_flags =
         not (plan matches .hoist { pos: _, target: _ })
             and redundant_branch_compare(func, index, b_id, placement, inst_slice);
+    if reuse_flags and n_inst >= 4usize {
+        -- `inst_slice[n_inst - 3]` (`cmp`/`test`) will be elided so `inst_slice[n_inst - 4]`'s
+        -- flags feed `inst_slice[n_inst - 2]` (`jcc`): mark `n_inst - 4` as flag-live so
+        -- `mov+add -> lea` and `add_rr64 -> lea` never replace the flag-producing `add`.
+        flags_live_after.set(n_inst - 4usize, true);
+    }
     let memory_compare: ?MemoryCompare = if reuse_flags or (plan matches .hoist { pos: _, target: _ }) {
         null
     } else {
@@ -1831,6 +1837,7 @@ where
     let break_merge = use_vex and code.avx512f.* and meta.loop_depth != 0u16 and not meta.is_cold;
     var clear: ?EarlyClear = null;
     var deferred_shift: ?Tuple<X86MachOp, Gpr64, u32> = null;
+    var deferred_lea: ?Tuple<Gpr64, MemAddr> = null;
     let allow_clear = has_setcc and not (plan matches .hoist { pos: _, target: _ });
     for pos in 0usize..n_inst {
         if clear is ready? do {
@@ -1861,7 +1868,7 @@ where
         let inst_id = inst_slice[pos].*;
         let (start, end) = edit_range(index, bi, pos);
         let is_mem_cmp_pos = if memory_compare is cmp? do { pos + 1usize == cmp.position } else { false }
-        let folded_reload: ?FoldedReload = if deferred_shift.is_none() and not is_mem_cmp_pos {
+        let folded_reload: ?FoldedReload = if deferred_shift.is_none() and deferred_lea.is_none() and not is_mem_cmp_pos {
             if plan_folded_reload(func, index, start, end, inst_id) is cand? do {
                 -- Only fold to memory when the slot is not already live in a register in `reloads`.
                 let cand_ed = func.edits.get(index[cand.edit_index].*).unwrap();
@@ -2024,6 +2031,7 @@ where
             if
                 folded_reload.is_none()
                     and deferred_shift.is_none()
+                    and deferred_lea.is_none()
                     and is_dead_remat_def(func, inst_id, index, start, end)
             {
                 -- Defining instruction of a `PhysLoc.remat` VReg with no after-edits:
@@ -2073,6 +2081,14 @@ where
                     code.try_shl_ri8(sreg, cnt)!;
                 }
                 deferred_shift = null;
+            } else if deferred_lea is (ldst, laddr)? do {
+                scratch = ScalarScratch {}
+                code.try_lea(ldst, laddr)!;
+                reloads.forget(ldst.raw_u8());
+                if last_cmp.touches_gpr(ldst.raw_u8()) {
+                    last_cmp.valid = false;
+                }
+                deferred_lea = null;
             } else if tested {
                 last_cmp.valid = false;
                 scratch = ScalarScratch {}
@@ -2145,6 +2161,85 @@ where
                     last_cmp.valid = false;
                 }
                 var fused_shift = elided_cmp;
+                if not fused_shift and pos + 1usize < n_inst {
+                    let next_is_clear = if clear is c? do { c.pos == pos + 1usize } else { false }
+                    let next_is_mcmp = if memory_compare is mc? do {
+                        mc.position == pos + 1usize or mc.position == pos + 2usize
+                    } else {
+                        false
+                    }
+                    let next_flags_live = flags_live_after.get(pos + 1usize).unwrap_or(true);
+                    if not next_is_clear and not next_is_mcmp and not next_flags_live {
+                        var has_after_l = false;
+                        for ei in start..end {
+                            if not func.edits.get(index[ei].*).unwrap().before_inst {
+                                has_after_l = true;
+                                break;
+                            }
+                        }
+                        if not has_after_l {
+                            let (ns, ne) = edit_range(index, bi, pos + 1usize);
+                            var next_has_before = false;
+                            for ei in ns..ne {
+                                if func.edits.get(index[ei].*).unwrap().before_inst {
+                                    next_has_before = true;
+                                    break;
+                                }
+                            }
+                            if not next_has_before {
+                                if (func.inst_row(inst_id), func.inst_row(inst_slice[pos + 1usize].*)) is (r0?, r1?) do {
+                                    if
+                                        r0.opcode == X86MachOp.mov_rr64.code()
+                                            and r0.mem_chain == 0u16
+                                            and not r0.flags.has_side_effect
+                                            and (r1.opcode == X86MachOp.add_rr64.code()
+                                                or r1.opcode == X86MachOp.add_ri32.code())
+                                            and r1.mem_chain == 0u16
+                                            and not r1.flags.has_side_effect
+                                    {
+                                        let ops0 = func.inst_operands(inst_id);
+                                        let ops1 = func.inst_operands(inst_slice[pos + 1usize].*);
+                                        if ops0.len() == 2usize and ops1.len() == 3usize {
+                                            if
+                                                (
+                                                    operand_gpr_hw(func, ops0[0usize].*),
+                                                    operand_gpr_hw(func, ops0[1usize].*),
+                                                    operand_gpr_hw(func, ops1[0usize].*),
+                                                    operand_gpr_hw(func, ops1[1usize].*),
+                                                ) is (d0?, s0?, d1?, l1?) do
+                                            {
+                                                if d0 == d1 and d0 == l1 and d0 != s0 {
+                                                    if
+                                                        (Gpr64.from_u8(d0), Gpr64.from_u8(s0)) is (dst_g?, src_g?) do
+                                                    {
+                                                        if r1.opcode == X86MachOp.add_ri32.code() and ops1[2usize].role.* == .imm32 {
+                                                            deferred_lea = (dst_g, MemAddr.disp(src_g, ops1[2usize].payload.*.as(i32)));
+                                                            fused_shift = true;
+                                                        } else if r1.opcode == X86MachOp.add_rr64.code() {
+                                                            if operand_gpr_hw(func, ops1[2usize].*) is r2_hw? do {
+                                                                if r2_hw != d0 {
+                                                                    if Gpr64.from_u8(r2_hw) is rhs_g? do {
+                                                                        if IndexReg.from_gpr(rhs_g) is idx? do {
+                                                                            deferred_lea = (dst_g, MemAddr.indexed(src_g, idx, Scale.x1, 0i32));
+                                                                            fused_shift = true;
+                                                                        } else if IndexReg.from_gpr(src_g) is idx? do {
+                                                                            deferred_lea = (dst_g, MemAddr.indexed(rhs_g, idx, Scale.x1, 0i32));
+                                                                            fused_shift = true;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if not fused_shift and not preserve_flags and pos + 1usize < n_inst {
                     var has_after = false;
                     for ei in start..end {
