@@ -1629,12 +1629,23 @@ fn fold_theta_void_exit(
     loop_rid: FlowRegionId,
     last: FlowNodeId,
     .exited_slot: ?FlowValId = null,
+    .exit_val_slot: ?FlowValId = null,
+    .exit_val_is_sret: bool = false,
+    .exit_val_bytes: u32 = 8u32,
+    .sret_dst: ?FlowValId = null,
+    .mem_chain: ?StateChainId = null,
 ) -> !LoweringErr bool {
     let row? = graph.region_row(loop_rid) else { return false; }
     let k0 = row.args.len_usize();
     return false while row.results.len_usize() != 1usize + k0;
     let exit? = graph.hot_row(last) else { return false; }
     return false while exit.op != .early_exit or exit.flags.is_volatile;
+    let ret_pkt? = graph.decode_packet(last) else { return false; }
+    let ret_spec? = ReturnExitSpec.decode(graph, ret_pkt) else { return false; }
+    let is_val_exit = exit_val_slot.is_some();
+    if is_val_exit {
+        return false while exited_slot.is_none() or row.state_in.is_empty();
+    }
     let ty_bool = TypeId.from_term(pool, TermId.ty_bool).ok_or(LoweringErr.InvalidLowering)!;
     let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(LoweringErr.InvalidLowering)!;
     let ty_unit = TypeId.from_term(pool, TermId.ty_unit).ok_or(LoweringErr.InvalidLowering)!;
@@ -1740,7 +1751,19 @@ fn fold_theta_void_exit(
                         valid = false;
                         break;
                     }
-                    if
+                    if is_val_exit {
+                        let need_arity = if exit_val_is_sret { 2usize } else { 1usize };
+                        if
+                            not exit_types_compatible(thot.result_ty, exit.result_ty, false)
+                                or thot.flags.is_volatile
+                                or ep.val_in.len_usize() != need_arity
+                                or not ep_spec.compatible_with(ret_spec)
+                                or (exit_val_is_sret and graph.packet_val_in(ep, 1usize) != sret_dst)
+                        {
+                            valid = false;
+                            break;
+                        }
+                    } else if
                         not exit_types_compatible(thot.result_ty, exit.result_ty, true)
                             or thot.flags.is_volatile
                             or not ep.val_in.is_empty()
@@ -1837,6 +1860,11 @@ fn fold_theta_void_exit(
             let id = arms.get(ai).unwrap();
             var arm = graph.region_row(id).unwrap();
             if stops.get(ai).unwrap() is stop? do {
+                let stop_val_opt = if is_val_exit {
+                    graph.decode_packet(stop).and_then(|sp| graph.packet_val_in(sp, 0usize))
+                } else {
+                    null
+                };
                 var early = graph.hot_row(stop).unwrap();
                 early.flags.is_dead = true;
                 graph.try_update_hot_row(stop, early)! {
@@ -1865,16 +1893,55 @@ fn fold_theta_void_exit(
                             },
                             RuntimeEnvId.empty,
                         );
-                var arm_nodes = Vec<u32>.with_capacity(arm.nodes.len_usize() + 3usize);
+                var arm_nodes = Vec<u32>.with_capacity(arm.nodes.len_usize() + 4usize);
                 for k in arm.nodes.start_usize()..arm.nodes.end_usize() {
                     arm_nodes.push(graph.extra_word(k).unwrap());
                 }
                 if exited_slot is eslot? do {
                     let states_all = states.as_slice();
-                    let mem_st_slice = if not states_all.is_empty() {
+                    let explicit_ch = if mem_chain is mc? do { [mc] } else { [StateChainId.root_io] };
+                    let mem_st_slice = if mem_chain.is_some() {
+                        explicit_ch.as_slice()
+                    } else if not states_all.is_empty() {
                         states_all.slice(0usize, 1usize).unwrap()
                     } else {
                         Slice<StateChainId>.empty()
+                    }
+                    if exit_val_slot is vslot? do {
+                        if stop_val_opt is sval? do {
+                            let vst_data =
+                                graph
+                                    .encode_packet(
+                                        [vslot, sval].as_slice(),
+                                        mem_st_slice,
+                                        Slice<TypeId>.empty(),
+                                        mem_st_slice,
+                                        [0u32, exit_val_bytes].as_slice(),
+                                    );
+                            let vst_nid =
+                                graph
+                                    .append_node(
+                                        FlowNodeHotRow {
+                                            op: .mem_store,
+                                            flags: if mem_st_slice.is_empty() {
+                                                FlowNodeFlags.PURE_PACKET
+                                            } else {
+                                                FlowNodeFlags.STATEFUL_PACKET
+                                            },
+                                            region: id,
+                                            result_ty: ty_unit,
+                                            data: vst_data,
+                                        },
+                                        FlowNodeColdRow {
+                                            span: ItemRelSpan.SYNTHETIC,
+                                            origin_inst: null,
+                                            dialect_op: null,
+                                            proof_tag: 0u32,
+                                        },
+                                        RuntimeEnvId.empty,
+                                    );
+                            arm_nodes.push(vst_nid.raw_u32());
+                        }
                     }
                     let one_nid =
                         graph
@@ -2061,6 +2128,21 @@ fn fold_theta_void_exit_with_suffix(
     let prow? = graph.region_row(parent) else { return false; }
     return false while prow.state_in.is_empty();
 
+    -- Pick a state chain present in BOTH `parent.state_in` and `loop_rid.state_in` so
+    -- pre-loop init, in-loop exit flag stores, and post-loop flag loads share the exact chain.
+    var shared_chain_opt: ?StateChainId = null;
+    for li in lrow.state_in.start_usize()..lrow.state_in.end_usize() {
+        let lw = graph.extra_word(li).unwrap();
+        for pi in prow.state_in.start_usize()..prow.state_in.end_usize() {
+            if graph.extra_word(pi) == lw {
+                shared_chain_opt = StateChainId.new(lw);
+                break;
+            }
+        }
+        break while shared_chain_opt.is_some();
+    }
+    let shared_chain? = shared_chain_opt else { return false; }
+
     -- Locate `owner` inside `parent` and confirm there is a non-empty suffix after it.
     let pbegin = prow.nodes.start_usize();
     var pend = prow.nodes.len_usize();
@@ -2121,7 +2203,7 @@ fn fold_theta_void_exit_with_suffix(
                 RuntimeEnvId.empty,
             );
     let slot_fv = FlowValId.out_at(slot_nid.raw_u32()).unwrap();
-    let folded = fold_theta_void_exit(pool, graph, loop_rid, last, .exited_slot = slot_fv)!;
+    let folded = fold_theta_void_exit(pool, graph, loop_rid, last, .exited_slot = slot_fv, .mem_chain = shared_chain)!;
     if not folded {
         var dead_slot = graph.hot_row(slot_nid).unwrap();
         dead_slot.flags.is_dead = true;
@@ -2151,7 +2233,7 @@ fn fold_theta_void_exit_with_suffix(
     for k in cur_prow.state_in.start_usize()..cur_prow.state_in.end_usize() {
         pstates.push(StateChainId.new(graph.extra_word(k).unwrap()).unwrap());
     }
-    let mem_st = [pstates.get(0usize).unwrap()];
+    let mem_st = [shared_chain];
 
     -- Initialize `exited_slot = 0` right before `owner`.
     let zero_init =
@@ -3784,6 +3866,1031 @@ fn lift_nested_gamma_early_exit(
     false
 }
 
+-- Lift a scalar or SRET `early_exit` out of a `theta_loop` whose output is unused
+-- (e.g. `Layout.new`'s `while align > 1` power-of-two loop or `parse_magnitude`'s
+-- digit loop) into a post-loop `gamma_branch(exited != 0) { early_exit(...) } else {}`
+-- in `parent`, where subsequent `lift_nested_gamma_early_exit` / `fold_region_guard`
+-- rounds lift it cleanly to `root`.
+fn fold_theta_value_exit(
+    pool: *SemanticPool,
+    graph: *FlowGraph,
+    loop_rid: FlowRegionId,
+    root: FlowRegionId,
+    last: FlowNodeId,
+) -> !LoweringErr bool {
+    let lrow? = graph.region_row(loop_rid) else { return false; }
+    return false while lrow.kind != .theta or lrow.results.len_usize() != 1usize + lrow.args.len_usize();
+    let owner? = lrow.owner_node else { return false; }
+    let op? = graph.hot_row(owner) else { return false; }
+    return false while op.flags.is_dead or op.flags.is_volatile or op.op != .theta_loop;
+    let op_pkt? = graph.decode_packet(owner) else { return false; }
+    return false while not op_pkt.val_out_tys.is_empty() and node_has_live_val_use(graph, owner);
+    let parent? = lrow.parent else { return false; }
+    return false while op.region != parent;
+    let prow? = graph.region_row(parent) else { return false; }
+    return false while prow.state_in.is_empty();
+
+    -- Pick a state chain present in BOTH `parent.state_in` and `loop_rid.state_in` so
+    -- pre-loop init, in-loop exit flag stores, and post-loop flag loads share the exact chain.
+    var shared_chain_opt: ?StateChainId = null;
+    for li in lrow.state_in.start_usize()..lrow.state_in.end_usize() {
+        let lw = graph.extra_word(li).unwrap();
+        for pi in prow.state_in.start_usize()..prow.state_in.end_usize() {
+            if graph.extra_word(pi) == lw {
+                shared_chain_opt = StateChainId.new(lw);
+                break;
+            }
+        }
+        break while shared_chain_opt.is_some();
+    }
+    let shared_chain? = shared_chain_opt else { return false; }
+    return false while parent != root and (prow.kind != .gamma or not prow.results.is_empty());
+
+    let exit_hot? = graph.hot_row(last) else { return false; }
+    return false while exit_hot.op != .early_exit or exit_hot.flags.is_volatile;
+    let ret_pkt? = graph.decode_packet(last) else { return false; }
+    let ret_spec? = ReturnExitSpec.decode(graph, ret_pkt) else { return false; }
+    let abi = ret_spec.abi;
+    let is_sret = abi == FLOW_RET_ABI_SRET;
+    return false while abi != FLOW_RET_ABI_SCALAR and not is_sret;
+    let arity = if is_sret { 2usize } else { 1usize };
+    return false while ret_pkt.val_in.len_usize() != arity;
+    let sret_dst_opt = if is_sret { graph.packet_val_in(ret_pkt, 1usize) } else { null };
+    return false while is_sret and sret_dst_opt.is_none();
+    let val_bytes = if is_sret {
+        let sz? = graph.packet_aux(ret_pkt, 1usize) else { return false; }
+        return false while sz <= 8u32;
+        sz
+    } else {
+        8u32
+    };
+
+    -- Verify `parent.state_in` covers all `ret_pkt.state_in`.
+    var ret_states = Vec<StateChainId>.new();
+    for si in 0usize..ret_pkt.state_in.len_usize() {
+        let need = graph.packet_state_in(ret_pkt, si).unwrap();
+        ret_states.push(need);
+        var found = false;
+        for sj in prow.state_in.start_usize()..prow.state_in.end_usize() {
+            if graph.extra_word(sj) == need.raw_u32() {
+                found = true;
+                break;
+            }
+        }
+        return false while not found;
+    }
+
+    -- Quick check: ensure `loop_rid` actually contains a child gamma with a live `early_exit`.
+    var has_inner_exit = false;
+    for ri in 0usize..graph.region_count() {
+        let crid = FlowRegionId.from_index(ri).unwrap();
+        let crow? = graph.region_row(crid) else { continue; }
+        continue while crow.kind != .gamma or crow.parent != loop_rid;
+        if trailing_return(graph, crow).is_some() {
+            has_inner_exit = true;
+            break;
+        }
+    }
+    return false while not has_inner_exit;
+
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(LoweringErr.InvalidLowering)!;
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).ok_or(LoweringErr.InvalidLowering)!;
+    let ty_unit = TypeId.from_term(pool, TermId.ty_unit).ok_or(LoweringErr.InvalidLowering)!;
+    let syn_cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let slot_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 8u64,
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    let vslot_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: val_bytes.as(u64),
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    let slot_fv = FlowValId.out_at(slot_nid.raw_u32()).unwrap();
+    let vslot_fv = FlowValId.out_at(vslot_nid.raw_u32()).unwrap();
+
+    let folded =
+        fold_theta_void_exit(
+            pool,
+            graph,
+            loop_rid,
+            last,
+            .exited_slot = slot_fv,
+            .exit_val_slot = vslot_fv,
+            .exit_val_is_sret = is_sret,
+            .exit_val_bytes = val_bytes,
+            .sret_dst = sret_dst_opt,
+            .mem_chain = shared_chain,
+        )!;
+    if not folded {
+        var dead1 = graph.hot_row(slot_nid).unwrap();
+        dead1.flags.is_dead = true;
+        graph.try_update_hot_row(slot_nid, dead1)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        var dead2 = graph.hot_row(vslot_nid).unwrap();
+        dead2.flags.is_dead = true;
+        graph.try_update_hot_row(vslot_nid, dead2)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        return false;
+    }
+
+    if parent != root {
+        let rrow = graph.region_row(root).unwrap();
+        var rnodes = Vec<u32>.with_capacity(rrow.nodes.len_usize() + 2usize);
+        rnodes.push(slot_nid.raw_u32());
+        rnodes.push(vslot_nid.raw_u32());
+        for k in rrow.nodes.start_usize()..rrow.nodes.end_usize() {
+            rnodes.push(graph.extra_word(k).unwrap());
+        }
+        var upd_root = rrow;
+        upd_root.nodes = graph.push_extra_words(rnodes.as_slice());
+        graph.try_update_region_row(root, upd_root)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+    }
+
+    let cur_prow = graph.region_row(parent).unwrap();
+    var pstates = Vec<StateChainId>.new();
+    for k in cur_prow.state_in.start_usize()..cur_prow.state_in.end_usize() {
+        pstates.push(StateChainId.new(graph.extra_word(k).unwrap()).unwrap());
+    }
+    let mem_st = [shared_chain];
+
+    -- Initialize `exited_slot = 0` right before `owner`.
+    let zero_init =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: parent,
+                    result_ty: ty_u64,
+                    data: 0u64,
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    let init_store =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: parent,
+                    result_ty: ty_unit,
+                    data: graph
+                        .encode_packet(
+                            [slot_fv, FlowValId.out_at(zero_init.raw_u32()).unwrap()].as_slice(),
+                            mem_st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            mem_st.as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+
+    -- Immediately after `owner`, check `mem_load(exited_slot) != 0` and execute `early_exit`.
+    let load_flag =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: parent,
+                    result_ty: ty_u64,
+                    data: graph
+                        .encode_packet(
+                            [slot_fv].as_slice(),
+                            mem_st.as_slice(),
+                            [ty_u64].as_slice(),
+                            mem_st.as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    let zero_cmp =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: parent,
+                    result_ty: ty_u64,
+                    data: 0u64,
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    let cmp_ne =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: parent,
+                    result_ty: ty_bool,
+                    data: graph
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(load_flag.raw_u32()).unwrap(),
+                                FlowValId.out_at(zero_cmp.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowCmpKind.ne.code()].as_slice(),
+                        ),
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+
+    var exit_arm_row = FlowRegionRow {
+        kind: .gamma,
+        purity_bound: cur_prow.purity_bound,
+        owner_node: null,
+        parent: parent,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: cur_prow.state_in,
+        state_out: cur_prow.state_out,
+        nodes: ExtraSlice.EMPTY,
+    }
+    let exit_arm_rid = graph.append_region(exit_arm_row);
+    var cont_arm_row = FlowRegionRow {
+        kind: .gamma,
+        purity_bound: .p4,
+        owner_node: null,
+        parent: parent,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: cur_prow.state_in,
+        state_out: cur_prow.state_out,
+        nodes: ExtraSlice.EMPTY,
+    }
+    let cont_arm_rid = graph.append_region(cont_arm_row);
+
+    var exit_arm_nodes = Vec<u32>.with_capacity(2usize);
+    let exit_val_fv = if is_sret {
+        vslot_fv
+    } else {
+        let vld =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .mem_load,
+                        flags: FlowNodeFlags.STATEFUL_PACKET,
+                        region: exit_arm_rid,
+                        result_ty: exit_hot.result_ty,
+                        data: graph
+                            .encode_packet(
+                                [vslot_fv].as_slice(),
+                                mem_st.as_slice(),
+                                [exit_hot.result_ty].as_slice(),
+                                mem_st.as_slice(),
+                                [0u32, 8u32].as_slice(),
+                            ),
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        exit_arm_nodes.push(vld.raw_u32());
+        FlowValId.out_at(vld.raw_u32()).unwrap()
+    };
+    var ret_aux = Vec<u32>.with_capacity(ret_pkt.aux.len_usize());
+    for ai in 0usize..ret_pkt.aux.len_usize() {
+        ret_aux.push(graph.packet_aux(ret_pkt, ai).unwrap());
+    }
+    let exit_vin = if is_sret {
+        [exit_val_fv, sret_dst_opt.unwrap()]
+    } else {
+        [exit_val_fv, exit_val_fv]
+    };
+    let arm_exit =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: if ret_states.is_empty() {
+                        FlowNodeFlags.PURE_PACKET
+                    } else {
+                        FlowNodeFlags.STATEFUL_PACKET
+                    },
+                    region: exit_arm_rid,
+                    result_ty: exit_hot.result_ty,
+                    data: graph
+                        .encode_packet(
+                            exit_vin.as_slice().slice(0usize, arity).unwrap(),
+                            ret_states.as_slice(),
+                            Slice<TypeId>.empty(),
+                            ret_states.as_slice(),
+                            ret_aux.as_slice(),
+                        ),
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    exit_arm_nodes.push(arm_exit.raw_u32());
+
+    let exit_gamma =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: parent,
+                    result_ty: ty_unit,
+                    data: graph
+                        .encode_packet(
+                            [FlowValId.out_at(cmp_ne.raw_u32()).unwrap()].as_slice(),
+                            pstates.as_slice(),
+                            Slice<TypeId>.empty(),
+                            pstates.as_slice(),
+                            [exit_arm_rid.raw_u32(), cont_arm_rid.raw_u32()].as_slice(),
+                        ),
+                },
+                syn_cold,
+                RuntimeEnvId.empty,
+            );
+    exit_arm_row.owner_node = exit_gamma;
+    exit_arm_row.nodes = graph.push_extra_words(exit_arm_nodes.as_slice());
+    cont_arm_row.owner_node = exit_gamma;
+    graph.try_update_region_row(exit_arm_rid, exit_arm_row)! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
+    graph.try_update_region_row(cont_arm_rid, cont_arm_row)! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
+
+    -- Splice `[zero_init, init_store]` before `owner` and `[load_flag, zero_cmp, cmp_ne, exit_gamma]` after `owner`.
+    var pnodes = Vec<u32>.with_capacity(cur_prow.nodes.len_usize() + 8usize);
+    if parent == root {
+        pnodes.push(slot_nid.raw_u32());
+        pnodes.push(vslot_nid.raw_u32());
+    }
+    for k in cur_prow.nodes.start_usize()..cur_prow.nodes.end_usize() {
+        let raw = graph.extra_word(k).unwrap();
+        if raw == owner.raw_u32() {
+            pnodes.push(zero_init.raw_u32());
+            pnodes.push(init_store.raw_u32());
+            pnodes.push(raw);
+            pnodes.push(load_flag.raw_u32());
+            pnodes.push(zero_cmp.raw_u32());
+            pnodes.push(cmp_ne.raw_u32());
+            pnodes.push(exit_gamma.raw_u32());
+        } else {
+            pnodes.push(raw);
+        }
+    }
+    var upd_parent = cur_prow;
+    upd_parent.nodes = graph.push_extra_words(pnodes.as_slice());
+    upd_parent.purity_bound = ops.purity_min(upd_parent.purity_bound, .p1);
+    graph.try_update_region_row(parent, upd_parent)! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
+    true
+}
+
+-- Lift a void `gamma_branch` containing a scalar `early_exit` out of an enclosing
+-- multi-output (1..=8) `gamma_branch` in `root` (e.g. `eisel_lemire_bits` `n75`/`n170`/`n194`),
+-- preserving the enclosing gamma's existing `0..M` outputs intact and appending
+-- `[did_exit: bool, exit_val]` at outputs `[M, M+1]`, followed by a root-level
+-- `gamma_branch(did_exit) { early_exit(exit_val) } else {}`.
+fn lift_void_gamma_exit_from_multi_out_gamma(
+    pool: *SemanticPool,
+    graph: *FlowGraph,
+    root: FlowRegionId,
+    last: FlowNodeId,
+) -> !LoweringErr bool {
+    let root_row? = graph.region_row(root) else { return false; }
+    let exit_hot? = graph.hot_row(last) else { return false; }
+    return false while exit_hot.op != .early_exit or exit_hot.flags.is_volatile;
+    let ret_pkt? = graph.decode_packet(last) else { return false; }
+    let ret_spec? = ReturnExitSpec.decode(graph, ret_pkt) else { return false; }
+    return false while ret_spec.abi != FLOW_RET_ABI_SCALAR
+        or root_row.results.is_empty()
+        or ret_pkt.val_in.len_usize() != 1usize;
+    let ty_bool? = TypeId.from_term(pool, TermId.ty_bool) else { return false; }
+    let ty_unit? = TypeId.from_term(pool, TermId.ty_unit) else { return false; }
+    let syn_cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+
+    var ret_states = Vec<StateChainId>.new();
+    for si in 0usize..ret_pkt.state_in.len_usize() {
+        ret_states.push(graph.packet_state_in(ret_pkt, si).unwrap());
+    }
+    var root_states = Vec<StateChainId>.new();
+    for si in root_row.state_in.start_usize()..root_row.state_in.end_usize() {
+        root_states.push(StateChainId.new(graph.extra_word(si).unwrap()).unwrap());
+    }
+
+    for ni in 0usize..graph.node_count() {
+        let gk = FlowNodeId.from_index(ni).unwrap();
+        let gk_hot? = graph.hot_row(gk) else { continue; }
+        continue while gk_hot.flags.is_dead
+            or gk_hot.flags.is_volatile
+            or gk_hot.op != .gamma_branch
+            or gk_hot.region == root;
+        let gk_pkt? = graph.decode_packet(gk) else { continue; }
+        continue while gk_pkt.val_in.len_usize() != 1usize
+            or gk_pkt.aux.len_usize() != 2usize
+            or not gk_pkt.val_out_tys.is_empty();
+        let left? = FlowRegionId.new(graph.packet_aux(gk_pkt, 0usize).unwrap()) else { continue; }
+        let right? = FlowRegionId.new(graph.packet_aux(gk_pkt, 1usize).unwrap()) else { continue; }
+        let lrow? = graph.region_row(left) else { continue; }
+        let rrow? = graph.region_row(right) else { continue; }
+        continue while not lrow.args.is_empty()
+            or not rrow.args.is_empty()
+            or lrow.owner_node != gk
+            or rrow.owner_node != gk;
+        let le = trailing_return(graph, lrow);
+        let re = trailing_return(graph, rrow);
+        continue while le.is_some() == re.is_some();
+        let exit_arm = if le.is_some() { left } else { right };
+        let cont_arm = if le.is_some() { right } else { left };
+        let stop = if le is id? do { id } else { re.unwrap() };
+        let stop_hot? = graph.hot_row(stop) else { continue; }
+        continue while stop_hot.flags.is_dead
+            or stop_hot.flags.is_volatile
+            or stop_hot.op != .early_exit
+            or not exit_types_compatible(stop_hot.result_ty, exit_hot.result_ty, false);
+        let stop_pkt? = graph.decode_packet(stop) else { continue; }
+        let stop_spec? = ReturnExitSpec.decode(graph, stop_pkt) else { continue; }
+        continue while stop_pkt.val_in.len_usize() != 1usize or not stop_spec.compatible_with(ret_spec);
+        let stop_val = graph.packet_val_in(stop_pkt, 0usize).unwrap();
+        let cont_row = graph.region_row(cont_arm).unwrap();
+        continue while not cont_row.results.is_empty();
+
+        -- Check enclosing `parent_gamma` in `root` with `1..=8` outputs.
+        let arm_rid = gk_hot.region;
+        let arm_row? = graph.region_row(arm_rid) else { continue; }
+        continue while arm_row.kind != .gamma or not arm_row.args.is_empty() or arm_row.parent != root;
+        let pg? = arm_row.owner_node else { continue; }
+        let pg_hot? = graph.hot_row(pg) else { continue; }
+        continue while pg_hot.flags.is_dead
+            or pg_hot.flags.is_volatile
+            or pg_hot.op != .gamma_branch
+            or pg_hot.region != root;
+        let pg_pkt? = graph.decode_packet(pg) else { continue; }
+        let m_out = pg_pkt.val_out_tys.len_usize();
+        continue while pg_pkt.val_in.len_usize() != 1usize
+            or pg_pkt.aux.len_usize() != 2usize
+            or m_out == 0usize
+            or m_out > 8usize
+            or arm_row.results.len_usize() != m_out;
+        let pl? = FlowRegionId.new(graph.packet_aux(pg_pkt, 0usize).unwrap()) else { continue; }
+        let pr? = FlowRegionId.new(graph.packet_aux(pg_pkt, 1usize).unwrap()) else { continue; }
+        let other = if pl == arm_rid { pr } else if pr == arm_rid { pl } else { continue; };
+        let orow? = graph.region_row(other) else { continue; }
+        continue while orow.kind != .gamma
+            or not orow.args.is_empty()
+            or orow.owner_node != pg
+            or orow.results.len_usize() != m_out;
+
+        -- Find `gk` position in `arm_rid` and check if any suffix nodes follow `gk` in `arm_rid`.
+        var gk_pos: ?usize = null;
+        var has_suffix = false;
+        var suffix_ok = true;
+        for k in 0usize..arm_row.nodes.len_usize() {
+            let raw = graph.extra_word(arm_row.nodes.start_usize() + k).unwrap();
+            let nid = FlowNodeId.new(raw).unwrap();
+            let nhot = graph.hot_row(nid).unwrap();
+            continue while nhot.flags.is_dead;
+            if nid == gk {
+                gk_pos = k;
+            } else if gk_pos.is_some() {
+                has_suffix = true;
+                if nhot.op == .stack_slot {
+                    suffix_ok = false;
+                    break;
+                }
+            }
+        }
+        let gpos? = gk_pos else { continue; }
+        continue while not suffix_ok;
+
+        -- Collect `pg`'s existing `M` output types and states.
+        var orig_out_tys = Vec<TypeId>.with_capacity(m_out);
+        var tys_ok = true;
+        for oi in 0usize..m_out {
+            let raw_t? = graph.extra_word(pg_pkt.val_out_tys.start_usize() + oi) else {
+                tys_ok = false;
+                break;
+            }
+            let term? = TermId.from_raw(raw_t) else {
+                tys_ok = false;
+                break;
+            }
+            let tid? = TypeId.from_term(pool, term) else {
+                tys_ok = false;
+                break;
+            }
+            orig_out_tys.push(tid);
+        }
+        continue while not tys_ok;
+        var pg_states = Vec<StateChainId>.new();
+        for si in 0usize..pg_pkt.state_in.len_usize() {
+            pg_states.push(graph.packet_state_in(pg_pkt, si).unwrap());
+        }
+        var gk_states = Vec<StateChainId>.new();
+        for si in 0usize..gk_pkt.state_in.len_usize() {
+            gk_states.push(graph.packet_state_in(gk_pkt, si).unwrap());
+        }
+        -- If moving suffix into `cont_arm`, `gk` needs `arm_rid`'s states (`pg_states`).
+        let use_gk_states = if has_suffix { pg_states.as_slice() } else { gk_states.as_slice() };
+        let use_gk_st_slice = if has_suffix { arm_row.state_in } else { lrow.state_in };
+
+        -- 1. Strip `stop` (`early_exit`) from `exit_arm` and build `gk`'s outputs:
+        --    If `has_suffix`: `gk` outputs `[did_exit, exit_val, r_0, ..., r_{M-1}]` (`M + 2` outputs)
+        --      (exiting arm supplies dummy zeros for `r_0..r_{M-1}`, continue arm runs the suffix and returns `r_0..r_{M-1}`).
+        --    If `not has_suffix`: `gk` outputs `[did_exit, exit_val]` (2 outputs), `arm_rid` keeps its own `r_0..r_{M-1}`!
+        var dead_stop = stop_hot;
+        dead_stop.flags.is_dead = true;
+        graph.try_update_hot_row(stop, dead_stop)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        var erow = graph.region_row(exit_arm).unwrap();
+        while erow.nodes.len() > 0u32 {
+            let raw = graph.extra_word(erow.nodes.end_usize() - 1usize).unwrap();
+            erow.nodes = erow.nodes.shrink_len(erow.nodes.len() - 1u32);
+            break while raw == stop.raw_u32();
+        }
+        let true_nid =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: exit_arm,
+                        result_ty: ty_bool,
+                        data: 1u64,
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        var e_nodes = Vec<u32>.with_capacity(erow.nodes.len_usize() + 1usize + m_out);
+        for k in erow.nodes.start_usize()..erow.nodes.end_usize() {
+            e_nodes.push(graph.extra_word(k).unwrap());
+        }
+        e_nodes.push(true_nid.raw_u32());
+        var e_res = Vec<u32>.with_capacity(2usize + m_out);
+        e_res.push(FlowValId.out_at(true_nid.raw_u32()).unwrap().raw_u32());
+        e_res.push(stop_val.raw_u32());
+        if has_suffix {
+            for oi in 0usize..m_out {
+                let d_nid =
+                    graph
+                        .append_node(
+                            FlowNodeHotRow {
+                                op: .const_int,
+                                flags: FlowNodeFlags.PURE_INLINE,
+                                region: exit_arm,
+                                result_ty: orig_out_tys.get(oi).unwrap(),
+                                data: 0u64,
+                            },
+                            syn_cold,
+                            RuntimeEnvId.empty,
+                        );
+                e_nodes.push(d_nid.raw_u32());
+                e_res.push(FlowValId.out_at(d_nid.raw_u32()).unwrap().raw_u32());
+            }
+        }
+        erow.nodes = graph.push_extra_words(e_nodes.as_slice());
+        erow.results = graph.push_extra_words(e_res.as_slice());
+        erow.state_in = use_gk_st_slice;
+        erow.state_out = use_gk_st_slice;
+        graph.try_update_region_row(exit_arm, erow)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        -- Continue arm of `gk`: emits `false` + dummy `exit_val`, and absorbs any suffix of `arm_rid`.
+        var crow = graph.region_row(cont_arm).unwrap();
+        var c_nodes = Vec<u32>.with_capacity(crow.nodes.len_usize() + arm_row.nodes.len_usize() + 2usize);
+        for k in crow.nodes.start_usize()..crow.nodes.end_usize() {
+            c_nodes.push(graph.extra_word(k).unwrap());
+        }
+        var arm_prefix_nodes = Vec<u32>.with_capacity(arm_row.nodes.len_usize() + 2usize + m_out);
+        if has_suffix {
+            for k in 0usize..arm_row.nodes.len_usize() {
+                let raw = graph.extra_word(arm_row.nodes.start_usize() + k).unwrap();
+                let nid = FlowNodeId.new(raw).unwrap();
+                var nhot = graph.hot_row(nid).unwrap();
+                continue while nhot.flags.is_dead;
+                if k <= gpos {
+                    arm_prefix_nodes.push(raw);
+                } else {
+                    nhot.region = cont_arm;
+                    graph.try_update_hot_row(nid, nhot)! {
+                        _ => return error LoweringErr.InvalidLowering,
+                    }
+                    c_nodes.push(raw);
+                }
+            }
+            for ri in 0usize..graph.region_count() {
+                let cid = FlowRegionId.from_index(ri).unwrap();
+                var child = graph.region_row(cid).unwrap();
+                continue while child.parent != arm_rid;
+                let owner? = child.owner_node else { continue; }
+                continue while graph.region_of(owner) != cont_arm;
+                child.parent = cont_arm;
+                graph.try_update_region_row(cid, child)! {
+                    _ => return error LoweringErr.InvalidLowering,
+                }
+            }
+            crow.purity_bound = ops.purity_min(crow.purity_bound, arm_row.purity_bound);
+        } else {
+            for k in arm_row.nodes.start_usize()..arm_row.nodes.end_usize() {
+                arm_prefix_nodes.push(graph.extra_word(k).unwrap());
+            }
+        }
+        let false_c =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: cont_arm,
+                        result_ty: ty_bool,
+                        data: 0u64,
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        let dummy_c =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: cont_arm,
+                        result_ty: exit_hot.result_ty,
+                        data: 0u64,
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        c_nodes.push(false_c.raw_u32());
+        c_nodes.push(dummy_c.raw_u32());
+        var c_res = Vec<u32>.with_capacity(2usize + m_out);
+        c_res.push(FlowValId.out_at(false_c.raw_u32()).unwrap().raw_u32());
+        c_res.push(FlowValId.out_at(dummy_c.raw_u32()).unwrap().raw_u32());
+        if has_suffix {
+            for oi in 0usize..m_out {
+                c_res.push(graph.extra_word(arm_row.results.start_usize() + oi).unwrap());
+            }
+        }
+        crow.nodes = graph.push_extra_words(c_nodes.as_slice());
+        crow.results = graph.push_extra_words(c_res.as_slice());
+        crow.state_in = use_gk_st_slice;
+        crow.state_out = use_gk_st_slice;
+        graph.try_update_region_row(cont_arm, crow)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        -- Re-encode `gk` with outputs `[ty_bool, exit_ty (, orig_out_tys...)]`.
+        var gk_out_tys = Vec<TypeId>.with_capacity(2usize + m_out);
+        gk_out_tys.push(ty_bool);
+        gk_out_tys.push(exit_hot.result_ty);
+        if has_suffix {
+            for oi in 0usize..m_out {
+                gk_out_tys.push(orig_out_tys.get(oi).unwrap());
+            }
+        }
+        let gk_cond = graph.packet_val_in(gk_pkt, 0usize).unwrap();
+        var gk_hot_upd = gk_hot;
+        gk_hot_upd.result_ty = ty_bool;
+        gk_hot_upd.flags = if use_gk_states.is_empty() {
+            FlowNodeFlags.PURE_PACKET
+        } else {
+            FlowNodeFlags.STATEFUL_PACKET
+        };
+        gk_hot_upd.data =
+            graph
+                .encode_packet(
+                    [gk_cond].as_slice(),
+                    use_gk_states,
+                    gk_out_tys.as_slice(),
+                    use_gk_states,
+                    [left.raw_u32(), right.raw_u32()].as_slice(),
+                );
+        graph.try_update_hot_row(gk, gk_hot_upd)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        -- Project `gk`'s outputs in `arm_rid` and update `arm_rid.results` to `[r_0..r_{M-1}, did_exit, exit_val]`.
+        let gk_v = FlowValId.out_at(gk.raw_u32()).unwrap();
+        let arm_eval_proj =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .region_out,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: arm_rid,
+                        result_ty: exit_hot.result_ty,
+                        data: graph
+                            .encode_packet(
+                                [gk_v].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [exit_hot.result_ty].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [1u32].as_slice(),
+                            ),
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        arm_prefix_nodes.push(arm_eval_proj.raw_u32());
+        var new_arm_res = Vec<u32>.with_capacity(m_out + 2usize);
+        if has_suffix {
+            for oi in 0usize..m_out {
+                let p_ty = orig_out_tys.get(oi).unwrap();
+                let p_nid =
+                    graph
+                        .append_node(
+                            FlowNodeHotRow {
+                                op: .region_out,
+                                flags: FlowNodeFlags.PURE_PACKET,
+                                region: arm_rid,
+                                result_ty: p_ty,
+                                data: graph
+                                    .encode_packet(
+                                        [gk_v].as_slice(),
+                                        Slice<StateChainId>.empty(),
+                                        [p_ty].as_slice(),
+                                        Slice<StateChainId>.empty(),
+                                        [(2usize + oi).as(u32)].as_slice(),
+                                    ),
+                            },
+                            syn_cold,
+                            RuntimeEnvId.empty,
+                        );
+                arm_prefix_nodes.push(p_nid.raw_u32());
+                new_arm_res.push(FlowValId.out_at(p_nid.raw_u32()).unwrap().raw_u32());
+            }
+        } else {
+            for oi in 0usize..m_out {
+                new_arm_res.push(graph.extra_word(arm_row.results.start_usize() + oi).unwrap());
+            }
+        }
+        new_arm_res.push(gk_v.raw_u32());
+        new_arm_res.push(FlowValId.out_at(arm_eval_proj.raw_u32()).unwrap().raw_u32());
+        var upd_arm = graph.region_row(arm_rid).unwrap();
+        upd_arm.nodes = graph.push_extra_words(arm_prefix_nodes.as_slice());
+        upd_arm.results = graph.push_extra_words(new_arm_res.as_slice());
+        graph.try_update_region_row(arm_rid, upd_arm)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        -- Sibling arm `other` of `pg`: append `false` and dummy `exit_val` after its existing `M` results.
+        let o_false =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: other,
+                        result_ty: ty_bool,
+                        data: 0u64,
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        let o_dummy =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: other,
+                        result_ty: exit_hot.result_ty,
+                        data: 0u64,
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        var o_nodes = Vec<u32>.with_capacity(orow.nodes.len_usize() + 2usize);
+        for k in orow.nodes.start_usize()..orow.nodes.end_usize() {
+            o_nodes.push(graph.extra_word(k).unwrap());
+        }
+        o_nodes.push(o_false.raw_u32());
+        o_nodes.push(o_dummy.raw_u32());
+        var o_res = Vec<u32>.with_capacity(m_out + 2usize);
+        for oi in 0usize..m_out {
+            o_res.push(graph.extra_word(orow.results.start_usize() + oi).unwrap());
+        }
+        o_res.push(FlowValId.out_at(o_false.raw_u32()).unwrap().raw_u32());
+        o_res.push(FlowValId.out_at(o_dummy.raw_u32()).unwrap().raw_u32());
+        var upd_other = orow;
+        upd_other.nodes = graph.push_extra_words(o_nodes.as_slice());
+        upd_other.results = graph.push_extra_words(o_res.as_slice());
+        graph.try_update_region_row(other, upd_other)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        -- Re-encode `pg` with `[orig_out_tys..., ty_bool, exit_ty]` (existing `0..M` untouched!).
+        var pg_new_out_tys = Vec<TypeId>.with_capacity(m_out + 2usize);
+        for oi in 0usize..m_out {
+            pg_new_out_tys.push(orig_out_tys.get(oi).unwrap());
+        }
+        pg_new_out_tys.push(ty_bool);
+        pg_new_out_tys.push(exit_hot.result_ty);
+        let pg_cond = graph.packet_val_in(pg_pkt, 0usize).unwrap();
+        var pg_hot_upd = pg_hot;
+        pg_hot_upd.data =
+            graph
+                .encode_packet(
+                    [pg_cond].as_slice(),
+                    pg_states.as_slice(),
+                    pg_new_out_tys.as_slice(),
+                    pg_states.as_slice(),
+                    [pl.raw_u32(), pr.raw_u32()].as_slice(),
+                );
+        graph.try_update_hot_row(pg, pg_hot_upd)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        -- Emit root-level projections `did_exit = region_out(pg, M)`, `exit_val = region_out(pg, M+1)`
+        -- and guard `gamma_branch(did_exit) { early_exit(exit_val) } else {}` immediately after `pg`.
+        let pg_v = FlowValId.out_at(pg.raw_u32()).unwrap();
+        let root_flag =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .region_out,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: root,
+                        result_ty: ty_bool,
+                        data: graph
+                            .encode_packet(
+                                [pg_v].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [ty_bool].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [m_out.as(u32)].as_slice(),
+                            ),
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        let root_eval =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .region_out,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: root,
+                        result_ty: exit_hot.result_ty,
+                        data: graph
+                            .encode_packet(
+                                [pg_v].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [exit_hot.result_ty].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [(m_out + 1usize).as(u32)].as_slice(),
+                            ),
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        var r_ex_row = FlowRegionRow {
+            kind: .gamma,
+            purity_bound: root_row.purity_bound,
+            owner_node: null,
+            parent: root,
+            args: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            state_in: root_row.state_in,
+            state_out: root_row.state_out,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let r_ex_rid = graph.append_region(r_ex_row);
+        var r_ct_row = FlowRegionRow {
+            kind: .gamma,
+            purity_bound: .p4,
+            owner_node: null,
+            parent: root,
+            args: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            state_in: root_row.state_in,
+            state_out: root_row.state_out,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let r_ct_rid = graph.append_region(r_ct_row);
+        var ret_aux = Vec<u32>.with_capacity(ret_pkt.aux.len_usize());
+        for ai in 0usize..ret_pkt.aux.len_usize() {
+            ret_aux.push(graph.packet_aux(ret_pkt, ai).unwrap());
+        }
+        let root_exit_n =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .early_exit,
+                        flags: if ret_states.is_empty() {
+                            FlowNodeFlags.PURE_PACKET
+                        } else {
+                            FlowNodeFlags.STATEFUL_PACKET
+                        },
+                        region: r_ex_rid,
+                        result_ty: exit_hot.result_ty,
+                        data: graph
+                            .encode_packet(
+                                [FlowValId.out_at(root_eval.raw_u32()).unwrap()].as_slice(),
+                                ret_states.as_slice(),
+                                Slice<TypeId>.empty(),
+                                ret_states.as_slice(),
+                                ret_aux.as_slice(),
+                            ),
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        let root_guard =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .gamma_branch,
+                        flags: if root_states.is_empty() {
+                            FlowNodeFlags.PURE_PACKET
+                        } else {
+                            FlowNodeFlags.STATEFUL_PACKET
+                        },
+                        region: root,
+                        result_ty: ty_unit,
+                        data: graph
+                            .encode_packet(
+                                [FlowValId.out_at(root_flag.raw_u32()).unwrap()].as_slice(),
+                                root_states.as_slice(),
+                                Slice<TypeId>.empty(),
+                                root_states.as_slice(),
+                                [r_ex_rid.raw_u32(), r_ct_rid.raw_u32()].as_slice(),
+                            ),
+                    },
+                    syn_cold,
+                    RuntimeEnvId.empty,
+                );
+        r_ex_row.owner_node = root_guard;
+        r_ex_row.nodes = graph.push_extra_words([root_exit_n.raw_u32()].as_slice());
+        r_ct_row.owner_node = root_guard;
+        graph.try_update_region_row(r_ex_rid, r_ex_row)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        graph.try_update_region_row(r_ct_rid, r_ct_row)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+
+        let cur_root = graph.region_row(root).unwrap();
+        var rnodes = Vec<u32>.with_capacity(cur_root.nodes.len_usize() + 3usize);
+        for k in cur_root.nodes.start_usize()..cur_root.nodes.end_usize() {
+            let raw = graph.extra_word(k).unwrap();
+            rnodes.push(raw);
+            if raw == pg.raw_u32() {
+                rnodes.push(root_flag.raw_u32());
+                rnodes.push(root_eval.raw_u32());
+                rnodes.push(root_guard.raw_u32());
+            }
+        }
+        var upd_root = cur_root;
+        upd_root.nodes = graph.push_extra_words(rnodes.as_slice());
+        graph.try_update_region_row(root, upd_root)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        return true;
+    }
+    false
+}
+
 fn fold_return_guard(pool: *SemanticPool, graph: *FlowGraph) -> !LoweringErr bool {
     let root? = graph.root_region.* else { return false; }
     let row? = graph.region_row(root) else { return false; }
@@ -3810,13 +4917,20 @@ fn fold_return_guard(pool: *SemanticPool, graph: *FlowGraph) -> !LoweringErr boo
             if (fold_nested_gamma_void_exit_in_theta(pool, graph, id, root, last)!) {
                 return true;
             }
-        } else if value_tail(graph, id, root, last) {
-            if (fold_region_guard(pool, graph, id, last, false)!) {
+        } else {
+            if value_tail(graph, id, root, last) {
+                if (fold_region_guard(pool, graph, id, last, false)!) {
+                    return true;
+                }
+            } else if (fold_theta_value_exit(pool, graph, id, root, last)!) {
                 return true;
             }
         }
     }
-    lift_nested_gamma_early_exit(pool, graph, root, last)
+    if (lift_nested_gamma_early_exit(pool, graph, root, last)!) {
+        return true;
+    }
+    lift_void_gamma_exit_from_multi_out_gamma(pool, graph, root, last)
 }
 
 fn move_guard_suffix(
