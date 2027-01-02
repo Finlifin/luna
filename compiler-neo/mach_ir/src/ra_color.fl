@@ -792,15 +792,21 @@ fn pick_split_reg(
     -- When preferring a caller-saved split around ONLY cold calls over burning a callee-saved
     -- register on the hot path, require `rule.only_cold_calls` and `weight >= rule.call_weight`.
     -- For rematerializable constants, call-splitting needs zero pre-call saves and zero stack
-    -- slots (only post-call remat), so keep them in registers whenever use weight exceeds
-    -- call remat cost (undoing the 4x remat weight discount applied in `compute_vreg_spill_weights`).
+    -- slots (only post-call remat). `compute_vreg_spill_weights` already applies a 2x SIMD
+    -- factor before the 4x remat discount, so `raw_w` is `2 * (def_w + use_w)` for vectors
+    -- and `def_w + use_w` for GPRs; comparing `raw_w < rule.call_weight` for vectors keeps
+    -- hoisted SIMD broadcast constants in caller-saved ZMM registers across up to two
+    -- conditional in-loop calls instead of rematerializing on every hot fast-path iteration.
     let transfers = if bank == 1usize { 4u64 } else { 2u64 }
     if cold_over_callee {
         return null while not rule.only_cold_calls or rule.call_count > 4u16 or weight < rule.call_weight;
     } else if can_remat {
         let raw_w = weight.saturating_mul(4u64);
-        let remat_mult = if bank == 1usize { 4u64 } else { 2u64 }
-        return null while raw_w <= rule.call_weight.saturating_mul(remat_mult);
+        if bank == 1usize {
+            return null while raw_w < rule.call_weight;
+        } else {
+            return null while raw_w <= rule.call_weight.saturating_mul(2u64);
+        }
     } else {
         let mult = if rule.call_count > 1u16 { transfers + 1u64 } else { transfers }
         return null while weight <= rule.call_weight.saturating_mul(mult);

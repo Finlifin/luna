@@ -996,6 +996,7 @@ struct PendingCallPatch {
     label: LabelId,
     byte_len: u16,
     frame_delta: u16,
+    callee_raw_sym: ?u32 = null,
 }
 
 derive Clone, Copy for PendingCallPatch;
@@ -1073,7 +1074,7 @@ fn match_call_split_edit(
     inst_id: MachInstId,
     target: RegTargetConfig,
     exclusive_slots: Slice<bool>,
-) -> ?Tuple<u8, u8, u16>
+) -> ?Tuple<u8, u8, u16, ?u32>
 where use std.mem.alloc_binding as { A = FA, alloc = fa }
 {
     let row? = func.inst_row(inst_id) else { return null; }
@@ -1136,7 +1137,8 @@ where use std.mem.alloc_binding as { A = FA, alloc = fa }
     return null while not found_partner;
     let pkind = if bank == 0u8 { 0u8 } else { 2u8 }
     let delta = if is_save { ed.reg_class.byte_size().as(u16) } else { 0u16 }
-    return (hw, pkind, delta);
+    let callee_raw_sym: ?u32 = if ops.len() >= 2usize { ops[1usize].*.payload } else { null }
+    return (hw, pkind, delta, callee_raw_sym);
 }
 
 fn ends_in_return(
@@ -1767,7 +1769,7 @@ where
             }
             continue while src == ed.dst;
             scratch = ScalarScratch {}
-            if matched is (hw, pkind, delta)? do {
+            if matched is (hw, pkind, delta, callee_raw_sym)? do {
                 let lbl = map_enc(code.try_alloc_label())!;
                 code.bind_label(lbl)! {
                     e => return error X86CodegenErr.EncodeFailure(e),
@@ -1793,6 +1795,7 @@ where
                                 label: lbl,
                                 byte_len: patch_len.as(u16),
                                 frame_delta: delta,
+                                callee_raw_sym: callee_raw_sym,
                             },
                         )!;
                 }
@@ -2040,7 +2043,7 @@ where
             }
             continue while src == ed.dst;
             scratch = ScalarScratch {}
-            if matched is (hw, pkind, delta)? do {
+            if matched is (hw, pkind, delta, callee_raw_sym)? do {
                 let lbl = map_enc(code.try_alloc_label())!;
                 code.bind_label(lbl)! {
                     e => return error X86CodegenErr.EncodeFailure(e),
@@ -2066,6 +2069,7 @@ where
                                 label: lbl,
                                 byte_len: patch_len.as(u16),
                                 frame_delta: delta,
+                                callee_raw_sym: callee_raw_sym,
                             },
                         )!;
                 }
@@ -2337,58 +2341,88 @@ where
     }
 }
 
+fn try_collect_compacted_imports(
+    prod_relocs: Slice<CompactReloc>,
+) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
+where
+    use std.mem.alloc_binding,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(alloc))
+            and read(prod_relocs, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
+{
+    var unique_imps = Vec<u32, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..prod_relocs.len() {
+        if prod_relocs[ri].*.target is .imported { index } do {
+            unique_imps.try_push(index.as(u32))!;
+        }
+    }
+
+    -- Sort ascending without calling Slice.sort_unstable (which currently declares `.external`).
+    var gap = unique_imps.len() / 2usize;
+    while gap > 0usize {
+        for i in gap..unique_imps.len() {
+            let key = unique_imps.get(i).unwrap();
+            var j = i;
+            while j >= gap and unique_imps.get(j - gap).unwrap() > key {
+                unique_imps.set(j, unique_imps.get(j - gap).unwrap());
+                j -= gap;
+            }
+            unique_imps.set(j, key);
+        }
+        gap /= 2usize;
+    }
+    var write = 0usize;
+    for i in 0usize..unique_imps.len() {
+        let v = unique_imps.get(i).unwrap();
+        if write == 0usize or unique_imps.get(write - 1usize).unwrap() != v {
+            unique_imps.set(write, v);
+            write += 1usize;
+        }
+    }
+    while unique_imps.len() > write {
+        let _ = unique_imps.pop();
+    }
+    unique_imps
+}
+
+fn lookup_compacted_import(unique_imps: Slice<u32>, raw_sym: u32) -> ?u32 {
+    var lo = 0usize;
+    var hi = unique_imps.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        let v = unique_imps[mid].*;
+        if v == raw_sym {
+            return mid.as(u32);
+        } else if v < raw_sym {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    null
+}
+
 fn try_append_weighted_call_edges(
     func: *MachFunc<.A = FA, .allocator = fa>,
     truly_cold: Slice<bool>,
-    prod_relocs: Slice<CompactReloc>,
+    unique_imps: Slice<u32>,
     compact_imports: bool,
     bb_edges: *Vec<BbEdgeSummary, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
     use std.mem.alloc_binding as { A = FA, alloc = fa },
     use std.mem.alloc_binding,
+    requires separated(unique_imps, bb_edges),
     outcomes
         modify(func, bb_edges, A.as(Allocator).alloc_state_view(alloc))
-            and read(truly_cold, prod_relocs, .heap)
+            and read(truly_cold, unique_imps, .heap)
             and write(.heap)
             and kill(bb_edges.buffer(), .heap)
             and system(),
 {
-    var unique_imps = Vec<u32, .A = A, .allocator = alloc>.new();
-    if compact_imports {
-        for ri in 0usize..prod_relocs.len() {
-            if prod_relocs[ri].*.target is .imported { index } do {
-                unique_imps.try_push(index.as(u32))!;
-            }
-        }
-
-        -- Sort ascending without calling Slice.sort_unstable (which currently declares `.external`).
-        var gap = unique_imps.len() / 2usize;
-        while gap > 0usize {
-            for i in gap..unique_imps.len() {
-                let key = unique_imps.get(i).unwrap();
-                var j = i;
-                while j >= gap and unique_imps.get(j - gap).unwrap() > key {
-                    unique_imps.set(j, unique_imps.get(j - gap).unwrap());
-                    j -= gap;
-                }
-                unique_imps.set(j, key);
-            }
-            gap /= 2usize;
-        }
-        var write = 0usize;
-        for i in 0usize..unique_imps.len() {
-            let v = unique_imps.get(i).unwrap();
-            if write == 0usize or unique_imps.get(write - 1usize).unwrap() != v {
-                unique_imps.set(write, v);
-                write += 1usize;
-            }
-        }
-        while unique_imps.len() > write {
-            let _ = unique_imps.pop();
-        }
-    }
-
     let n_blocks = func.block_count();
     for bi in 0usize..n_blocks {
         let b_meta = func.blocks.get(bi).unwrap();
@@ -2413,25 +2447,11 @@ where
                 },
                 _ => continue,
             }
-            var imp_idx = raw_sym;
-            if compact_imports {
-                var lo = 0usize;
-                var hi = unique_imps.len();
-                var found = false;
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2usize;
-                    let v = unique_imps.get(mid).unwrap();
-                    if v == raw_sym {
-                        imp_idx = mid.as(u32);
-                        found = true;
-                        break;
-                    } else if v < raw_sym {
-                        lo = mid + 1usize;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                continue while not found;
+            let imp_idx = if compact_imports {
+                let mapped? = lookup_compacted_import(unique_imps, raw_sym) else { continue; }
+                mapped
+            } else {
+                raw_sym
             }
             if DiskHandle.imported_at(imp_idx) is target_h? do {
                 bb_edges
@@ -2464,6 +2484,7 @@ fn try_seal_mach_cgu_product(
     bb_layout: Slice<BbLayoutEntry>,
     bb_edges_base: Slice<BbEdgeSummary>,
     patch_points: Slice<PatchPointEntry>,
+    patch_point_callees: Slice<?u32>,
     sec_align_log2: u8,
     sec_align_bytes: u32,
     cold_align_log2: u8,
@@ -2473,7 +2494,7 @@ where
     use std.mem.alloc_binding,
     outcomes
         modify(func, hot_code, cold_code, A.as(Allocator).alloc_state_view(alloc))
-            and read(cross_fixups, truly_cold, bb_layout, bb_edges_base, patch_points, .heap)
+            and read(cross_fixups, truly_cold, bb_layout, bb_edges_base, patch_points, patch_point_callees, .heap)
             and write(.heap)
             and kill(.heap)
             and system(),
@@ -2523,6 +2544,12 @@ where
         canonical_content_hash: icf_digest,
     }
 
+    let compact_imports = not emit_cold;
+    let unique_imps = if compact_imports {
+        try_collect_compacted_imports<.A = A, .alloc = alloc>(prod_relocs.as_slice())!
+    } else {
+        Vec<u32, .A = A, .allocator = alloc>.new()
+    }
     var all_bb_edges =
         Vec<BbEdgeSummary, .A = A, .allocator = alloc>.try_with_capacity(bb_edges_base.len())!;
     for ei in 0usize..bb_edges_base.len() {
@@ -2531,8 +2558,8 @@ where
     try_append_weighted_call_edges(
         func,
         truly_cold,
-        prod_relocs.as_slice(),
-        not emit_cold,
+        unique_imps.as_slice(),
+        compact_imports,
         all_bb_edges.ref,
     )!;
 
@@ -2630,7 +2657,22 @@ where
         header.bb_edges.try_push(all_bb_edges.get(ei).unwrap())!;
     }
     for pi in 0usize..patch_points.len() {
-        header.patch_points.try_push(patch_points[pi].*)!;
+        var pp = patch_points[pi].*;
+        if pi < patch_point_callees.len() {
+            if patch_point_callees[pi].* is raw_sym? do {
+                let imp_opt: ?u32 = if compact_imports {
+                    lookup_compacted_import(unique_imps.as_slice(), raw_sym)
+                } else {
+                    raw_sym
+                }
+                if imp_opt is imp_idx? do {
+                    if imp_idx < u16.MAX.as(u32) {
+                        pp._pad0 = (imp_idx + 1u32).as(u16);
+                    }
+                }
+            }
+        }
+        header.patch_points.try_push(pp)!;
     }
 
     let product = CguProduct<.A = A, .allocator = alloc> {
@@ -3295,6 +3337,7 @@ where
     cold_code.avx512f = config.features.avx512f;
 
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
+    var patch_point_callees = Vec<?u32, .A = A, .allocator = alloc>.new();
     let has_frame = layout.total_frame_bytes > 0u32;
     let aligned_below_rbp = layout.aligned_below_rbp;
     let realigned = layout.realign_bytes != 0u32;
@@ -3418,6 +3461,7 @@ where
                         _pad0: 0u16,
                     },
                 )!;
+            patch_point_callees.try_push(null)!;
         }
         if aligned_below_rbp > saved_bytes {
             let sub_imm = aligned_below_rbp - saved_bytes;
@@ -3430,7 +3474,7 @@ where
     }
 
     let truly_cold = try_classify_cold_blocks<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
-    let allow_call_patches = func.call_conv.* == .flurry_fast and not has_indirect_call;
+    let allow_call_patches = func.call_conv.* == .flurry_fast;
     let exclusive_slots = if allow_call_patches {
         try_compute_exclusive_spill_slots<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!
     } else {
@@ -3869,6 +3913,7 @@ where
                         _pad0: 0u16,
                     },
                 )!;
+            patch_point_callees.try_push(p.callee_raw_sym)!;
         }
     }
 
@@ -3926,6 +3971,7 @@ where
         bb_layout.as_slice(),
         bb_edges.as_slice(),
         patch_points.as_slice(),
+        patch_point_callees.as_slice(),
         sec_align_log2,
         sec_align_bytes,
         cold_align_log2,

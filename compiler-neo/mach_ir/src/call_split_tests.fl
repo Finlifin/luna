@@ -557,3 +557,177 @@ test post_ra_dce_retires_unobserved_spill_store_without_forwarding {
     std.panic.assert(removed >= 1u32);
     std.panic.assert_eq(f.edits.len(), 0usize);
 }
+
+test chordal_keeps_three_vec512_remat_constants_in_zmm_across_two_same_depth_calls {
+    -- Mirrors `skip_string_body_raw`'s 64B AVX-512 loop shape:
+    -- 3 rematerializable `vec512` broadcast constants hoisted to `entry` (depth 0),
+    -- used once in `fast64` (depth 1, weight 1), and live across 2 conditional non-cold
+    -- slow-path calls (`call_tail`, `call_short`) at the same loop depth (depth 1, weight 1).
+    -- All 3 constants must stay in distinct ZMM registers (zmm16..31) with ZERO remat edits
+    -- in `fast64`, rematerializing ONLY after the two slow-path calls.
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+    let header = f.add_block(.exec_weight = 1u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
+    let fast64 = f.add_block(.exec_weight = 1u32, .loop_depth = 1u16).unwrap();
+    let call_tail = f.add_block(.exec_weight = 1u32, .loop_depth = 1u16).unwrap();
+    let call_short = f.add_block(.exec_weight = 1u32, .loop_depth = 1u16).unwrap();
+    let latch = f.add_block(.exec_weight = 1u32, .loop_depth = 1u16).unwrap();
+    let exit_bb = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+
+    let vq = f.new_vreg(.vec512).unwrap();
+    let vb = f.new_vreg(.vec512).unwrap();
+    let vc = f.new_vreg(.vec512).unwrap();
+    let vchunk = f.new_vreg(.vec512).unwrap();
+    let k1 = f.new_vreg(.kmask).unwrap();
+    let k2 = f.new_vreg(.kmask).unwrap();
+    let k3 = f.new_vreg(.kmask).unwrap();
+    let out_m = f.new_vreg(.gpr64).unwrap();
+
+    var def_flags = MachInstFlags.empty();
+    def_flags.is_remat = true;
+    let d0 = f.push_inst(10u16, [MachOperand.def_reg(vq, .vec512)].as_slice(), .flags = def_flags).unwrap();
+    let d1 = f.push_inst(10u16, [MachOperand.def_reg(vb, .vec512)].as_slice(), .flags = def_flags).unwrap();
+    let d2 = f.push_inst(10u16, [MachOperand.def_reg(vc, .vec512)].as_slice(), .flags = def_flags).unwrap();
+    f.vreg_remat_const.set(vq.index(), PhysLoc.recipe_token(d0));
+    f.vreg_remat_const.set(vb.index(), PhysLoc.recipe_token(d1));
+    f.vreg_remat_const.set(vc.index(), PhysLoc.recipe_token(d2));
+
+    var cflags = MachInstFlags.empty();
+    cflags.is_call = true;
+    let c_tail = f.push_inst(20u16, Slice<MachOperand>.empty(), .flags = cflags).unwrap();
+    let c_short = f.push_inst(20u16, Slice<MachOperand>.empty(), .flags = cflags).unwrap();
+
+    let h0 = f.push_inst(30u16, [MachOperand.def_reg(vchunk, .vec512)].as_slice()).unwrap();
+    let h1 =
+        f
+            .push_inst(
+                31u16,
+                [
+                    MachOperand.def_reg(k1, .kmask),
+                    MachOperand.use_reg(vchunk, .vec512),
+                    MachOperand.use_reg(vq, .vec512),
+                ].as_slice(),
+            )
+            .unwrap();
+    let h2 =
+        f
+            .push_inst(
+                31u16,
+                [
+                    MachOperand.def_reg(k2, .kmask),
+                    MachOperand.use_reg(vchunk, .vec512),
+                    MachOperand.use_reg(vb, .vec512),
+                ].as_slice(),
+            )
+            .unwrap();
+    let h3 =
+        f
+            .push_inst(
+                31u16,
+                [
+                    MachOperand.def_reg(k3, .kmask),
+                    MachOperand.use_reg(vchunk, .vec512),
+                    MachOperand.use_reg(vc, .vec512),
+                ].as_slice(),
+            )
+            .unwrap();
+    let h4 =
+        f
+            .push_inst(
+                33u16,
+                [
+                    MachOperand.def_reg(out_m, .gpr64),
+                    MachOperand.use_reg(k1, .kmask),
+                    MachOperand.use_reg(k2, .kmask),
+                    MachOperand.use_reg(k3, .kmask),
+                ].as_slice(),
+            )
+            .unwrap();
+    var tf = MachInstFlags.empty();
+    tf.is_terminator = true;
+    let br_hdr = f.push_inst(90u16, Slice<MachOperand>.empty(), .flags = tf).unwrap();
+    let br_fast = f.push_inst(90u16, [MachOperand.use_reg(out_m, .gpr64)].as_slice(), .flags = tf).unwrap();
+    let br_latch = f.push_inst(90u16, Slice<MachOperand>.empty(), .flags = tf).unwrap();
+    let ret_e = f.push_inst(91u16, Slice<MachOperand>.empty(), .flags = tf).unwrap();
+
+    let ev = Slice<VReg>.empty();
+    let eb = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [d0, d1, d2].as_slice(), ev, [header].as_slice(), eb, ev).unwrap();
+    f
+        .set_block_contents(
+            header,
+            [br_hdr].as_slice(),
+            ev,
+            [fast64, call_short].as_slice(),
+            [entry, latch].as_slice(),
+            ev,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            fast64,
+            [h0, h1, h2, h3, h4, br_fast].as_slice(),
+            ev,
+            [call_tail, latch].as_slice(),
+            [header].as_slice(),
+            ev,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            call_tail,
+            [c_tail].as_slice(),
+            ev,
+            [latch].as_slice(),
+            [fast64].as_slice(),
+            ev,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            call_short,
+            [c_short].as_slice(),
+            ev,
+            [latch].as_slice(),
+            [header].as_slice(),
+            ev,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            latch,
+            [br_latch].as_slice(),
+            ev,
+            [header, exit_bb].as_slice(),
+            [fast64, call_tail, call_short].as_slice(),
+            ev,
+        )
+        .unwrap();
+    f.set_block_contents(exit_bb, [ret_e].as_slice(), ev, eb, [latch].as_slice(), ev).unwrap();
+
+    let target = RegTargetConfig.x86_64_flurry_fast_avx512();
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    std.panic.assert_eq(res.spilled_vregs, 0u32);
+
+    let lq = f.assigned_loc(vq).unwrap().as_reg().unwrap();
+    let lb = f.assigned_loc(vb).unwrap().as_reg().unwrap();
+    let lc = f.assigned_loc(vc).unwrap().as_reg().unwrap();
+    std.panic.assert(lq != lb and lb != lc and lq != lc);
+    std.panic.assert(lq.hw_index() >= 16u8 and lb.hw_index() >= 16u8 and lc.hw_index() >= 16u8);
+
+    -- Zero edits inside `fast64`; post-call remat edits ONLY after `call_tail` and `call_short`.
+    var fast_edits = 0usize;
+    var post_call_remats = 0usize;
+    for ei in 0usize..f.edits.len() {
+        let ed = f.edits.get(ei).unwrap();
+        if ed.block == fast64 {
+            fast_edits += 1usize;
+        }
+        if (ed.block == call_tail or ed.block == call_short) and not ed.before_inst and ed.src.is_remat() {
+            post_call_remats += 1usize;
+        }
+    }
+    std.panic.assert_eq(fast_edits, 0usize);
+    std.panic.assert_eq(post_call_remats, 6usize);
+}

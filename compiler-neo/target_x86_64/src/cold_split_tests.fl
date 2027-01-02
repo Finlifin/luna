@@ -540,6 +540,165 @@ test direct_call_split_emits_balanced_ipra_patch_points_and_precise_clobbers {
     std.panic.assert_eq(k0_restore, 1usize);
 }
 
+test direct_call_split_emits_per_callsite_callee_import_idx_even_with_indirect_call {
+    var f = MachFunc.new(SymId.empty);
+    f.call_conv = .flurry_fast;
+    let entry = f.add_block().unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill },
+            )
+            .unwrap();
+
+    let v_keep = f.new_vreg(.gpr64).unwrap();
+    let v_saved = f.new_vreg(.gpr64).unwrap();
+    let v_fn = f.new_vreg(.gpr64).unwrap();
+    let v_res = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    let r8 = PReg.gp(8u8).unwrap();
+    let r9 = PReg.gp(9u8).unwrap();
+    f.assign_vreg(v_keep, PhysLoc.from_reg(r8)).unwrap();
+    f.assign_vreg(v_saved, PhysLoc.from_reg(rbx)).unwrap();
+    f.assign_vreg(v_fn, PhysLoc.from_reg(r9)).unwrap();
+    f.assign_vreg(v_res, PhysLoc.from_reg(rax)).unwrap();
+
+    let init_r8 =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(v_keep, .gpr64), MachOperand.imm_i32(11i32)].as_slice(),
+            )
+            .unwrap();
+    let init_rbx =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(v_saved, .gpr64), MachOperand.imm_i32(22i32)].as_slice(),
+            )
+            .unwrap();
+    let init_fn =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(v_fn, .gpr64), MachOperand.imm_i32(33i32)].as_slice(),
+            )
+            .unwrap();
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    call_f.has_side_effect = true;
+    -- Direct call to raw import 2 and direct call to raw import 5: after single-section
+    -- import compaction (`[2, 5] -> [0, 1]`), raw import 5 compacts to import_idx 1 -> `_pad0 = 2u16`.
+    let call_a =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(v_res, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(2u32).unwrap()),
+                ].as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    let call_b =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(v_res, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(5u32).unwrap()),
+                ].as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    -- Also include an indirect `call_r` so `has_indirect_call == true`!
+    let call_ind =
+        f
+            .push_inst(
+                X86MachOp.call_r.code(),
+                [
+                    MachOperand.fixed_def_reg(v_res, .gpr64, rax),
+                    MachOperand.use_reg(v_fn, .gpr64),
+                ].as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    let ret_i = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f
+        .set_block_contents(
+            entry,
+            [init_r8, init_rbx, init_fn, call_a, call_b, call_ind, ret_i].as_slice(),
+            regs,
+            blocks,
+            blocks,
+            regs,
+        )
+        .unwrap();
+
+    -- Call-split save/restore pair for `r8` across `call_b` (pos 4, raw import 5 -> compacted 1 -> `_pad0 == 2`).
+    f
+        .try_record_edit(
+            EditMove {
+                block: entry,
+                pos_in_block: 4u32,
+                before_inst: true,
+                src: PhysLoc.from_reg(r8),
+                dst: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+    f
+        .try_record_edit(
+            EditMove {
+                block: entry,
+                pos_in_block: 4u32,
+                before_inst: false,
+                src: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                dst: PhysLoc.from_reg(r8),
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )
+            .unwrap();
+
+    std
+        .panic
+        .assert(builtin.math.bit_and(out.product.header.ipra.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8);
+    var k0_count = 0usize;
+    var k1_count = 0usize;
+    for pi in 0usize..out.product.header.patch_points.len() {
+        let pp = out.product.header.patch_points.get(pi).unwrap();
+        if pp.patch_kind == 1u8 {
+            k1_count += 1usize;
+            std.panic.assert_eq(pp._pad0, 0u16);
+        } else if pp.patch_kind == 0u8 {
+            k0_count += 1usize;
+            std.panic.assert_eq(pp.reg_id, 8u8);
+            std.panic.assert_eq(pp._pad0, 2u16);
+        }
+    }
+    std.panic.assert_eq(k1_count, 1usize);
+    std.panic.assert_eq(k0_count, 2usize);
+}
+
 test gamma_branch_cold_noreturn_arm_lowers_hot_fallthrough_and_splits_text_cold {
     var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();

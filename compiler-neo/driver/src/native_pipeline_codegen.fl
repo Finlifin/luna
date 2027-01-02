@@ -88,6 +88,7 @@ use native_rt.{
     certify_user_closure_bounds,
     finalize_user_product_pre_seal,
 }
+use native_rt_compile;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
@@ -1453,6 +1454,7 @@ fn compile_x86_products(
     opts: SessionOptions,
     entry_sym: ?SymId,
     .prof: ?*timings.PhaseTimings = null,
+    .skip_rt_pull: bool = false,
     .prev_bundle: ?*codegen_cache.IncBundle = null,
 ) -> !DriverErr Vec<CguProduct>
 where
@@ -1593,14 +1595,20 @@ where
 
     -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs.
     let t_rt = timings.mark_opt(prof);
-    var pulled_rt =
-        pull_rt_cgus_for_target(
-            fc,
-            products.ref,
-            entry_sym,
-            atom_set.uses_capturing_continuations() or session.uses_capturing_rt.*,
-            opts,
-        )!;
+    var pulled_rt = if skip_rt_pull {
+        Vec<PulledRtSummary>.new()
+    } else {
+        var pulled =
+            pull_rt_cgus_for_target(
+                fc,
+                products.ref,
+                entry_sym,
+                atom_set.uses_capturing_continuations() or session.uses_capturing_rt.*,
+                opts,
+            )!;
+        native_rt_compile.pull_pure_flurry_rt_math_x86_64(fc, products.ref, pulled.ref, opts)!;
+        pulled
+    }
     for si in 0usize..synth_rt.len() {
         pulled_rt.push(synth_rt.get(si).unwrap());
     }

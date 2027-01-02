@@ -5,10 +5,25 @@
     `EntryRole.rt_primitive` CGUs with zero `libm` and zero `libcompiler_rt` dependencies.
 -}
 use flurry_rt.{FLURRY_RT_SOFT_ARITH_SRC, FLURRY_RT_SOFT_MATH_SRC}
-use luna_base.{CompilerDiag, DeclId, SymId, TargetSpec}
+use luna_base.{CompilerDiag, DeclId, Digest128, SymId, TargetSpec}
 use luna_fcu.Fcu;
-use luna_pipeline.{AtomicCguSet, CguFactsTable, CguProduct, EntryRole}
-use native_pipeline_codegen.compile_aarch64_products;
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    AtomicCguSet,
+    CguAtomKey,
+    CguFactsTable,
+    CguProduct,
+    CguProductHeader,
+    DomainId,
+    EntryRole,
+    HydrateGroupId,
+    ImportedRef,
+    ProductPayload,
+    ProductPayloadKind,
+    SectionBlob,
+}
+use native_pipeline_codegen.{compile_aarch64_products, compile_x86_products}
 use native_pipeline_lower.lower_all_units;
 use native_rt.{PulledRtSummary, RtSymIndex, intern_rt_sym, rt_pull_separated, str_has_prefix}
 use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions}
@@ -116,11 +131,12 @@ fn remap_rt_sym(
     intern_rt_sym(dst_fc, raw)
 }
 
-fn compile_pure_flurry_rt_source_aarch64(
+fn compile_pure_flurry_rt_source(
     caller_fc: *Fcu,
     vfs_path: str,
     source_text: str,
     opts: SessionOptions,
+    rt_target: TargetSpec,
 ) -> !DriverErr Tuple<Fcu, Vec<CguProduct>> {
     var vfs = Vfs.new();
     let full = project.absolute(vfs_path)!;
@@ -132,8 +148,7 @@ fn compile_pure_flurry_rt_source_aarch64(
     rt_opts.no_cache = true;
     rt_opts.no_sysroot = true;
     rt_opts.jobs = 1u16;
-    rt_opts.target = if opts.target.arch
-        == .aarch64 { opts.target } else { TargetSpec.aarch64_linux_gnu() };
+    rt_opts.target = rt_target;
     let backend = if opts.backend == .tpde { BackendKind.tpde } else { BackendKind.max_opt }
     rt_opts.backend = backend;
 
@@ -241,32 +256,62 @@ fn compile_pure_flurry_rt_source_aarch64(
         },
     };
     var facts = CguFactsTable.new();
-    let prods = compile_aarch64_products(
-        rt_fc.ref,
-        session.ref,
-        atom_set.ref,
-        facts.ref,
-        backend,
-        rt_opts,
-        null,
-        .skip_rt_pull = true,
-    )! {
-        e => {
-            let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
-            let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
-            let detail =
-                std
-                    .fmt
-                    .format(
-                        "{} codegen err={} ({} diags): {}",
-                        vfs_path,
-                        e'tag_name,
-                        rt_diags.len(),
-                        first,
-                    );
-            return error codegen
-                .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT codegen", detail.as_str());
-        },
+    let prods = if rt_target.arch == .x86_64 {
+        compile_x86_products(
+            rt_fc.ref,
+            session.ref,
+            atom_set.ref,
+            facts.ref,
+            backend,
+            rt_opts,
+            null,
+            .skip_rt_pull = true,
+        )! {
+            e => {
+                let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+                let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
+                let detail =
+                    std
+                        .fmt
+                        .format(
+                            "{} codegen err={} ({} diags): {}",
+                            vfs_path,
+                            e'tag_name,
+                            rt_diags.len(),
+                            first,
+                        );
+                return error codegen
+                    .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT codegen", detail.as_str());
+            },
+        }
+    } else {
+        compile_aarch64_products(
+            rt_fc.ref,
+            session.ref,
+            atom_set.ref,
+            facts.ref,
+            backend,
+            rt_opts,
+            null,
+            .skip_rt_pull = true,
+        )! {
+            e => {
+                let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+                let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
+                let detail =
+                    std
+                        .fmt
+                        .format(
+                            "{} codegen err={} ({} diags): {}",
+                            vfs_path,
+                            e'tag_name,
+                            rt_diags.len(),
+                            first,
+                        );
+                return error codegen
+                    .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT codegen", detail.as_str());
+            },
+        }
     };
     (rt_fc, prods)
 }
@@ -394,14 +439,17 @@ fn pull_pure_flurry_rt_cgus_aarch64(
 where
     requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
+    let aarch64_target = if opts.target.arch
+        == .aarch64 { opts.target } else { TargetSpec.aarch64_linux_gnu() };
     let arith_syms = SOFT_ARITH_SYMS;
     if needs_any_sym_in(fc, rt_idx, arith_syms.as_slice()) {
         var (rt_fc, rt_prods) =
-            compile_pure_flurry_rt_source_aarch64(
+            compile_pure_flurry_rt_source(
                 fc,
                 "/tmp/__flurry_rt_soft_arith_aarch64.fl",
                 FLURRY_RT_SOFT_ARITH_SRC,
                 opts,
+                aarch64_target,
             )!;
         splice_reachable_rt_products(
             fc,
@@ -418,11 +466,12 @@ where
     let math_syms = SOFT_MATH_SYMS;
     if needs_any_sym_in(fc, rt_idx, math_syms.as_slice()) {
         var (rt_fc, rt_prods) =
-            compile_pure_flurry_rt_source_aarch64(
+            compile_pure_flurry_rt_source(
                 fc,
                 "/tmp/__flurry_rt_soft_math_aarch64.fl",
                 FLURRY_RT_SOFT_MATH_SRC,
                 opts,
+                aarch64_target,
             )!;
         splice_reachable_rt_products(
             fc,
@@ -435,4 +484,94 @@ where
             0x7FFF_E800u32,
         )!;
     }
+}
+
+fn pull_pure_flurry_rt_math_x86_64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    opts: SessionOptions,
+) -> !DriverErr void
+where
+    requires separated(fc, products) and separated(fc, pulled) and separated(products, pulled),
+{
+    var rt_idx = RtSymIndex.from_products(products);
+    let math_syms = SOFT_MATH_SYMS;
+    return while not needs_any_sym_in(fc, rt_idx.ref, math_syms.as_slice());
+    let x86_target = if opts.target.arch
+        == .x86_64 { opts.target } else { TargetSpec.host_x86_64_linux() };
+    var (rt_fc, rt_prods) =
+        compile_pure_flurry_rt_source(
+            fc,
+            "/tmp/__flurry_rt_soft_math_x86_64.fl",
+            FLURRY_RT_SOFT_MATH_SRC,
+            opts,
+            x86_target,
+        )!;
+    splice_reachable_rt_products(
+        fc,
+        products,
+        pulled,
+        rt_idx.ref,
+        rt_fc.ref,
+        rt_prods.ref,
+        "__flurry_rt_math_",
+        0x7FFF_E800u32,
+    )!;
+}
+
+test pull_pure_flurry_rt_math_x86_64_supplies_flurry_f64_log {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let log_sym = intern_rt_sym(fc.ref, "flurry_f64_log").unwrap();
+    let key = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(1u32).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.empty_env,
+            dispatch_hash: Digest128.hash_str("test_log_caller"),
+        },
+    }
+    var hdr = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: log_sym,
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    var products = Vec<CguProduct>.new();
+    products
+        .push(
+            CguProduct {
+                header: hdr,
+                payload: ProductPayload.native_sections {
+                    sections: Vec<SectionBlob>.new(),
+                    relocs: Vec<luna_pipeline.CompactReloc>.new(),
+                    debug_bytes: Vec<u8>.new(),
+                },
+            },
+        );
+    var pulled = Vec<PulledRtSummary>.new();
+    var opts = SessionOptions.default_options();
+    opts.backend = BackendKind.max_opt;
+    opts.target = TargetSpec.host_x86_64_linux();
+    pull_pure_flurry_rt_math_x86_64(fc.ref, products.ref, pulled.ref, opts).unwrap();
+
+    var found_log = false;
+    for i in 1usize..products.len() {
+        let p = products.get_ref(i).unwrap();
+        for ei in 0usize..p.header.exports.len() {
+            if p.header.exports.get(ei).unwrap().name == log_sym {
+                found_log = true;
+            }
+        }
+    }
+    std.panic.assert(found_log);
 }
