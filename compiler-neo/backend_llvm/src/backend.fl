@@ -10,7 +10,7 @@ use std.prelude.*;
 use std.sync.{OnceLock, Semaphore, SemaphorePermit, Send, Sync}
 
 pub const LLVM_BACKEND_ABI_VERSION: u32 = 28u32;
-const LLVM_PIPELINE_ABI_SALT: u32 = 3u32;
+const LLVM_PIPELINE_ABI_SALT: u32 = 4u32;
 const MAX_CONCURRENT_HEAVY_CGUS: usize = 12usize;
 const HEAVY_CGU_OPS_THRESHOLD: usize = 24576usize;
 

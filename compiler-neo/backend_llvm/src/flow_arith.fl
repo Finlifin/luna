@@ -666,6 +666,41 @@ impl:arith FlowFnState {
             },
             .simd_prefix_xor => {
                 var x = coerce_to_i64(self.ctx.*, self.builder.ref, self.val(lhs_fv)!)!;
+                if self.has_x86_feature("pclmul") {
+                    let i64_t = self.i64_ty()!;
+                    let i32_t = self.i32_ty()!;
+                    let i8_t = self.i8_ty()!;
+                    let v2i64 = self.ctx.*.vector(i64_t, 2u32)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let zero_v = self.f.*.zero(v2i64)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let idx0 = self.f.*.constant_of(i32_t, 0u64)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let a_vec = self.builder.insert_lane(zero_v, x, idx0)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let ones = self.const_i64(u64.MAX)!;
+                    let b_vec = self.builder.insert_lane(zero_v, ones, idx0)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let imm0 = self.f.*.constant_of(i8_t, 0u64)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let pclmul = self.module.*.declare("llvm.x86.pclmulqdq", v2i64, [v2i64, v2i64, i8_t].as_slice(), .reuse = true)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let prod = self.builder.call(pclmul, [a_vec, b_vec, imm0].as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let res = self.builder.extract_lane(prod, idx0)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.set_node(nid, res);
+                    return;
+                }
                 let shifts = [1u64, 2u64, 4u64, 8u64, 16u64, 32u64];
                 for si in 0usize..6usize {
                     let sh = self.builder.arithmetic(.shl, x, self.const_i64(shifts[si].*)!)! {
@@ -1065,47 +1100,85 @@ impl:arith FlowFnState {
                 }
             },
             .simd_byte_lut => {
-                -- 8-byte parallel LUT: for each byte `bi` of `lhs`, look up `lut_ptr[byte & 0x0F]`.
+                -- 8-byte parallel LUT: for each byte `bi` of `lhs`, look up `lut_ptr[byte & 0x0F]`
+                -- (and zero when bit 7 of the byte is set, matching x86 `pshufb` semantics).
                 let lut_ptr = coerce_to_ptr(self.ctx.*, self.builder.ref, self.val(rhs_fv)!)!;
                 let i8_t = self.i8_ty()!;
-                let lut_slot = unsafe { self.builder.indirect(lut_ptr, i8_t) }! {
-                    e => return error map_llvm_err(e),
+                if self.has_x86_feature("ssse3") {
+                    let v16i8 = self.ctx.*.vector(i8_t, 16u32)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let v2i64 = self.ctx.*.vector(i64_t, 2u32)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let lut_slot = unsafe { self.builder.indirect(lut_ptr, v16i8) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let lut_vec = self.builder.load_with(lut_slot, llvm_kit.Access { alignment: 1u32 })! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let zero_v = self.f.*.zero(v2i64)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let idx0 = self.const_i32(0u64)!;
+                    let lhs_v2 = self.builder.insert_lane(zero_v, lhs, idx0)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let lhs_v16 = self.builder.cast(.bitcast, lhs_v2, v16i8)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let pshufb = self.module.*.declare("llvm.x86.ssse3.pshuf.b.128", v16i8, [v16i8, v16i8].as_slice(), .reuse = true)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let shuf = self.builder.call(pshufb, [lut_vec, lhs_v16].as_slice())! {
+                        e => return error map_llvm_err(e),
+                    }
+                    let shuf_v2 = self.builder.cast(.bitcast, shuf, v2i64)! {
+                        e => return error map_llvm_err(e),
+                    }
+                    self.builder.extract_lane(shuf_v2, idx0)! {
+                        e => return error map_llvm_err(e),
+                    }
+                } else {
+                    let lut_slot = unsafe { self.builder.indirect(lut_ptr, i8_t) }! {
+                        e => return error map_llvm_err(e),
+                    }
+                    var acc = self.const_i64(0u64)!;
+                    for bi in 0u64..8u64 {
+                        let sh_v = self.const_i64(bi * 8u64)!;
+                        let shifted = self.builder.arithmetic(.lshr, lhs, sh_v)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let idx = self.builder.arithmetic(.bit_and, shifted, self.const_i64(0x0Fu64)!)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let hi_bit = self.builder.arithmetic(.bit_and, shifted, self.const_i64(0x80u64)!)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let is_neg = self.builder.compare(.ne, hi_bit, self.const_i64(0u64)!)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let elem_p = self.builder.gep_inbounds(lut_slot, idx)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let b8 = self.builder.load(elem_p)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let b64 = self.builder.cast(.zext, b8, i64_t)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let masked = self.builder.select(is_neg, self.const_i64(0u64)!, b64)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        let placed = self.builder.arithmetic(.shl, masked, sh_v)! {
+                            e => return error map_llvm_err(e),
+                        }
+                        acc = self.builder.arithmetic(.bit_or, acc, placed)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    acc
                 }
-                var acc = self.const_i64(0u64)!;
-                for bi in 0u64..8u64 {
-                    let sh_v = self.const_i64(bi * 8u64)!;
-                    let shifted = self.builder.arithmetic(.lshr, lhs, sh_v)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let idx = self.builder.arithmetic(.bit_and, shifted, self.const_i64(0x0Fu64)!)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let hi_bit = self.builder.arithmetic(.bit_and, shifted, self.const_i64(0x80u64)!)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let is_neg = self.builder.compare(.ne, hi_bit, self.const_i64(0u64)!)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let elem_p = self.builder.gep_inbounds(lut_slot, idx)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let b8 = self.builder.load(elem_p)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let b64 = self.builder.cast(.zext, b8, i64_t)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let masked = self.builder.select(is_neg, self.const_i64(0u64)!, b64)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    let placed = self.builder.arithmetic(.shl, masked, sh_v)! {
-                        e => return error map_llvm_err(e),
-                    }
-                    acc = self.builder.arithmetic(.bit_or, acc, placed)! {
-                        e => return error map_llvm_err(e),
-                    }
-                }
-                acc
             },
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }

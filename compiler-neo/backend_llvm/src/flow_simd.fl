@@ -223,12 +223,21 @@ fn emit_shuf_lut_16b(
     target: TargetSpec,
     table: Value,
     idx: Value,
+    .has_ssse3: bool = false,
 ) -> &(ctx, module, func, table, idx) !LlvmBackendErr Value {
     let i8_ty = ctx.integer(8u32)! {
         _ => return error LlvmBackendErr.VerificationFailed,
     }
     let v16i8 = ctx.vector(i8_ty, 16u32)! {
         _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    if target.arch == .x86_64 and has_ssse3 {
+        let f = module.declare("llvm.x86.ssse3.pshuf.b.128", v16i8, [v16i8, v16i8].as_slice(), .reuse = true)! {
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        return builder.call(f, [table, idx].as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
     }
     if target.arch == .aarch64 {
         -- NEON `tbl1` zeroes for `idx >= 16`. Masking with `0x8F` maps `0..127 -> 0..15`
@@ -292,7 +301,23 @@ fn emit_shuf_lut_32b(
     target: TargetSpec,
     table: Value,
     idx: Value,
+    .has_ssse3: bool = false,
+    .has_avx2: bool = false,
 ) -> &(ctx, module, func, table, idx) !LlvmBackendErr Value {
+    if target.arch == .x86_64 and has_avx2 {
+        let i8_ty = ctx.integer(8u32)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let v32i8 = ctx.vector(i8_ty, 32u32)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let f = module.declare("llvm.x86.avx2.pshuf.b", v32i8, [v32i8, v32i8].as_slice(), .reuse = true)! {
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        return builder.call(f, [table, idx].as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        };
+    }
     var lo_mask = Vec<u32>.with_capacity(16usize);
     var hi_mask = Vec<u32>.with_capacity(16usize);
     var join_mask = Vec<u32>.with_capacity(32usize);
@@ -315,8 +340,8 @@ fn emit_shuf_lut_32b(
     let idx_hi = builder.shuffle(idx, idx, hi_mask.as_slice())! {
         _ => return error LlvmBackendErr.VerificationFailed,
     }
-    let res_lo = emit_shuf_lut_16b(ctx, module, func, builder, target, tbl_lo, idx_lo)!;
-    let res_hi = emit_shuf_lut_16b(ctx, module, func, builder, target, tbl_hi, idx_hi)!;
+    let res_lo = emit_shuf_lut_16b(ctx, module, func, builder, target, tbl_lo, idx_lo, .has_ssse3 = has_ssse3)!;
+    let res_hi = emit_shuf_lut_16b(ctx, module, func, builder, target, tbl_hi, idx_hi, .has_ssse3 = has_ssse3)!;
     builder.shuffle(res_lo, res_hi, join_mask.as_slice())! {
         _ => return error LlvmBackendErr.VerificationFailed,
     }
@@ -387,6 +412,8 @@ pub fn emit_simd_op(
     lanes: u32,
     imm: u32,
     args: Slice<Value>,
+    .has_ssse3: bool = false,
+    .has_avx2: bool = false,
 ) -> &(ctx, module, func, args) !LlvmBackendErr Value {
     let lb = if lane_bits == 0u32 { 8u32 } else { lane_bits }
     let ln = if lanes == 0u32 { (128u32 / lb).max(1u32) } else { lanes }
@@ -498,10 +525,10 @@ pub fn emit_simd_op(
             let va = coerce_vec(ctx, builder, args[0usize].*, vec_ty)!;
             let vb = coerce_vec(ctx, builder, args[1usize].*, vec_ty)!;
             if lb == 8u32 and ln == 16u32 {
-                return emit_shuf_lut_16b(ctx, module, func, builder, target, va, vb);
+                return emit_shuf_lut_16b(ctx, module, func, builder, target, va, vb, .has_ssse3 = has_ssse3);
             }
             if lb == 8u32 and ln == 32u32 {
-                return emit_shuf_lut_32b(ctx, module, func, builder, target, va, vb);
+                return emit_shuf_lut_32b(ctx, module, func, builder, target, va, vb, .has_ssse3 = has_ssse3, .has_avx2 = has_avx2);
             }
             emit_shuf_lut_generic(ctx, func, builder, lane_ty, vec_ty, ln, va, vb)
         },
@@ -910,6 +937,8 @@ pub fn emit_byte_scan_vec(
     mode: u32,
     arg0: Value,
     arg1: Value,
+    .has_ssse3: bool = false,
+    .has_avx2: bool = false,
 ) -> &(ctx, module, func, arg0, arg1) !LlvmBackendErr Value {
     let i8_ty = ctx.integer(8u32)! {
         _ => return error LlvmBackendErr.VerificationFailed,
@@ -953,7 +982,7 @@ pub fn emit_byte_scan_vec(
             let lut = builder.load_with(lut_slot, Access { alignment: 1u32 })! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
-            let shuf = emit_shuf_lut_32b(ctx, module, func, builder, target, lut, chunk)!;
+            let shuf = emit_shuf_lut_32b(ctx, module, func, builder, target, lut, chunk, .has_ssse3 = has_ssse3, .has_avx2 = has_avx2)!;
             let maxed = call_vector_intrinsic(module, builder, .umax, v32i8, [shuf, chunk].as_slice())!;
             let zero = func.zero(v32i8)! {
                 _ => return error LlvmBackendErr.VerificationFailed,

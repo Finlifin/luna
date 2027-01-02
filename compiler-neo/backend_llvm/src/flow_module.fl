@@ -545,6 +545,45 @@ pub fn emit_flow_cgu(
                 e => return error map_llvm_err(e),
             }
         }
+        -- Forward compiler-verified `PointerParamAttrs` (`noalias`, `nocapture`, `readonly`,
+        -- `writeonly`, `nonnull`) from `IirUnit.params` onto matching `ptr` parameters.
+        if u.unit.* is iu? do {
+            let param_base = if abi_info.has_sret { 1usize } else { 0usize }
+            let ctx_extra = if u.takes_ctx.* { 1usize } else { 0usize }
+            if param_base + iu.params.len() + ctx_extra == param_tys.len() {
+                for pi in 0usize..iu.params.len() {
+                    let at_idx = param_base + pi;
+                    continue while not param_tys[at_idx].*.is_pointer();
+                    let at = at_idx.as(u32);
+                    let a = iu.params[pi].ptr_attrs.*;
+                    if a.noalias {
+                        f.parameter_attribute(at, .noalias)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    if a.nocapture {
+                        f.parameter_attribute(at, .nocapture)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    if a.readonly {
+                        f.parameter_attribute(at, .readonly)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    if a.writeonly {
+                        f.parameter_attribute(at, .writeonly)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                    if a.nonnull {
+                        f.parameter_attribute(at, .nonnull)! {
+                            e => return error map_llvm_err(e),
+                        }
+                    }
+                }
+            }
+        }
         f.attribute(.nounwind)! {
             e => return error map_llvm_err(e),
         }
