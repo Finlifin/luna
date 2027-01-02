@@ -18,7 +18,13 @@ use elf64_emit.{
 use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
-use ipra.{AppliedIpraPatch, CallGraphCsr, run_bottom_up_ipra}
+use ipra.{
+    AppliedIpraPatch,
+    CallGraphCsr,
+    IPRA_PATCH_CALLEE_ALL,
+    IPRA_PATCH_CALLEE_CONSERVATIVE,
+    run_bottom_up_ipra,
+}
 use luna_base.{Blake3Hasher, StringPool, SymId, TargetSpec}
 use luna_pipeline.{
     CguProductHeader,
@@ -855,6 +861,7 @@ where
     var call_pairs = Vec<Tuple<u32, u32>>.new();
     var all_patches = Vec<PatchPointEntry>.new();
     var patch_owners = Vec<u32>.new();
+    var patch_callees = Vec<u32>.new();
     for cgu_i in 0usize..cgu_count {
         let h = headers[cgu_i].*;
         var summary = h.ipra.*;
@@ -883,8 +890,30 @@ where
         }
         ipra_in.try_push(summary)!;
         for p in 0usize..h.patch_points.len() {
-            all_patches.try_push(h.patch_points.get(p).unwrap())!;
+            let pp = h.patch_points.get(p).unwrap();
+            let callee_cgu = if pp._pad0 > 0u16 {
+                let imp_idx = (pp._pad0 - 1u16).as(usize);
+                if imp_idx < imp_ids.len() {
+                    let gid = imp_ids.get(imp_idx).unwrap();
+                    let slot = symtab.slot_ref(gid).unwrap();
+                    if slot.winner_rank() >= RANK_WEAK {
+                        if slot.winner_cgu() is wc? do {
+                            wc.raw_u32()
+                        } else {
+                            IPRA_PATCH_CALLEE_CONSERVATIVE
+                        }
+                    } else {
+                        IPRA_PATCH_CALLEE_CONSERVATIVE
+                    }
+                } else {
+                    IPRA_PATCH_CALLEE_CONSERVATIVE
+                }
+            } else {
+                IPRA_PATCH_CALLEE_ALL
+            }
+            all_patches.try_push(pp)!;
             patch_owners.try_push(cgu_i.as(u32))!;
+            patch_callees.try_push(callee_cgu)!;
         }
     }
     let cg = CallGraphCsr.from_edge_pairs(cgu_count, call_pairs.as_slice())!;
@@ -895,6 +924,7 @@ where
             all_patches.as_slice(),
             patch_owners.as_slice(),
             .arch = arch,
+            .patch_callee_cgus = patch_callees.as_slice(),
         )!;
     (ipra_res.total_frame_bytes_saved, ipra_res.applied_patches)
 }

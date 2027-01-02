@@ -58,6 +58,7 @@ use luna_pipeline.{
     BB_FLAG_LOOP_HEADER,
     CguProductHeader,
     FLPROD_FLAG_HAS_TLS_CFFI,
+    SECTION_FLAG_ADDRESS_TAKEN,
     SectionKind,
     TuningSnapshot,
 }
@@ -153,6 +154,195 @@ fn section_has_loop_header(headers: Slice<*CguProductHeader>, p: PlacedSection) 
         }
     }
     false
+}
+
+fn hot_section_min_align(headers: Slice<*CguProductHeader>, p: PlacedSection, hot_text_align: u64) -> u64 {
+    -- Loop-bearing functions and hand-built/runtime stubs without BB metadata receive
+    -- `hot_text_align` (e.g. 32B on Zen 4 / Skylake); straight-line compiled functions
+    -- use 16B alignment to preserve L1i/iTLB density.
+    if headers[p.cgu_idx].*.bb_layout.is_empty() or section_has_loop_header(headers, p) {
+        hot_text_align
+    } else {
+        16u64
+    }
+}
+
+{-
+    Whole-function `.text.cold` demotion via sound hot-edge reachability BFS:
+    `target_x86_64` excludes `BB_FLAG_COLD` / `truly_cold` blocks from `bb_edges`,
+    so any `.text_hot` function NOT reachable from `entry_gid` (or address-taken /
+    non-normal / data-referenced roots) via hot call edges is provably called ONLY
+    from cold blocks (e.g. `panic`, `abort`, `reserve_slow`, error diagnostics) and
+    is demoted into `.text.cold`.
+    Consumes strictly Region 0 headers so Path 2 and Path 3 remain 100% bit-identical.
+-}
+fn demote_cold_only_hot_sections(
+    headers: Slice<*CguProductHeader>,
+    placed: Slice<PlacedSection>,
+    cgu_sec_base: Slice<usize>,
+    symtab: *GlobalSymbolTable,
+    cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
+    entry_gid: GlobalSymId,
+) -> !AllocErr void
+where
+    outcomes read(headers, cgu_sec_base, symtab, cgu_import_sym_ids) and modify(placed) and heap_effect(),
+{
+    let total_secs = placed.len();
+    return while total_secs == 0usize;
+
+    let eslot = symtab.slot_ref(entry_gid).unwrap();
+    let entry_wc? = eslot.winner_cgu() else { return; }
+    let entry_root = cgu_sec_base[entry_wc.index()].* + eslot.def_section_idx.*.as(usize);
+    return while entry_root >= total_secs;
+    let entry_leader = placed[entry_root].*.leader_sec.index();
+    return while not placed[entry_leader].*.alive;
+
+    var hot_reachable = Vec<bool>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        hot_reachable.try_push(false)!;
+    }
+    var queue = Vec<usize>.new();
+
+    -- Seed 1: entry leader
+    hot_reachable.set(entry_leader, true);
+    queue.try_push(entry_leader)!;
+
+    -- Seed 2: address-taken, extern-dynamic, or non-normal-fn `.text_hot` leaders,
+    -- plus any `.text_hot` leader referenced by live non-text (data/rodata) sections.
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        let h = headers[p.cgu_idx].*;
+        if p.kind matches .text_hot {
+            let toc = h.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
+            var keep_hot =
+                h.key.role.* != .normal_fn
+                    or builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) != 0u8;
+            if not keep_hot {
+                for ei in 0usize..h.exports.len() {
+                    let ex = h.exports.get(ei).unwrap();
+                    if ex.section_idx == p.local_sec_idx and ex.visibility == .extern_dynamic {
+                        keep_hot = true;
+                        break;
+                    }
+                }
+            }
+            if keep_hot and not hot_reachable.get(gidx).unwrap() {
+                hot_reachable.set(gidx, true);
+                queue.try_push(gidx)!;
+            }
+        } else if not (p.kind matches .text_normal or .text_cold or .eh_frame) {
+            let imp_ids = cgu_import_sym_ids.get_ref(p.cgu_idx).unwrap();
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_rank() >= RANK_WEAK {
+                    if slot.winner_cgu() is wc? do {
+                        let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                        if tgt < total_secs {
+                            let tl = placed[tgt].*.leader_sec.index();
+                            let tp = placed[tl].*;
+                            if tp.alive and (tp.kind matches .text_hot) and not hot_reachable.get(tl).unwrap() {
+                                hot_reachable.set(tl, true);
+                                queue.try_push(tl)!;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- BFS over hot call edges (falling back to all imports for stubs without hot/cold BB metadata).
+    var head: usize = 0usize;
+    while head < queue.len() {
+        let u = queue.get(head).unwrap();
+        head += 1usize;
+        let p = placed[u].*;
+        let h = headers[p.cgu_idx].*;
+        let imp_ids = cgu_import_sym_ids.get_ref(p.cgu_idx).unwrap();
+
+        var has_imported_bb_edge = false;
+        for ei in 0usize..h.bb_edges.len() {
+            if h.bb_edges.get(ei).unwrap().to_target is .imported { index: _ } do {
+                has_imported_bb_edge = true;
+                break;
+            }
+        }
+        var has_cold_bb = false;
+        for bi in 0usize..h.bb_layout.len() {
+            if builtin.math.bit_and(h.bb_layout.get(bi).unwrap().flags, BB_FLAG_COLD) != 0u16 {
+                has_cold_bb = true;
+                break;
+            }
+        }
+        var has_cold_sec = false;
+        for si in 0usize..h.section_tocs.len() {
+            if h.section_tocs.get(si).unwrap().kind matches .text_cold {
+                has_cold_sec = true;
+                break;
+            }
+        }
+
+        if has_imported_bb_edge or has_cold_bb or has_cold_sec {
+            for ei in 0usize..h.bb_edges.len() {
+                let e = h.bb_edges.get(ei).unwrap();
+                let .imported { index } = e.to_target else { continue; }
+                continue while e.weight == 0u32;
+                let from_bb = e.from_bb.as(usize);
+                if from_bb < h.bb_layout.len() {
+                    let bb = h.bb_layout.get(from_bb).unwrap();
+                    continue while bb.section_idx != p.local_sec_idx
+                        or builtin.math.bit_and(bb.flags, BB_FLAG_COLD) != 0u16;
+                }
+                let imp_i = index.as(usize);
+                continue while imp_i >= imp_ids.len();
+                let gid = imp_ids.get(imp_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_rank() >= RANK_WEAK {
+                    if slot.winner_cgu() is wc? do {
+                        let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                        if tgt < total_secs {
+                            let tl = placed[tgt].*.leader_sec.index();
+                            let tp = placed[tl].*;
+                            if tp.alive and (tp.kind matches .text_hot) and not hot_reachable.get(tl).unwrap() {
+                                hot_reachable.set(tl, true);
+                                queue.try_push(tl)!;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_rank() >= RANK_WEAK {
+                    if slot.winner_cgu() is wc? do {
+                        let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                        if tgt < total_secs {
+                            let tl = placed[tgt].*.leader_sec.index();
+                            let tp = placed[tl].*;
+                            if tp.alive and (tp.kind matches .text_hot) and not hot_reachable.get(tl).unwrap() {
+                                hot_reachable.set(tl, true);
+                                queue.try_push(tl)!;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- Demote unreachable `.text_hot` leaders (and any ICF followers sharing that leader) to `.text_cold`.
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        continue while not p.alive or not (p.kind matches .text_hot);
+        let leader = p.leader_sec.index();
+        if not hot_reachable.get(leader).unwrap() {
+            placed[gidx].kind.* = SectionKind.text_cold;
+        }
+    }
 }
 
 pub fn compute_hot_text_order(
@@ -287,6 +477,34 @@ where
         }
     }
 
+    -- Weight each hot function primarily by its incident hot call-graph traffic so
+    -- rarely-called setup functions with local loops never outrank hot call chains.
+    var call_heat = Vec<u64>.try_with_capacity(n_hot)!;
+    for _ in 0usize..n_hot {
+        call_heat.try_push(0u64)!;
+    }
+    for ei in 0usize..edges.len() {
+        let e = edges.get(ei).unwrap();
+        let u = e.from.as(usize);
+        let v = e.to.as(usize);
+        let w = e.weight.as(u64);
+        if u < n_hot {
+            call_heat.set(u, call_heat.get(u).unwrap().saturating_add(w));
+        }
+        if v < n_hot {
+            call_heat.set(v, call_heat.get(v).unwrap().saturating_add(w));
+        }
+    }
+    for hi in 0usize..n_hot {
+        let ch = call_heat.get(hi).unwrap();
+        if ch > 0u64 {
+            let capped = if ch > u32.MAX.as(u64) { u32.MAX } else { ch.as(u32) }
+            blocks[hi].exec_weight.* = capped;
+        } else {
+            blocks[hi].exec_weight.* = blocks[hi].exec_weight.*.min(16u32);
+        }
+    }
+
     let ordered_ids = compute_function_ext_tsp_order(blocks.as_slice(), edges.as_slice())!;
     var hot_order = Vec<usize>.try_with_capacity(ordered_ids.len())!;
     for i in 0usize..ordered_ids.len() {
@@ -350,7 +568,8 @@ where
         for hi in 0usize..hot_order.len() {
             let gidx = hot_order.get(hi).unwrap();
             let p = placed[gidx].*;
-            let al = section_align_bytes(headers, p, hot_text_align);
+            let min_al = hot_section_min_align(headers, p, hot_text_align);
+            let al = section_align_bytes(headers, p, min_al);
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
@@ -370,7 +589,8 @@ where
             let p = placed[gidx].*;
             continue while not p.alive or p.leader_sec.index() != gidx;
             continue while not (p.kind matches .text_hot);
-            let al = section_align_bytes(headers, p, hot_text_align);
+            let min_al = hot_section_min_align(headers, p, hot_text_align);
+            let al = section_align_bytes(headers, p, min_al);
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
@@ -753,6 +973,19 @@ where
         let has_rel = gidx < sec_has_pie_reloc.len() and sec_has_pie_reloc.get(gidx).unwrap();
         let is_ro = p.kind matches .rodata or .flurry_meta or .custom_named;
         sec_relro_promoted.try_push(config.is_pie and has_rel and is_ro)!;
+    }
+
+    if run_ext_tsp {
+        if entry_gid is eg? do {
+            demote_cold_only_hot_sections(
+                headers,
+                placed.as_slice(),
+                cgu_sec_base.as_slice(),
+                symtab.ref,
+                cgu_import_sym_ids.ref,
+                eg,
+            )!;
+        }
     }
 
     let page_size = config.arch.max_page_size();

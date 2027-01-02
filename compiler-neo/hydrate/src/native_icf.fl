@@ -12,6 +12,7 @@ use elf64_emit.{R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32}
 use gc_icf.{IcfSectionInput, run_safe_icf}
 use ids.GlobalSecId;
 use link_plan_collect.CollectedLinkGraph;
+use luna_base.Blake3Hasher;
 use luna_pipeline.{
     CguProduct,
     FLPROD_FLAG_HAS_DEBUG,
@@ -67,9 +68,11 @@ fn same_body_section(
     targets: Slice<GlobalSecId>,
     target_offsets: Slice<u32>,
     leaders: Slice<GlobalSecId>,
+    ipra_a: Slice<Tuple<u32, u16>>,
+    ipra_b: Slice<Tuple<u32, u16>>,
 ) -> bool
 where
-    outcomes read(a, b, targets, target_offsets, leaders) and system(),
+    outcomes read(a, b, targets, target_offsets, leaders, ipra_a, ipra_b) and system(),
 {
     let at = a.header.section_tocs.get(sec_a).unwrap();
     let bt = b.header.section_tocs.get(sec_b).unwrap();
@@ -80,7 +83,13 @@ where
         or at.reloc_count != bt.reloc_count
         or a.header.wire.target_feature_mask.* != b.header.wire.target_feature_mask.*
         or exp_cnt_a != exp_cnt_b
-        or exp_align_a != exp_align_b;
+        or exp_align_a != exp_align_b
+        or ipra_a.len() != ipra_b.len();
+    for pi in 0usize..ipra_a.len() {
+        let (oa, la) = ipra_a[pi].*;
+        let (ob, lb) = ipra_b[pi].*;
+        return false while oa != ob or la != lb;
+    }
     -- Preserve explicit custom section names on primary / custom sections;
     -- compiler-split `.text.cold` subsections share the ELF `.text.cold`
     -- output section regardless of owning function name.
@@ -150,15 +159,64 @@ where
     }
     pinned.set(root_sec, true);
 
-    -- Pin ONLY the specific sections mutated by IPRA call-split patches rather
-    -- than disabling ICF for the entire binary.
+    -- Group applied IPRA patches by global section index so identical functions
+    -- receiving identical IPRA NOP patches STILL fold via Safe ICF, while sections
+    -- with different applied IPRA patches stay distinct.
+    var ipra_counts = Vec<usize>.try_with_capacity(total_secs)!;
+    var ipra_starts = Vec<usize>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        ipra_counts.try_push(0usize)!;
+        ipra_starts.try_push(0usize)!;
+    }
+    var total_ipra_spans: usize = 0usize;
     for pi in 0usize..graph.applied_ipra_patches.len() {
         let ap = graph.applied_ipra_patches.get(pi).unwrap();
         if ap.cgu_idx < n {
             let gidx = graph.cgu_sec_base.get(ap.cgu_idx).unwrap() + ap.section_idx.as(usize);
             if gidx < total_secs {
-                pinned.set(gidx, true);
+                ipra_counts.set(gidx, ipra_counts.get(gidx).unwrap() + 1usize);
+                total_ipra_spans += 1usize;
             }
+        }
+    }
+    var ipra_cursors = Vec<usize>.try_with_capacity(total_secs)!;
+    var ipra_off_sum: usize = 0usize;
+    for gidx in 0usize..total_secs {
+        ipra_starts.set(gidx, ipra_off_sum);
+        ipra_cursors.try_push(ipra_off_sum)!;
+        ipra_off_sum += ipra_counts.get(gidx).unwrap();
+    }
+    var ipra_spans = Vec<Tuple<u32, u16>>.try_with_capacity(total_ipra_spans)!;
+    for _ in 0usize..total_ipra_spans {
+        ipra_spans.try_push((0u32, 0u16))!;
+    }
+    for pi in 0usize..graph.applied_ipra_patches.len() {
+        let ap = graph.applied_ipra_patches.get(pi).unwrap();
+        if ap.cgu_idx < n {
+            let gidx = graph.cgu_sec_base.get(ap.cgu_idx).unwrap() + ap.section_idx.as(usize);
+            if gidx < total_secs {
+                let pos = ipra_cursors.get(gidx).unwrap();
+                ipra_spans.set(pos, (ap.offset, ap.byte_len));
+                ipra_cursors.set(gidx, pos + 1usize);
+            }
+        }
+    }
+    for gidx in 0usize..total_secs {
+        let cnt = ipra_counts.get(gidx).unwrap();
+        continue while cnt < 2usize;
+        let st = ipra_starts.get(gidx).unwrap();
+        for i in 1usize..cnt {
+            let key = ipra_spans.get(st + i).unwrap();
+            let (ko, kl) = key;
+            var j = i;
+            while j > 0usize {
+                let prev = ipra_spans.get(st + j - 1usize).unwrap();
+                let (po, pl) = prev;
+                break while po < ko or (po == ko and pl <= kl);
+                ipra_spans.set(st + j, prev);
+                j -= 1usize;
+            }
+            ipra_spans.set(st + j, key);
         }
     }
 
@@ -353,7 +411,25 @@ where
 
             let sec_relocs = all_relocs.slice(r_start, r_start + r_cnt).unwrap();
             let digest = if candidate {
-                compute_canonical_section_hash(toc.kind, toc.align_log2, toc.icf_flags, bytes, sec_relocs)
+                let base_dig =
+                    compute_canonical_section_hash(toc.kind, toc.align_log2, toc.icf_flags, bytes, sec_relocs);
+                let icnt = ipra_counts.get(gidx).unwrap();
+                if icnt == 0usize {
+                    base_dig
+                } else {
+                    var ih = Blake3Hasher.new();
+                    ih.write_str("luna.hydrate.icf.ipra.v1");
+                    let bbytes = base_dig.bytes;
+                    ih.write_bytes(bbytes.as_slice());
+                    ih.write_u32(icnt.as(u32));
+                    let ist = ipra_starts.get(gidx).unwrap();
+                    for ii in 0usize..icnt {
+                        let (poff, plen) = ipra_spans.get(ist + ii).unwrap();
+                        ih.write_u32(poff);
+                        ih.write_u32(plen.as(u32));
+                    }
+                    ih.finish_256()
+                }
             } else {
                 toc.canonical_content_hash
             }
@@ -385,6 +461,10 @@ where
         let loc_a = sec_owner_local.get(gidx).unwrap();
         let cgu_b = sec_owner_cgu.get(leader).unwrap();
         let loc_b = sec_owner_local.get(leader).unwrap();
+        let ia_st = ipra_starts.get(gidx).unwrap();
+        let ia_cnt = ipra_counts.get(gidx).unwrap();
+        let ib_st = ipra_starts.get(leader).unwrap();
+        let ib_cnt = ipra_counts.get(leader).unwrap();
         return while not same_body_section(
             products[order[cgu_a].*].*,
             loc_a,
@@ -399,6 +479,8 @@ where
             targets.as_slice(),
             target_offsets.as_slice(),
             result.leader.as_slice(),
+            ipra_spans.as_slice().slice(ia_st, ia_st + ia_cnt).unwrap(),
+            ipra_spans.as_slice().slice(ib_st, ib_st + ib_cnt).unwrap(),
         );
     }
 

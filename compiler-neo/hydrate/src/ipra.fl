@@ -268,6 +268,9 @@ fn propagate_scc_clobbers(out: *Vec<IpraFnSummary>, graph: *CallGraphCsr, sccs: 
     }
 }
 
+pub const IPRA_PATCH_CALLEE_ALL: u32 = u32.MAX;
+pub const IPRA_PATCH_CALLEE_CONSERVATIVE: u32 = u32.MAX - 1u32;
+
 -- One site owns no borrowed range of patch metadata. The caller
 -- snapshots the descriptor and owner before updating the frame table.
 fn apply_ipra_patch_point(
@@ -275,6 +278,7 @@ fn apply_ipra_patch_point(
     graph: *CallGraphCsr,
     pp: PatchPointEntry,
     f: usize,
+    callee_cgu: u32,
     cons_gpr: u32,
     cons_vec: u32,
     applied_patches: *Vec<AppliedIpraPatch>,
@@ -287,24 +291,37 @@ fn apply_ipra_patch_point(
     -- independently of their matching epilogue `pop`, or RSP / callee-saved regs corrupt.
     return 0u64 while pp.patch_kind != 0u8 and pp.patch_kind != 2u8;
     return 0u64 while f >= out.len();
+    return 0u64 while callee_cgu == IPRA_PATCH_CALLEE_CONSERVATIVE;
     var cur = out.get(f).unwrap();
     let is_fast = builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_FLURRY_FAST) != 0u8;
     return 0u64 while not is_fast;
 
-    -- Compute union of callees' GPR/VEC clobbers for `f` (conservatively including
-    -- full caller-saved masks whenever `f` itself makes indirect or extern-C calls).
-    let is_conservative =
-        builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
-            or builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
-    var callees_gpr: u32 = if is_conservative { cons_gpr } else { 0u32 }
-    var callees_vec: u32 = if is_conservative { cons_vec } else { 0u32 }
-    let (es, ee) = graph.callees_range(f);
-    for e in es..ee {
-        let callee = graph.edges.get(e).unwrap().as(usize);
-        if callee < out.len() {
-            let cs = out.get(callee).unwrap();
-            callees_gpr = builtin.math.bit_or(callees_gpr, cs.gpr_clobber_mask);
-            callees_vec = builtin.math.bit_or(callees_vec, cs.vec_clobber_mask);
+    var callees_gpr: u32 = 0u32;
+    var callees_vec: u32 = 0u32;
+    if callee_cgu != IPRA_PATCH_CALLEE_ALL and callee_cgu.as(usize) < out.len() {
+        -- Per-callsite IPRA: use the exact transitive clobber mask of the specific
+        -- direct Flurry callee at this call site (ignoring unrelated cold/extern-C/
+        -- indirect calls elsewhere in `f`).
+        let cs = out.get(callee_cgu.as(usize)).unwrap();
+        callees_gpr = cs.gpr_clobber_mask;
+        callees_vec = cs.vec_clobber_mask;
+    } else {
+        -- Legacy whole-function fallback: union of all callees' GPR/VEC clobbers for `f`
+        -- (conservatively including full caller-saved masks whenever `f` itself makes
+        -- indirect or extern-C calls).
+        let is_conservative =
+            builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
+                or builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
+        callees_gpr = if is_conservative { cons_gpr } else { 0u32 }
+        callees_vec = if is_conservative { cons_vec } else { 0u32 }
+        let (es, ee) = graph.callees_range(f);
+        for e in es..ee {
+            let callee = graph.edges.get(e).unwrap().as(usize);
+            if callee < out.len() {
+                let cs = out.get(callee).unwrap();
+                callees_gpr = builtin.math.bit_or(callees_gpr, cs.gpr_clobber_mask);
+                callees_vec = builtin.math.bit_or(callees_vec, cs.vec_clobber_mask);
+            }
         }
     }
 
@@ -349,6 +366,7 @@ pub fn run_bottom_up_ipra(
     patch_points: Slice<PatchPointEntry>,
     patch_fn_owners: Slice<u32>,
     .arch: ElfArch = ElfArch.x86_64,
+    .patch_callee_cgus: Slice<u32> = Slice<u32>.empty(),
 ) -> ![AllocErr, HydrateErr] IpraResult {
     var out = normalize_initial_ipra_summaries(initial, arch)!;
     let sccs = compute_tarjan_scc(graph)!;
@@ -361,11 +379,17 @@ pub fn run_bottom_up_ipra(
     for i in 0usize..pp_len {
         let owner = patch_fn_owners[i].*.as(usize);
         let point = patch_points[i].*;
+        let callee_cgu = if i < patch_callee_cgus.len() {
+            patch_callee_cgus[i].*
+        } else {
+            IPRA_PATCH_CALLEE_ALL
+        }
         saved_total += apply_ipra_patch_point(
             out.ref,
             graph,
             point,
             owner,
+            callee_cgu,
             cons_gpr,
             cons_vec,
             applied_patches.ref,

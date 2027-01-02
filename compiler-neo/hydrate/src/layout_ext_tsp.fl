@@ -16,7 +16,7 @@ pub const EXT_TSP_SCORE_SCALE: i64 = 10000i64; -- W_ft = 1.0 -> 10000; W_fwd/W_b
 pub const EXT_TSP_FT_WEIGHT: i64 = 10000i64;
 pub const EXT_TSP_JUMP_WEIGHT: i64 = 1000i64;
 pub const EXT_TSP_MAX_SPLIT_LEN: usize = 64usize;
-pub const EXT_TSP_MAX_CLUSTER_BYTES: u64 = 32768u64; -- 32 KiB L1 I-cache cluster budget
+pub const EXT_TSP_MAX_CLUSTER_BYTES: u64 = 262144u64; -- 256 KiB L2i / 64-entry L1 iTLB cluster budget
 
 pub struct LayoutBlock {
     pub id: u32,
